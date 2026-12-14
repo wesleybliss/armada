@@ -60,10 +60,14 @@ class ArmadaTlsContext(identity: DeviceIdentity) {
         return srv
     }
 
-    fun connect(addr: InetSocketAddress, timeoutMs: Int = 3000): SSLSocket {
+    fun connect(addr: InetSocketAddress, timeoutMs: Int = 3000, sendBufferSize: Int? = null): SSLSocket {
         val sock = sslContext.socketFactory.createSocket() as SSLSocket
         try {
             sock.tcpNoDelay = true
+            runCatching { sock.keepAlive = true }
+            if (sendBufferSize != null) {
+                runCatching { sock.sendBufferSize = sendBufferSize }
+            }
             sock.enabledProtocols = selectProtocols(sock.supportedProtocols)
             sock.connect(addr, timeoutMs)
             sock.soTimeout = timeoutMs

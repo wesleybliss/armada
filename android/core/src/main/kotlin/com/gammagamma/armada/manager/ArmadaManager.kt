@@ -90,6 +90,7 @@ data class ArmadaConfig(
     val heartbeatIntervalMs: Long = 10_000L,
     val baseBackoffMs: Long = 1_000L,
     val maxBackoffMs: Long = 30_000L,
+    val transferIdleTimeoutMs: Long = 20_000L,
 )
 
 @Serializable
@@ -693,6 +694,10 @@ class ArmadaManager(
 
     private suspend fun handleInboundSocket(socket: SSLSocket) {
         try {
+            runCatching {
+                socket.tcpNoDelay = true
+                socket.keepAlive = true
+            }
             socket.soTimeout = 5000
             socket.startHandshake()
             val tlsPeerFp = ArmadaTlsContext.peerFingerprint(socket)
@@ -1141,6 +1146,24 @@ class ArmadaManager(
                         ),
                     ),
                 )
+                val pollMs = minOf(1000L, maxOf(50L, config.transferIdleTimeoutMs / 2L))
+                scope.launch(Dispatchers.IO) {
+                    while (isActive && !stopped.get()) {
+                        delay(pollMs)
+                        val idle = transfers.incomingIdleCheck(
+                            offer.transferId,
+                            System.currentTimeMillis(),
+                            config.transferIdleTimeoutMs,
+                        ) ?: break
+                        if (idle) {
+                            transfers.failIncoming(offer.transferId, "timed out waiting for data stream")?.let { failed ->
+                                emit(ArmadaEvent.TransferFailed(failed))
+                                refreshSnapshot()
+                            }
+                            break
+                        }
+                    }
+                }
             }
             is ControlMessage.FileAccept -> {
                 val acc = msg.payload
@@ -1199,7 +1222,11 @@ class ArmadaManager(
             }
             var dataSock: SSLSocket? = null
             try {
-                dataSock = tlsCtx.connect(InetSocketAddress(remoteAddr.host, remoteAddr.port), timeoutMs = 5000)
+                dataSock = tlsCtx.connect(
+                    InetSocketAddress(remoteAddr.host, remoteAddr.port),
+                    timeoutMs = 5000,
+                    sendBufferSize = 262_144,
+                )
                 transfers.attachOutgoingSocket(transferId, dataSock)
                 DataStreamIo.streamSendFile(
                     socket = dataSock,
@@ -1208,18 +1235,19 @@ class ArmadaManager(
                     authToken = authToken,
                     source = src,
                     cancelled = cancelled,
+                    idleTimeoutMs = config.transferIdleTimeoutMs,
                 ) { sent, total ->
-                    scope.launch {
-                        transfers.updateOutgoingProgress(transferId, item.fileId, sent, false)?.let {
-                            emit(ArmadaEvent.TransferProgress(it))
-                        }
-                        outbound.trySend(
-                            ControlMessage.FileProgress(FileProgressPayload(transferId, item.fileId, sent, total)),
-                        )
+                    transfers.updateOutgoingProgress(transferId, item.fileId, sent, false)?.let {
+                        emit(ArmadaEvent.TransferProgress(it))
+                        refreshSnapshot()
                     }
+                    outbound.trySend(
+                        ControlMessage.FileProgress(FileProgressPayload(transferId, item.fileId, sent, total)),
+                    )
                 }
                 transfers.updateOutgoingProgress(transferId, item.fileId, item.size, true)?.let {
                     emit(ArmadaEvent.TransferProgress(it))
+                    refreshSnapshot()
                 }
             } catch (_: CancellationException) {
                 errorMsg = "cancelled"
@@ -1279,11 +1307,18 @@ class ArmadaManager(
                 outputSink = outputSink,
                 registry = transfers,
                 tlsPeerFp = tlsPeerFp,
-            ) { tid, fid, received, _ ->
-                transfers.updateIncomingProgress(tid, fid, received, false, null)?.let { snap ->
-                    emit(ArmadaEvent.TransferProgress(snap))
-                }
-            }
+                idleTimeoutMs = config.transferIdleTimeoutMs,
+                onProgress = { tid, fid, received, _ ->
+                    transfers.updateIncomingProgress(tid, fid, received, false, null)?.let { snap ->
+                        emit(ArmadaEvent.TransferProgress(snap))
+                        refreshSnapshot()
+                    }
+                },
+                onFailed = { snap ->
+                    emit(ArmadaEvent.TransferFailed(snap))
+                    refreshSnapshot()
+                },
+            )
             transfers.updateIncomingProgress(transferId, fileId, receivedBytes, true, savedPath)?.let { snap ->
                 if (snap.status == TransferStatus.COMPLETED) {
                     emit(ArmadaEvent.TransferCompleted(snap))
@@ -1295,7 +1330,7 @@ class ArmadaManager(
         } catch (_: CancellationException) {
             // Cancelled cleanly
         } catch (_: Throwable) {
-            // Cleaned up inside streamReceiveFile
+            // Cleaned up and reported inside streamReceiveFile
         } finally {
             runCatching { socket.close() }
         }

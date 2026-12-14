@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use rand::Rng;
 use serde::{Deserialize, Serialize};
+use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc, Mutex, Notify, RwLock};
@@ -32,9 +33,22 @@ use crate::protocol::{
 use crate::store::{FilePairedDeviceStore, PairedDeviceRecord, PairedDeviceStore};
 use crate::tls::{peer_cert_fingerprint, ArmadaTlsContext};
 use crate::transfer::{
-    sanitize_filename, stream_receive_file, stream_send_file, TransferRegistry, TransferSnapshot,
-    TransferStatus,
+    sanitize_filename, stream_receive_file, stream_send_file, ReceiveStreamError, TransferRegistry,
+    TransferSnapshot, TransferStatus,
 };
+
+fn configure_tcp_socket(tcp: &TcpStream, send_buf_limit: Option<usize>) {
+    let _ = tcp.set_nodelay(true);
+    let sock_ref = SockRef::from(tcp);
+    let keepalive = TcpKeepalive::new()
+        .with_time(Duration::from_secs(10))
+        .with_interval(Duration::from_secs(3))
+        .with_retries(3);
+    let _ = sock_ref.set_tcp_keepalive(&keepalive);
+    if let Some(sz) = send_buf_limit {
+        let _ = sock_ref.set_send_buffer_size(sz);
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ArmadaConfig {
@@ -52,6 +66,7 @@ pub struct ArmadaConfig {
     pub heartbeat_interval: Duration,
     pub base_backoff: Duration,
     pub max_backoff: Duration,
+    pub transfer_idle_timeout: Duration,
 }
 
 impl ArmadaConfig {
@@ -71,6 +86,7 @@ impl ArmadaConfig {
             heartbeat_interval: Duration::from_secs(10),
             base_backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(30),
+            transfer_idle_timeout: Duration::from_secs(20),
         }
     }
 }
@@ -699,7 +715,7 @@ impl NodeInner {
     }
 
     async fn handle_inbound_tcp(self: Arc<Self>, tcp: TcpStream, peer_addr: SocketAddr) -> Result<()> {
-        let _ = tcp.set_nodelay(true);
+        configure_tcp_socket(&tcp, None);
         let mut tls_stream = tokio::time::timeout(
             Duration::from_secs(5),
             self.tls_ctx.acceptor.accept(tcp),
@@ -733,7 +749,7 @@ impl NodeInner {
         let tcp = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(addr))
             .await
             .map_err(|_| ArmadaError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timeout")))??;
-        let _ = tcp.set_nodelay(true);
+        configure_tcp_socket(&tcp, None);
 
         let mut tls_stream = tokio::time::timeout(
             Duration::from_secs(4),
@@ -1310,6 +1326,14 @@ impl NodeInner {
                 });
             }
             ControlMessage::FileOffer(offer) => {
+                let total_bytes: u64 = offer.items.iter().map(|i| i.size).sum();
+                info!(
+                    "accepting incoming transfer {} ({} file(s), {} bytes) from {}",
+                    offer.transfer_id,
+                    offer.items.len(),
+                    total_bytes,
+                    peer_id
+                );
                 let (snapshot, auth_token) = self
                     .transfers
                     .register_incoming(
@@ -1322,6 +1346,7 @@ impl NodeInner {
                 self.emit(ArmadaEvent::TransferOffered {
                     transfer: snapshot,
                 });
+                let tid = offer.transfer_id.clone();
                 let _ = outbound_tx
                     .send(ControlMessage::FileAccept(FileAcceptPayload {
                         transfer_id: offer.transfer_id,
@@ -1330,6 +1355,41 @@ impl NodeInner {
                         reason: None,
                     }))
                     .await;
+                let this = self.clone();
+                tokio::spawn(async move {
+                    let idle_timeout = this.config.read().await.transfer_idle_timeout;
+                    let timeout_ms = (idle_timeout.as_millis() as i64).max(1);
+                    let check_interval = (idle_timeout / 2)
+                        .clamp(Duration::from_millis(50), Duration::from_secs(1));
+                    let mut ticker = tokio::time::interval(check_interval);
+                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    ticker.tick().await;
+                    loop {
+                        tokio::select! {
+                            _ = this.cancel.cancelled() => break,
+                            _ = ticker.tick() => {}
+                        }
+                        match this
+                            .transfers
+                            .incoming_idle_check(&tid, now_ms(), timeout_ms)
+                            .await
+                        {
+                            None => break,
+                            Some(true) => {
+                                warn!("incoming transfer {tid} timed out waiting for data stream");
+                                if let Some(snap) = this
+                                    .transfers
+                                    .fail_incoming(&tid, "timed out waiting for data stream".into())
+                                    .await
+                                {
+                                    this.emit(ArmadaEvent::TransferFailed { transfer: snap });
+                                }
+                                break;
+                            }
+                            Some(false) => {}
+                        }
+                    }
+                });
             }
             ControlMessage::FileAccept(acc) => {
                 if !acc.accepted {
@@ -1428,6 +1488,13 @@ impl NodeInner {
         cancel: CancellationToken,
         tx_ctrl: mpsc::Sender<ControlMessage>,
     ) {
+        let idle_timeout = self.config.read().await.transfer_idle_timeout;
+        info!(
+            "starting outgoing transfer {} ({} file(s)) to {}",
+            transfer_id,
+            items.len(),
+            peer_id
+        );
         let mut err_msg: Option<String> = None;
 
         for (item, path) in items {
@@ -1444,38 +1511,25 @@ impl NodeInner {
                 }
             };
 
-            let this = self.clone();
             let tid = transfer_id.clone();
             let fid = item.file_id.clone();
-            let tx_ctrl_p = tx_ctrl.clone();
             let res = stream_send_file(
                 &mut tls_stream,
                 &transfer_id,
                 &item.file_id,
                 &auth_token,
                 &path,
+                &self.transfers,
                 &cancel,
-                move |sent, total| {
-                    let this_p = this.clone();
-                    let tid_p = tid.clone();
-                    let fid_p = fid.clone();
-                    let tx_c = tx_ctrl_p.clone();
-                    tokio::spawn(async move {
-                        if let Some(snap) = this_p
-                            .transfers
-                            .update_outgoing_progress(&tid_p, &fid_p, sent, false)
-                            .await
-                        {
-                            this_p.emit(ArmadaEvent::TransferProgress { transfer: snap });
-                        }
-                        let _ = tx_c
-                            .try_send(ControlMessage::FileProgress(FileProgressPayload {
-                                transfer_id: tid_p,
-                                file_id: fid_p,
-                                bytes_transferred: sent,
-                                total_bytes: total,
-                            }));
-                    });
+                idle_timeout,
+                |snap, sent, total| {
+                    self.emit(ArmadaEvent::TransferProgress { transfer: snap });
+                    let _ = tx_ctrl.try_send(ControlMessage::FileProgress(FileProgressPayload {
+                        transfer_id: tid.clone(),
+                        file_id: fid.clone(),
+                        bytes_transferred: sent,
+                        total_bytes: total,
+                    }));
                 },
             )
             .await;
@@ -1530,6 +1584,7 @@ impl NodeInner {
                     .finish_outgoing(&transfer_id, TransferStatus::Completed, None)
                     .await
                 {
+                    info!("outgoing transfer {transfer_id} to {peer_id} completed");
                     let _ = tx_ctrl
                         .send(ControlMessage::FileComplete(FileCompletePayload {
                             transfer_id,
@@ -1567,7 +1622,7 @@ impl NodeInner {
         let tcp = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr))
             .await
             .map_err(|_| ArmadaError::Transfer("data stream connect timeout".into()))??;
-        let _ = tcp.set_nodelay(true);
+        configure_tcp_socket(&tcp, Some(262_144));
         let tls = tokio::time::timeout(
             Duration::from_secs(5),
             self.tls_ctx
@@ -1585,32 +1640,28 @@ impl NodeInner {
         mut tls_stream: tokio_rustls::server::TlsStream<TcpStream>,
         tls_peer_fp: String,
     ) -> Result<()> {
-        let download_dir = self.config.read().await.download_dir.clone();
-        let this = self.clone();
+        let (download_dir, idle_timeout) = {
+            let cfg = self.config.read().await;
+            (cfg.download_dir.clone(), cfg.transfer_idle_timeout)
+        };
         let res = stream_receive_file(
             &mut tls_stream,
             &download_dir,
             &self.transfers,
             &tls_peer_fp,
-            move |tid, fid, received, _total| {
-                let this_p = this.clone();
-                let tid_s = tid.to_string();
-                let fid_s = fid.to_string();
-                tokio::spawn(async move {
-                    if let Some(snap) = this_p
-                        .transfers
-                        .update_incoming_progress(&tid_s, &fid_s, received, false, None)
-                        .await
-                    {
-                        this_p.emit(ArmadaEvent::TransferProgress { transfer: snap });
-                    }
-                });
+            idle_timeout,
+            |snap| {
+                self.emit(ArmadaEvent::TransferProgress { transfer: snap });
             },
         )
         .await;
 
         match res {
             Ok((transfer_id, file_id, received_bytes, final_path)) => {
+                info!(
+                    "received file {file_id} for transfer {transfer_id} ({received_bytes} bytes) -> {}",
+                    final_path.display()
+                );
                 if let Some(snap) = self
                     .transfers
                     .update_incoming_progress(
@@ -1623,6 +1674,7 @@ impl NodeInner {
                     .await
                 {
                     if snap.status == TransferStatus::Completed {
+                        info!("incoming transfer {transfer_id} completed");
                         self.emit(ArmadaEvent::TransferCompleted { transfer: snap });
                     } else {
                         self.emit(ArmadaEvent::TransferProgress { transfer: snap });
@@ -1630,8 +1682,27 @@ impl NodeInner {
                 }
                 Ok(())
             }
-            Err(ArmadaError::Cancelled) => Ok(()),
-            Err(e) => Err(e),
+            Err(ReceiveStreamError {
+                transfer_id: Some(tid),
+                error,
+            }) => {
+                warn!("incoming transfer {tid} failed: {error}");
+                if let Some(snap) = self.transfers.fail_incoming(&tid, error.to_string()).await {
+                    self.emit(ArmadaEvent::TransferFailed { transfer: snap });
+                }
+                Err(error)
+            }
+            Err(ReceiveStreamError {
+                transfer_id: None,
+                error: ArmadaError::Cancelled,
+            }) => Ok(()),
+            Err(ReceiveStreamError {
+                transfer_id: None,
+                error,
+            }) => {
+                warn!("inbound data stream rejected/failed before transfer validation: {error}");
+                Err(error)
+            }
         }
     }
 
@@ -1830,13 +1901,16 @@ impl NodeInner {
             is_charging: state.is_charging,
             is_present: state.is_present,
         });
-        let peers = self.peers.read().await;
-        for peer in peers.values() {
-            if peer.state == ConnectionState::ConnectedAuthenticated {
-                if let Some(conn) = &peer.active_conn {
-                    let _ = conn.outbound_tx.send(msg.clone()).await;
-                }
-            }
+        let targets: Vec<mpsc::Sender<ControlMessage>> = {
+            let peers = self.peers.read().await;
+            peers
+                .values()
+                .filter(|peer| peer.state == ConnectionState::ConnectedAuthenticated)
+                .filter_map(|peer| peer.active_conn.as_ref().map(|c| c.outbound_tx.clone()))
+                .collect()
+        };
+        for tx in targets {
+            let _ = tx.try_send(msg.clone());
         }
     }
 

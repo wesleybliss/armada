@@ -652,6 +652,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         heartbeat_interval: Duration::from_millis(args.heartbeat_ms),
         base_backoff: Duration::from_millis(args.backoff_ms),
         max_backoff: Duration::from_millis(max_backoff_ms),
+        transfer_idle_timeout: Duration::from_secs(20),
     };
 
     let bat_provider = Arc::new(StaticBatteryProvider::new(BatteryState::default()));

@@ -256,14 +256,31 @@ class ArmadaForegroundService : Service(), ArmadaController {
 
     private fun handleManagerEvent(evt: ArmadaEvent) {
         when (evt) {
+            is ArmadaEvent.PeerStateChanged -> Log.i(tag, "peer ${evt.deviceId} state -> ${evt.state}")
             is ArmadaEvent.PairingRequested -> showPairingNotification(evt)
             is ArmadaEvent.Paired -> nm.cancel(pairingNotifId(evt.deviceId))
             is ArmadaEvent.PairingRejected -> nm.cancel(pairingNotifId(evt.deviceId))
+            is ArmadaEvent.TransferOffered -> Log.i(
+                tag,
+                "transfer ${evt.transfer.transferId} (${evt.transfer.direction}) started: ${evt.transfer.items.size} file(s), ${evt.transfer.totalBytes} bytes",
+            )
             is ArmadaEvent.TransferProgress -> showTransferProgressNotification(evt)
-            is ArmadaEvent.TransferCompleted -> showTransferDoneNotification(evt.transfer.transferId, "Received/sent ${evt.transfer.items.size} file(s)")
-            is ArmadaEvent.TransferFailed -> showTransferDoneNotification(evt.transfer.transferId, "Transfer failed: ${evt.transfer.error ?: "error"}")
-            is ArmadaEvent.TransferCancelled -> nm.cancel(transferNotifId(evt.transfer.transferId))
-            is ArmadaEvent.SecurityError -> setError("Security error (${evt.code}): ${evt.message}")
+            is ArmadaEvent.TransferCompleted -> {
+                Log.i(tag, "transfer ${evt.transfer.transferId} completed (${evt.transfer.bytesTransferred} bytes)")
+                showTransferDoneNotification(evt.transfer.transferId, "Received/sent ${evt.transfer.items.size} file(s)")
+            }
+            is ArmadaEvent.TransferFailed -> {
+                Log.w(tag, "transfer ${evt.transfer.transferId} failed: ${evt.transfer.error}")
+                showTransferDoneNotification(evt.transfer.transferId, "Transfer failed: ${evt.transfer.error ?: "error"}")
+            }
+            is ArmadaEvent.TransferCancelled -> {
+                Log.i(tag, "transfer ${evt.transfer.transferId} cancelled: ${evt.transfer.error}")
+                nm.cancel(transferNotifId(evt.transfer.transferId))
+            }
+            is ArmadaEvent.SecurityError -> {
+                Log.w(tag, "security error (${evt.code}): ${evt.message}")
+                setError("Security error (${evt.code}): ${evt.message}")
+            }
             else -> Unit
         }
     }

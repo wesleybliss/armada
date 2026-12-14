@@ -38,12 +38,13 @@ impl ArmadaTlsContext {
         let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.key_der.clone()));
 
         let client_verifier = Arc::new(ArmadaCertVerifier { supported });
-        let server_config = ServerConfig::builder_with_provider(provider.clone())
+        let mut server_config = ServerConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
             .map_err(|e| ArmadaError::Tls(format!("server protocol versions failed: {e}")))?
             .with_client_cert_verifier(client_verifier)
             .with_single_cert(cert_chain.clone(), key_der.clone_key())
             .map_err(|e| ArmadaError::Tls(format!("server cert config failed: {e}")))?;
+        server_config.send_tls13_tickets = 0;
 
         let server_verifier = Arc::new(ArmadaCertVerifier { supported });
         let client_config = ClientConfig::builder_with_provider(provider)

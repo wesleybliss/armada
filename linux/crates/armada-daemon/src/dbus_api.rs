@@ -174,7 +174,18 @@ pub fn spawn_dbus_event_bridge(conn: Connection, node: Arc<ArmadaNode>) {
         loop {
             let evt = match rx.recv().await {
                 Ok(e) => e,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    let emitter = iface_ref.signal_emitter();
+                    let peers = node.list_peers().await;
+                    if let Ok(json_str) = serde_json::to_string(&peers) {
+                        let _ = DaemonDbus::devices_changed(emitter, &json_str).await;
+                    }
+                    let transfers = node.list_transfers().await;
+                    if let Ok(json_str) = serde_json::to_string(&transfers) {
+                        let _ = DaemonDbus::transfers_changed(emitter, &json_str).await;
+                    }
+                    continue;
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             };
 
@@ -242,6 +253,12 @@ pub fn spawn_dbus_event_bridge(conn: Connection, node: Arc<ArmadaNode>) {
                             ),
                         )
                         .await;
+                    } else if let ArmadaEvent::TransferFailed { transfer } = evt {
+                        let msg = transfer
+                            .error
+                            .unwrap_or_else(|| "Transfer failed".to_string());
+                        let _ = DaemonDbus::notification(emitter, "Armada Transfer Failed", &msg)
+                            .await;
                     }
                 }
                 ArmadaEvent::SecurityError { code, message, .. } => {

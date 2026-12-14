@@ -12,12 +12,17 @@ import com.gammagamma.armada.protocol.BatteryState
 import com.gammagamma.armada.protocol.BatteryStatusPayload
 import com.gammagamma.armada.protocol.ConnectionState
 import com.gammagamma.armada.protocol.ControlMessage
+import com.gammagamma.armada.protocol.DataStreamFooter
+import com.gammagamma.armada.protocol.DataStreamHeader
 import com.gammagamma.armada.protocol.DeviceType
+import com.gammagamma.armada.protocol.FileAcceptPayload
 import com.gammagamma.armada.protocol.FileOfferItem
 import com.gammagamma.armada.protocol.FileOfferPayload
 import com.gammagamma.armada.protocol.FrameCodec
 import com.gammagamma.armada.protocol.HelloPayload
 import com.gammagamma.armada.protocol.HostPort
+import com.gammagamma.armada.protocol.PairRequestPayload
+import com.gammagamma.armada.protocol.PairResponsePayload
 import com.gammagamma.armada.protocol.ProtocolConstants
 import com.gammagamma.armada.protocol.ProtocolException
 import com.gammagamma.armada.store.AtomicFilePairedDeviceStore
@@ -25,11 +30,13 @@ import com.gammagamma.armada.transfer.DirectoryFileOutputSink
 import com.gammagamma.armada.transfer.LocalFileInputSource
 import com.gammagamma.armada.transfer.TransferStatus
 import com.gammagamma.armada.transport.ArmadaTlsContext
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -443,5 +450,288 @@ class CoreTests {
         assertFalse(mgrA.localInfo().deviceId.isBlank())
         mgrA.shutdown()
         mgrB.shutdown()
+    }
+
+    @Test
+    fun incomingTransferAbruptEofAndStallTimeoutFailCleanly() = runBlocking {
+        val dirA = tmp.newFolder("inc_fail_a")
+        val dirB = tmp.newFolder("inc_fail_b")
+        val dataDirA = File(dirA, "data").apply { mkdirs() }
+        val dlDirA = File(dirA, "downloads").apply { mkdirs() }
+        val mgrA = ArmadaManager(
+            config = testConfig("node-a").copy(
+                heartbeatIntervalMs = 5_000L,
+                transferIdleTimeoutMs = 400L,
+            ),
+            identityStore = FileIdentityStore(dataDirA),
+            pairedStore = AtomicFilePairedDeviceStore(dataDirA),
+            outputSink = DirectoryFileOutputSink(dlDirA),
+        )
+        mgrA.start()
+        val infoA = mgrA.localInfo()
+
+        val idB = FileIdentityStore(dirB).loadOrCreate()
+        val tlsB = ArmadaTlsContext(idB)
+        val ctrlSock = tlsB.connect(InetSocketAddress("127.0.0.1", infoA.tcpPort))
+        val ctrlOut = DataOutputStream(BufferedOutputStream(ctrlSock.outputStream))
+        val ctrlInp = DataInputStream(BufferedInputStream(ctrlSock.inputStream))
+
+        ctrlOut.writeByte(ProtocolConstants.STREAM_CONTROL.toInt())
+        FrameCodec.writeControlMessage(
+            ctrlOut,
+            ControlMessage.Hello(
+                HelloPayload(
+                    deviceId = idB.deviceId,
+                    deviceName = "raw-sender",
+                    deviceType = DeviceType.LINUX,
+                    protocolVersion = ProtocolConstants.PROTOCOL_VERSION,
+                    tcpPort = 55557,
+                    certFingerprint = idB.certFingerprint,
+                ),
+            ),
+        )
+        assertTrue(FrameCodec.readControlMessage(ctrlInp) is ControlMessage.Hello)
+
+        val sas = computeSas(idB.certFingerprint, infoA.certFingerprint)
+        val pairJob = launch(start = CoroutineStart.UNDISPATCHED) {
+            waitForEvent<ArmadaEvent.PairingRequested>(mgrA)
+            mgrA.approvePair(idB.deviceId)
+        }
+        withContext(Dispatchers.IO) {
+            FrameCodec.writeControlMessage(
+                ctrlOut,
+                ControlMessage.PairRequest(
+                    PairRequestPayload(
+                        deviceId = idB.deviceId,
+                        deviceName = "raw-sender",
+                        deviceType = DeviceType.LINUX,
+                        certFingerprint = idB.certFingerprint,
+                        verificationCode = sas,
+                    ),
+                ),
+            )
+        }
+        pairJob.join()
+        withContext(Dispatchers.IO) {
+            while (true) {
+                val m = FrameCodec.readControlMessage(ctrlInp)
+                if (m is ControlMessage.PairResponse && m.payload.accepted) break
+            }
+        }
+
+        // 1. Abrupt EOF mid-transfer
+        val fail1Job = launch(start = CoroutineStart.UNDISPATCHED) {
+            waitForEvent<ArmadaEvent.TransferFailed>(mgrA, timeoutMs = 3000L) {
+                it.transfer.transferId == "t-eof"
+            }
+        }
+        val chunk = ByteArray(65_536) { 0x11 }
+        withContext(Dispatchers.IO) {
+            FrameCodec.writeControlMessage(
+                ctrlOut,
+                ControlMessage.FileOffer(
+                    FileOfferPayload(
+                        transferId = "t-eof",
+                        items = listOf(FileOfferItem("f1", "partial_eof.bin", 1024L * 1024L)),
+                    ),
+                ),
+            )
+            var acc1: FileAcceptPayload? = null
+            while (acc1 == null) {
+                val m = FrameCodec.readControlMessage(ctrlInp)
+                if (m is ControlMessage.FileAccept && m.payload.transferId == "t-eof") {
+                    acc1 = m.payload
+                }
+            }
+            val data1 = tlsB.connect(InetSocketAddress("127.0.0.1", infoA.tcpPort))
+            val out1 = DataOutputStream(BufferedOutputStream(data1.outputStream))
+            out1.writeByte(ProtocolConstants.STREAM_DATA.toInt())
+            FrameCodec.writeJsonFrame(
+                out1,
+                DataStreamHeader(1, "t-eof", "f1", acc1.authToken!!),
+            )
+            out1.writeInt(chunk.size)
+            out1.write(chunk)
+            out1.flush()
+            data1.close()
+        }
+
+        fail1Job.join()
+        assertEquals(
+            TransferStatus.FAILED,
+            mgrA.snapshot.value.transfers.first { it.transferId == "t-eof" }.status,
+        )
+        val leftovers1 = dlDirA.listFiles()?.filter { it.name.endsWith(".armada.part") } ?: emptyList()
+        assertTrue("leftover part files: $leftovers1", leftovers1.isEmpty())
+
+        // 2. Stalled/half-open stream mid-transfer
+        val fail2Job = launch(start = CoroutineStart.UNDISPATCHED) {
+            waitForEvent<ArmadaEvent.TransferFailed>(mgrA, timeoutMs = 3000L) {
+                it.transfer.transferId == "t-stall"
+            }
+        }
+        val data2 = withContext(Dispatchers.IO) {
+            FrameCodec.writeControlMessage(
+                ctrlOut,
+                ControlMessage.FileOffer(
+                    FileOfferPayload(
+                        transferId = "t-stall",
+                        items = listOf(FileOfferItem("f1", "partial_stall.bin", 1024L * 1024L)),
+                    ),
+                ),
+            )
+            var acc2: FileAcceptPayload? = null
+            while (acc2 == null) {
+                val m = FrameCodec.readControlMessage(ctrlInp)
+                if (m is ControlMessage.FileAccept && m.payload.transferId == "t-stall") {
+                    acc2 = m.payload
+                }
+            }
+            val sock = tlsB.connect(InetSocketAddress("127.0.0.1", infoA.tcpPort))
+            val out2 = DataOutputStream(BufferedOutputStream(sock.outputStream))
+            out2.writeByte(ProtocolConstants.STREAM_DATA.toInt())
+            FrameCodec.writeJsonFrame(
+                out2,
+                DataStreamHeader(1, "t-stall", "f1", acc2.authToken!!),
+            )
+            out2.writeInt(chunk.size)
+            out2.write(chunk)
+            out2.flush()
+            sock
+        }
+
+        // Hold data2 open without closing or sending more data
+        fail2Job.join()
+        assertEquals(
+            TransferStatus.FAILED,
+            mgrA.snapshot.value.transfers.first { it.transferId == "t-stall" }.status,
+        )
+        val leftovers2 = dlDirA.listFiles()?.filter { it.name.endsWith(".armada.part") } ?: emptyList()
+        assertTrue("leftover part files: $leftovers2", leftovers2.isEmpty())
+
+        runCatching { data2.close() }
+        runCatching { ctrlSock.close() }
+        mgrA.shutdown()
+    }
+
+    @Test
+    fun outgoingTransferUpdatesSnapshotProgressAndTimesOutOnStalledAck() = runBlocking {
+        val dirA = tmp.newFolder("out_fail_a")
+        val dirB = tmp.newFolder("out_fail_b")
+        val srcDir = tmp.newFolder("out_fail_src")
+        val dataDirA = File(dirA, "data").apply { mkdirs() }
+        val dlDirA = File(dirA, "downloads").apply { mkdirs() }
+
+        val mgrA = ArmadaManager(
+            config = testConfig("node-a").copy(
+                heartbeatIntervalMs = 5_000L,
+                transferIdleTimeoutMs = 400L,
+            ),
+            identityStore = FileIdentityStore(dataDirA),
+            pairedStore = AtomicFilePairedDeviceStore(dataDirA),
+            outputSink = DirectoryFileOutputSink(dlDirA),
+        )
+        mgrA.start()
+
+        val idB = FileIdentityStore(dirB).loadOrCreate()
+        val tlsB = ArmadaTlsContext(idB)
+        val srv = tlsB.createServerSocket(0)
+        val srvPort = srv.localPort
+        val heldSockets = mutableListOf<javax.net.ssl.SSLSocket>()
+
+        val srvJob = launch(Dispatchers.IO) {
+            while (!srv.isClosed) {
+                val sock = runCatching { srv.accept() as javax.net.ssl.SSLSocket }.getOrNull() ?: break
+                launch(Dispatchers.IO) {
+                    sock.startHandshake()
+                    val inp = DataInputStream(BufferedInputStream(sock.inputStream))
+                    val out = DataOutputStream(BufferedOutputStream(sock.outputStream))
+                    val kind = inp.readByte()
+                    if (kind == ProtocolConstants.STREAM_CONTROL) {
+                        FrameCodec.writeControlMessage(
+                            out,
+                            ControlMessage.Hello(
+                                HelloPayload(
+                                    deviceId = idB.deviceId,
+                                    deviceName = "mock-rx",
+                                    deviceType = DeviceType.LINUX,
+                                    protocolVersion = ProtocolConstants.PROTOCOL_VERSION,
+                                    tcpPort = srvPort,
+                                    certFingerprint = idB.certFingerprint,
+                                ),
+                            ),
+                        )
+                        FrameCodec.readControlMessage(inp)
+                        while (!sock.isClosed) {
+                            val m = runCatching { FrameCodec.readControlMessage(inp) }.getOrNull() ?: break
+                            when (m) {
+                                is ControlMessage.PairRequest -> {
+                                    FrameCodec.writeControlMessage(
+                                        out,
+                                        ControlMessage.PairResponse(PairResponsePayload(accepted = true, reason = null)),
+                                    )
+                                }
+                                is ControlMessage.FileOffer -> {
+                                    FrameCodec.writeControlMessage(
+                                        out,
+                                        ControlMessage.FileAccept(
+                                            FileAcceptPayload(
+                                                transferId = m.payload.transferId,
+                                                accepted = true,
+                                                authToken = "mock-token",
+                                                reason = null,
+                                            ),
+                                        ),
+                                    )
+                                }
+                                else -> Unit
+                            }
+                        }
+                    } else if (kind == ProtocolConstants.STREAM_DATA) {
+                        FrameCodec.readJsonFrame<DataStreamHeader>(inp)
+                        while (true) {
+                            val len = inp.readInt()
+                            if (len == 0) break
+                            val buf = ByteArray(len)
+                            inp.readFully(buf)
+                        }
+                        FrameCodec.readJsonFrame<DataStreamFooter>(inp)
+                        // Intentionally do not write DataStreamAck and keep socket open
+                        synchronized(heldSockets) { heldSockets.add(sock) }
+                    }
+                }
+            }
+        }
+
+        val pairedWait = launch(start = CoroutineStart.UNDISPATCHED) { waitForEvent<ArmadaEvent.Paired>(mgrA) }
+        mgrA.requestPairByAddress(HostPort("127.0.0.1", srvPort))
+        pairedWait.join()
+
+        val payload = File(srcDir, "payload.bin").apply { writeBytes(ByteArray(512 * 1024) { 0x33 }) }
+        val sentSnap = mgrA.sendFiles(idB.deviceId, listOf(LocalFileInputSource(payload)))
+
+        val progressObserved = withTimeout(3000L) {
+            mgrA.snapshot.first { snap ->
+                snap.transfers.any {
+                    it.transferId == sentSnap.transferId &&
+                        it.status == TransferStatus.IN_PROGRESS &&
+                        it.bytesTransferred > 0L
+                }
+            }
+        }
+        assertTrue(progressObserved.transfers.any { it.transferId == sentSnap.transferId && it.bytesTransferred > 0L })
+
+        waitForEvent<ArmadaEvent.TransferFailed>(mgrA, timeoutMs = 4000L) {
+            it.transfer.transferId == sentSnap.transferId
+        }
+        assertEquals(
+            TransferStatus.FAILED,
+            mgrA.snapshot.value.transfers.first { it.transferId == sentSnap.transferId }.status,
+        )
+
+        srvJob.cancel()
+        runCatching { srv.close() }
+        synchronized(heldSockets) { heldSockets.forEach { runCatching { it.close() } } }
+        mgrA.shutdown()
     }
 }

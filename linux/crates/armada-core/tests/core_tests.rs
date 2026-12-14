@@ -11,9 +11,11 @@ use tokio::sync::broadcast;
 
 use armada_core::identity::{compute_sas, DeviceIdentity};
 use armada_core::protocol::{
-    read_control_message, read_frame, write_control_message, write_frame, BatteryState,
-    BatteryStatusPayload, ConnectionState, ControlMessage, DeviceType, FileOfferItem,
-    FileOfferPayload, HelloPayload, MAX_FRAME_LEN, PROTOCOL_VERSION, STREAM_CONTROL,
+    read_control_message, read_frame, read_json_frame, write_control_message, write_frame,
+    write_json_frame, BatteryState, BatteryStatusPayload, ConnectionState, ControlMessage,
+    DataStreamFooter, DataStreamHeader, DeviceType, FileAcceptPayload, FileOfferItem,
+    FileOfferPayload, HelloPayload, PairRequestPayload, PairResponsePayload, MAX_FRAME_LEN,
+    PROTOCOL_VERSION, STREAM_CONTROL, STREAM_DATA,
 };
 use armada_core::tls::{peer_cert_fingerprint, ArmadaTlsContext};
 use armada_core::{ArmadaConfig, ArmadaEvent, ArmadaNode, StaticBatteryProvider, TransferStatus};
@@ -545,4 +547,359 @@ async fn udp_discovery_loopback_and_network_change() {
 
     node_a.shutdown().await;
     node_b.shutdown().await;
+}
+
+async fn read_until_file_accept<R: tokio::io::AsyncRead + Unpin>(
+    stream: &mut R,
+    transfer_id: &str,
+) -> FileAcceptPayload {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match read_control_message(stream).await.unwrap() {
+                ControlMessage::FileAccept(acc) if acc.transfer_id == transfer_id => return acc,
+                _ => continue,
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for FileAccept")
+}
+
+#[tokio::test]
+async fn incoming_transfer_abrupt_eof_and_stall_timeout_fail_cleanly() {
+    let dir_a = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+
+    let mut cfg_a = test_config("node-a", dir_a.path());
+    cfg_a.heartbeat_interval = Duration::from_secs(5);
+    cfg_a.transfer_idle_timeout = Duration::from_millis(400);
+    let node_a = ArmadaNode::start(cfg_a, None).await.unwrap();
+    let mut rx_a = node_a.subscribe();
+    let info_a = node_a.local_info().await;
+
+    let id_b = DeviceIdentity::load_or_create(&dir_b.path().join("data")).unwrap();
+    let tls_b = ArmadaTlsContext::new(&id_b).unwrap();
+
+    let tcp = TcpStream::connect(SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        info_a.tcp_port,
+    ))
+    .await
+    .unwrap();
+    let mut ctrl = tls_b
+        .connector
+        .connect(ArmadaTlsContext::dummy_server_name(), tcp)
+        .await
+        .unwrap();
+    ctrl.write_all(&[STREAM_CONTROL]).await.unwrap();
+    write_control_message(
+        &mut ctrl,
+        &ControlMessage::Hello(HelloPayload {
+            device_id: id_b.device_id.clone(),
+            device_name: "raw-sender".into(),
+            device_type: DeviceType::Android,
+            protocol_version: PROTOCOL_VERSION,
+            tcp_port: 55556,
+            cert_fingerprint: id_b.cert_fingerprint.clone(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        read_control_message(&mut ctrl).await.unwrap(),
+        ControlMessage::Hello(_)
+    ));
+
+    let sas = compute_sas(&id_b.cert_fingerprint, &info_a.cert_fingerprint);
+    write_control_message(
+        &mut ctrl,
+        &ControlMessage::PairRequest(PairRequestPayload {
+            device_id: id_b.device_id.clone(),
+            device_name: "raw-sender".into(),
+            device_type: DeviceType::Android,
+            cert_fingerprint: id_b.cert_fingerprint.clone(),
+            verification_code: sas,
+        }),
+    )
+    .await
+    .unwrap();
+    wait_for_event(&mut rx_a, Duration::from_secs(5), |e| {
+        matches!(e, ArmadaEvent::PairingRequested { .. })
+    })
+    .await;
+    node_a.approve_pair(&id_b.device_id).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(
+                read_control_message(&mut ctrl).await.unwrap(),
+                ControlMessage::PairResponse(PairResponsePayload { accepted: true, .. })
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    // 1. Abrupt EOF mid-transfer
+    write_control_message(
+        &mut ctrl,
+        &ControlMessage::FileOffer(FileOfferPayload {
+            transfer_id: "t-eof".into(),
+            items: vec![FileOfferItem {
+                file_id: "f1".into(),
+                name: "partial_eof.bin".into(),
+                size: 1024 * 1024,
+                mime_type: None,
+            }],
+        }),
+    )
+    .await
+    .unwrap();
+    let acc1 = read_until_file_accept(&mut ctrl, "t-eof").await;
+    assert!(acc1.accepted);
+
+    let data_tcp1 = TcpStream::connect(SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        info_a.tcp_port,
+    ))
+    .await
+    .unwrap();
+    let mut data1 = tls_b
+        .connector
+        .connect(ArmadaTlsContext::dummy_server_name(), data_tcp1)
+        .await
+        .unwrap();
+    data1.write_all(&[STREAM_DATA]).await.unwrap();
+    write_json_frame(
+        &mut data1,
+        &DataStreamHeader {
+            version: 1,
+            transfer_id: "t-eof".into(),
+            file_id: "f1".into(),
+            auth_token: acc1.auth_token.unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    write_frame(&mut data1, &vec![0x11u8; 65_536]).await.unwrap();
+    data1.flush().await.unwrap();
+    drop(data1);
+
+    let evt1 = wait_for_event(&mut rx_a, Duration::from_secs(3), |e| {
+        matches!(e, ArmadaEvent::TransferFailed { transfer } if transfer.transfer_id == "t-eof")
+    })
+    .await;
+    if let ArmadaEvent::TransferFailed { transfer } = evt1 {
+        assert_eq!(transfer.status, TransferStatus::Failed);
+    }
+    let snaps1 = node_a.list_transfers().await;
+    assert_eq!(
+        snaps1
+            .iter()
+            .find(|t| t.transfer_id == "t-eof")
+            .unwrap()
+            .status,
+        TransferStatus::Failed
+    );
+    for entry in std::fs::read_dir(dir_a.path().join("downloads")).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().to_string();
+        assert!(!name.ends_with(".armada.part"), "leftover part file: {name}");
+    }
+
+    // 2. Stalled/half-open data stream mid-transfer
+    write_control_message(
+        &mut ctrl,
+        &ControlMessage::FileOffer(FileOfferPayload {
+            transfer_id: "t-stall".into(),
+            items: vec![FileOfferItem {
+                file_id: "f1".into(),
+                name: "partial_stall.bin".into(),
+                size: 1024 * 1024,
+                mime_type: None,
+            }],
+        }),
+    )
+    .await
+    .unwrap();
+    let acc2 = read_until_file_accept(&mut ctrl, "t-stall").await;
+    assert!(acc2.accepted);
+
+    let data_tcp2 = TcpStream::connect(SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        info_a.tcp_port,
+    ))
+    .await
+    .unwrap();
+    let mut data2 = tls_b
+        .connector
+        .connect(ArmadaTlsContext::dummy_server_name(), data_tcp2)
+        .await
+        .unwrap();
+    data2.write_all(&[STREAM_DATA]).await.unwrap();
+    write_json_frame(
+        &mut data2,
+        &DataStreamHeader {
+            version: 1,
+            transfer_id: "t-stall".into(),
+            file_id: "f1".into(),
+            auth_token: acc2.auth_token.unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    write_frame(&mut data2, &vec![0x22u8; 65_536]).await.unwrap();
+    data2.flush().await.unwrap();
+
+    // Hold data2 open without writing more -> idle timeout must fail the transfer
+    let evt2 = wait_for_event(&mut rx_a, Duration::from_secs(3), |e| {
+        matches!(e, ArmadaEvent::TransferFailed { transfer } if transfer.transfer_id == "t-stall")
+    })
+    .await;
+    if let ArmadaEvent::TransferFailed { transfer } = evt2 {
+        assert_eq!(transfer.status, TransferStatus::Failed);
+    }
+    let snaps2 = node_a.list_transfers().await;
+    assert_eq!(
+        snaps2
+            .iter()
+            .find(|t| t.transfer_id == "t-stall")
+            .unwrap()
+            .status,
+        TransferStatus::Failed
+    );
+    for entry in std::fs::read_dir(dir_a.path().join("downloads")).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().to_string();
+        assert!(!name.ends_with(".armada.part"), "leftover part file: {name}");
+    }
+
+    drop(data2);
+    drop(ctrl);
+    node_a.shutdown().await;
+}
+
+#[tokio::test]
+async fn outgoing_transfer_stalled_ack_times_out_and_fails() {
+    let dir_a = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+    let src_dir = TempDir::new().unwrap();
+
+    let mut cfg_a = test_config("node-a", dir_a.path());
+    cfg_a.heartbeat_interval = Duration::from_secs(5);
+    cfg_a.transfer_idle_timeout = Duration::from_millis(400);
+    let node_a = ArmadaNode::start(cfg_a, None).await.unwrap();
+    let mut rx_a = node_a.subscribe();
+
+    let id_b = DeviceIdentity::load_or_create(&dir_b.path().join("data")).unwrap();
+    let tls_b = ArmadaTlsContext::new(&id_b).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+
+    let mock_id = id_b.device_id.clone();
+    let mock_fp = id_b.cert_fingerprint.clone();
+    let mock_port = mock_addr.port();
+    let srv_task = tokio::spawn(async move {
+        let mut held_sockets = Vec::new();
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
+            let tls_b = tls_b.clone();
+            let mock_id = mock_id.clone();
+            let mock_fp = mock_fp.clone();
+            let mut stream = tls_b.acceptor.accept(tcp).await.unwrap();
+            let mut kind = [0u8; 1];
+            stream.read_exact(&mut kind).await.unwrap();
+            if kind[0] == STREAM_CONTROL {
+                write_control_message(
+                    &mut stream,
+                    &ControlMessage::Hello(HelloPayload {
+                        device_id: mock_id.clone(),
+                        device_name: "mock-rx".into(),
+                        device_type: DeviceType::Android,
+                        protocol_version: PROTOCOL_VERSION,
+                        tcp_port: mock_port,
+                        cert_fingerprint: mock_fp.clone(),
+                    }),
+                )
+                .await
+                .unwrap();
+                let _ = read_control_message(&mut stream).await.unwrap();
+                tokio::spawn(async move {
+                    while let Ok(msg) = read_control_message(&mut stream).await {
+                        match msg {
+                            ControlMessage::PairRequest(_) => {
+                                let _ = write_control_message(
+                                    &mut stream,
+                                    &ControlMessage::PairResponse(PairResponsePayload {
+                                        accepted: true,
+                                        reason: None,
+                                    }),
+                                )
+                                .await;
+                            }
+                            ControlMessage::FileOffer(offer) => {
+                                let _ = write_control_message(
+                                    &mut stream,
+                                    &ControlMessage::FileAccept(FileAcceptPayload {
+                                        transfer_id: offer.transfer_id,
+                                        accepted: true,
+                                        auth_token: Some("mock-token".into()),
+                                        reason: None,
+                                    }),
+                                )
+                                .await;
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            } else if kind[0] == STREAM_DATA {
+                let _header: DataStreamHeader = read_json_frame(&mut stream).await.unwrap();
+                loop {
+                    let mut len_buf = [0u8; 4];
+                    stream.read_exact(&mut len_buf).await.unwrap();
+                    let len = u32::from_be_bytes(len_buf) as usize;
+                    if len == 0 {
+                        break;
+                    }
+                    let mut buf = vec![0u8; len];
+                    stream.read_exact(&mut buf).await.unwrap();
+                }
+                let _footer: DataStreamFooter = read_json_frame(&mut stream).await.unwrap();
+                // Intentionally omit DataStreamAck and keep the socket open
+                held_sockets.push(stream);
+            }
+        }
+    });
+
+    node_a.request_pair_by_address(mock_addr).await.unwrap();
+    wait_for_event(&mut rx_a, Duration::from_secs(5), |e| {
+        matches!(e, ArmadaEvent::Paired { .. })
+    })
+    .await;
+
+    let src_file = src_dir.path().join("payload.bin");
+    std::fs::write(&src_file, vec![0x33u8; 512 * 1024]).unwrap();
+    let snap = node_a.send_files(&id_b.device_id, vec![src_file]).await.unwrap();
+
+    let failed = wait_for_event(&mut rx_a, Duration::from_secs(3), |e| {
+        matches!(e, ArmadaEvent::TransferFailed { transfer } if transfer.transfer_id == snap.transfer_id)
+    })
+    .await;
+    if let ArmadaEvent::TransferFailed { transfer } = failed {
+        assert_eq!(transfer.status, TransferStatus::Failed);
+    }
+    let snaps = node_a.list_transfers().await;
+    assert_eq!(
+        snaps
+            .iter()
+            .find(|t| t.transfer_id == snap.transfer_id)
+            .unwrap()
+            .status,
+        TransferStatus::Failed
+    );
+
+    srv_task.abort();
+    node_a.shutdown().await;
 }
