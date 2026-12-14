@@ -1,0 +1,1358 @@
+package com.gammagamma.armada.manager
+
+import com.gammagamma.armada.battery.BatteryProvider
+import com.gammagamma.armada.battery.StaticBatteryProvider
+import com.gammagamma.armada.crypto.DeviceIdentity
+import com.gammagamma.armada.crypto.IdentityStore
+import com.gammagamma.armada.crypto.computeSas
+import com.gammagamma.armada.discovery.DiscoveryEvent
+import com.gammagamma.armada.discovery.DiscoverySource
+import com.gammagamma.armada.discovery.MdnsDiscoveryProvider
+import com.gammagamma.armada.discovery.NoopMdnsProvider
+import com.gammagamma.armada.discovery.UdpDiscoveryEngine
+import com.gammagamma.armada.protocol.BatteryState
+import com.gammagamma.armada.protocol.BatteryStatusPayload
+import com.gammagamma.armada.protocol.ConnectionState
+import com.gammagamma.armada.protocol.ControlMessage
+import com.gammagamma.armada.protocol.DeviceType
+import com.gammagamma.armada.protocol.ErrorPayload
+import com.gammagamma.armada.protocol.FileAcceptPayload
+import com.gammagamma.armada.protocol.FileCancelPayload
+import com.gammagamma.armada.protocol.FileCompletePayload
+import com.gammagamma.armada.protocol.FileOfferItem
+import com.gammagamma.armada.protocol.FileOfferPayload
+import com.gammagamma.armada.protocol.FileProgressPayload
+import com.gammagamma.armada.protocol.FrameCodec
+import com.gammagamma.armada.protocol.HelloPayload
+import com.gammagamma.armada.protocol.HostPort
+import com.gammagamma.armada.protocol.PairRequestPayload
+import com.gammagamma.armada.protocol.PairResponsePayload
+import com.gammagamma.armada.protocol.PingPayload
+import com.gammagamma.armada.protocol.PongPayload
+import com.gammagamma.armada.protocol.ProtocolConstants
+import com.gammagamma.armada.protocol.UnpairPayload
+import com.gammagamma.armada.store.PairedDeviceRecord
+import com.gammagamma.armada.store.PairedDeviceStore
+import com.gammagamma.armada.transfer.DataStreamIo
+import com.gammagamma.armada.transfer.FileInputSource
+import com.gammagamma.armada.transfer.FileOutputSink
+import com.gammagamma.armada.transfer.TransferRegistry
+import com.gammagamma.armada.transfer.TransferSnapshot
+import com.gammagamma.armada.transfer.TransferStatus
+import com.gammagamma.armada.transfer.sanitizeFilename
+import com.gammagamma.armada.transport.ArmadaTlsContext
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.IOException
+import java.net.InetSocketAddress
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import javax.net.ssl.SSLServerSocket
+import javax.net.ssl.SSLSocket
+import kotlin.math.min
+import kotlin.random.Random
+
+data class ArmadaConfig(
+    val deviceName: String,
+    val deviceType: DeviceType = DeviceType.ANDROID,
+    val tcpPort: Int = ProtocolConstants.DEFAULT_TCP_PORT,
+    val udpPort: Int = ProtocolConstants.DEFAULT_UDP_PORT,
+    val enableUdp: Boolean = true,
+    val udpBroadcastIntervalMs: Long = 20_000L,
+    val udpUnicastTargets: List<HostPort> = emptyList(),
+    val heartbeatIntervalMs: Long = 10_000L,
+    val baseBackoffMs: Long = 1_000L,
+    val maxBackoffMs: Long = 30_000L,
+)
+
+@Serializable
+data class LocalInfo(
+    @SerialName("device_id") val deviceId: String,
+    @SerialName("device_name") val deviceName: String,
+    @SerialName("device_type") val deviceType: DeviceType,
+    @SerialName("tcp_port") val tcpPort: Int,
+    @SerialName("udp_port") val udpPort: Int?,
+    @SerialName("cert_fingerprint") val certFingerprint: String,
+    @SerialName("spki_fingerprint") val spkiFingerprint: String,
+)
+
+@Serializable
+data class PendingPairInfo(
+    @SerialName("device_id") val deviceId: String,
+    @SerialName("device_name") val deviceName: String,
+    @SerialName("device_type") val deviceType: DeviceType,
+    @SerialName("verification_code") val verificationCode: String,
+    @SerialName("cert_fingerprint") val certFingerprint: String,
+    val incoming: Boolean,
+)
+
+@Serializable
+data class PeerSnapshot(
+    @SerialName("device_id") val deviceId: String,
+    @SerialName("device_name") val deviceName: String,
+    @SerialName("device_type") val deviceType: DeviceType,
+    val paired: Boolean,
+    val state: ConnectionState,
+    @SerialName("known_addresses") val knownAddresses: List<HostPort>,
+    @SerialName("discovered_addrs") val discoveredAddrs: List<HostPort>,
+    @SerialName("cert_fingerprint") val certFingerprint: String?,
+    val battery: BatteryState?,
+    @SerialName("pending_pairing") val pendingPairing: PendingPairInfo?,
+)
+
+@Serializable
+data class ArmadaSnapshot(
+    @SerialName("local_info") val localInfo: LocalInfo? = null,
+    val peers: List<PeerSnapshot> = emptyList(),
+    val transfers: List<TransferSnapshot> = emptyList(),
+    @SerialName("pending_pair_requests") val pendingPairRequests: List<PendingPairInfo> = emptyList(),
+)
+
+sealed interface ArmadaEvent {
+    data class DiscoveryFound(
+        val deviceId: String,
+        val deviceName: String,
+        val deviceType: DeviceType,
+        val addr: HostPort,
+        val source: DiscoverySource,
+    ) : ArmadaEvent
+
+    data class DiscoveryLost(
+        val deviceId: String,
+        val source: DiscoverySource,
+    ) : ArmadaEvent
+
+    data class PeerStateChanged(
+        val deviceId: String,
+        val state: ConnectionState,
+    ) : ArmadaEvent
+
+    data class PairingRequested(
+        val deviceId: String,
+        val deviceName: String,
+        val deviceType: DeviceType,
+        val verificationCode: String,
+        val certFingerprint: String,
+    ) : ArmadaEvent
+
+    data class Paired(
+        val deviceId: String,
+        val deviceName: String,
+        val deviceType: DeviceType,
+        val certFingerprint: String,
+    ) : ArmadaEvent
+
+    data class PairingRejected(
+        val deviceId: String,
+        val reason: String?,
+    ) : ArmadaEvent
+
+    data class Unpaired(
+        val deviceId: String,
+        val reason: String?,
+    ) : ArmadaEvent
+
+    data class BatteryUpdated(
+        val deviceId: String,
+        val battery: BatteryState,
+    ) : ArmadaEvent
+
+    data class TransferOffered(val transfer: TransferSnapshot) : ArmadaEvent
+    data class TransferProgress(val transfer: TransferSnapshot) : ArmadaEvent
+    data class TransferCompleted(val transfer: TransferSnapshot) : ArmadaEvent
+    data class TransferCancelled(val transfer: TransferSnapshot) : ArmadaEvent
+    data class TransferFailed(val transfer: TransferSnapshot) : ArmadaEvent
+    data class SecurityError(
+        val deviceId: String?,
+        val addr: HostPort?,
+        val code: String,
+        val message: String,
+    ) : ArmadaEvent
+}
+
+private class ActiveConnHandle(
+    val connId: Long,
+    val isOutbound: Boolean,
+    val remoteListenAddr: HostPort,
+    val tlsPeerFp: String,
+    val socket: SSLSocket,
+    val outboundChannel: Channel<ControlMessage>,
+    val closed: AtomicBoolean,
+    val probeDeadlineMs: AtomicLong,
+    val probeTrigger: Channel<Unit>,
+) {
+    fun closeNow() {
+        if (closed.compareAndSet(false, true)) {
+            outboundChannel.close()
+            probeTrigger.close()
+            runCatching { socket.close() }
+        }
+    }
+}
+
+private class PeerRuntime(
+    val deviceId: String,
+    var deviceName: String,
+    var deviceType: DeviceType,
+    var state: ConnectionState = ConnectionState.DISCONNECTED,
+    val discoveredAddrs: MutableList<HostPort> = mutableListOf(),
+    var certFingerprint: String? = null,
+    var battery: BatteryState? = null,
+    var pendingPairing: PendingPairInfo? = null,
+    var keyMismatchBlocked: Boolean = false,
+    var activeConn: ActiveConnHandle? = null,
+    val reconnectWake: Channel<Unit> = Channel(Channel.CONFLATED),
+) {
+    fun pushDiscoveredAddr(addr: HostPort) {
+        discoveredAddrs.removeAll { it == addr }
+        discoveredAddrs.add(0, addr)
+        while (discoveredAddrs.size > 5) discoveredAddrs.removeAt(discoveredAddrs.size - 1)
+    }
+}
+
+class ArmadaManager(
+    private val config: ArmadaConfig,
+    private val identityStore: IdentityStore,
+    private val pairedStore: PairedDeviceStore,
+    private val outputSink: FileOutputSink,
+    private val mdnsProvider: MdnsDiscoveryProvider = NoopMdnsProvider,
+    private val batteryProvider: BatteryProvider = StaticBatteryProvider(),
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private lateinit var identity: DeviceIdentity
+    private lateinit var tlsCtx: ArmadaTlsContext
+    private var serverSocket: SSLServerSocket? = null
+    private var udpEngine: UdpDiscoveryEngine? = null
+    private var actualTcpPort: Int = 0
+    private var actualUdpPort: Int? = null
+
+    private val transfers = TransferRegistry()
+    private val peersMutex = Mutex()
+    private val peers = linkedMapOf<String, PeerRuntime>()
+    private val reconnectActive = ConcurrentHashMap.newKeySet<String>()
+    private val nextConnId = AtomicLong(1L)
+    private val started = AtomicBoolean(false)
+    private val stopped = AtomicBoolean(false)
+
+    private val _events = MutableSharedFlow<ArmadaEvent>(extraBufferCapacity = 512)
+    val events: SharedFlow<ArmadaEvent> = _events.asSharedFlow()
+
+    private val _snapshot = MutableStateFlow(ArmadaSnapshot())
+    val snapshot: StateFlow<ArmadaSnapshot> = _snapshot.asStateFlow()
+
+    suspend fun start() {
+        if (!started.compareAndSet(false, true)) return
+        identity = identityStore.loadOrCreate()
+        tlsCtx = ArmadaTlsContext(identity)
+
+        val srv = tlsCtx.createServerSocket(config.tcpPort)
+        serverSocket = srv
+        actualTcpPort = srv.localPort
+
+        val initialPaired = pairedStore.list()
+        peersMutex.withLock {
+            for (rec in initialPaired) {
+                peers[rec.deviceId] = PeerRuntime(
+                    deviceId = rec.deviceId,
+                    deviceName = rec.deviceName,
+                    deviceType = rec.deviceType,
+                    state = ConnectionState.RECONNECTING,
+                    certFingerprint = rec.certFingerprint,
+                )
+            }
+        }
+
+        if (config.enableUdp) {
+            val engine = UdpDiscoveryEngine(
+                deviceId = identity.deviceId,
+                deviceName = config.deviceName,
+                deviceType = config.deviceType,
+                tcpPort = actualTcpPort,
+                udpPort = config.udpPort,
+                fpPrefix = identity.fpPrefix(),
+                broadcastIntervalMs = config.udpBroadcastIntervalMs,
+                unicastTargets = config.udpUnicastTargets,
+            ) { evt ->
+                scope.launch { handleDiscoveryEvent(evt) }
+            }
+            engine.start(scope)
+            udpEngine = engine
+            actualUdpPort = engine.localPort
+        }
+
+        mdnsProvider.start(
+            deviceId = identity.deviceId,
+            deviceName = config.deviceName,
+            deviceType = config.deviceType,
+            tcpPort = actualTcpPort,
+            fpPrefix = identity.fpPrefix(),
+        ) { evt ->
+            scope.launch { handleDiscoveryEvent(evt) }
+        }
+
+        // TCP accept loop
+        scope.launch(Dispatchers.IO) {
+            while (isActive && !stopped.get() && !srv.isClosed) {
+                try {
+                    val client = srv.accept() as SSLSocket
+                    launch(Dispatchers.IO) {
+                        handleInboundSocket(client)
+                    }
+                } catch (_: Throwable) {
+                    if (srv.isClosed || stopped.get()) break
+                    delay(100)
+                }
+            }
+        }
+
+        // Battery updates broadcaster
+        scope.launch {
+            var first = true
+            batteryProvider.state.collect { state ->
+                if (first) {
+                    first = false
+                    return@collect
+                }
+                broadcastBatteryState(state)
+            }
+        }
+
+        refreshSnapshot()
+
+        for (rec in initialPaired) {
+            spawnReconnectLoop(rec.deviceId)
+        }
+    }
+
+    fun localInfo(): LocalInfo = LocalInfo(
+        deviceId = identity.deviceId,
+        deviceName = config.deviceName,
+        deviceType = config.deviceType,
+        tcpPort = actualTcpPort,
+        udpPort = actualUdpPort,
+        certFingerprint = identity.certFingerprint,
+        spkiFingerprint = identity.spkiFingerprint,
+    )
+
+    suspend fun listPeers(): List<PeerSnapshot> {
+        val pairedMap = pairedStore.list().associateBy { it.deviceId }
+        return peersMutex.withLock {
+            peers.values.map { p ->
+                val rec = pairedMap[p.deviceId]
+                PeerSnapshot(
+                    deviceId = p.deviceId,
+                    deviceName = p.deviceName,
+                    deviceType = p.deviceType,
+                    paired = rec != null,
+                    state = p.state,
+                    knownAddresses = rec?.knownAddresses ?: emptyList(),
+                    discoveredAddrs = p.discoveredAddrs.toList(),
+                    certFingerprint = p.certFingerprint,
+                    battery = p.battery,
+                    pendingPairing = p.pendingPairing,
+                )
+            }.sortedWith(compareBy<PeerSnapshot> { it.deviceName }.thenBy { it.deviceId })
+        }
+    }
+
+    suspend fun listTransfers(): List<TransferSnapshot> = transfers.listSnapshots()
+
+    suspend fun listPendingPairRequests(): List<PendingPairInfo> = peersMutex.withLock {
+        peers.values.mapNotNull { it.pendingPairing }.filter { it.incoming }
+    }
+
+    fun triggerDiscovery() {
+        udpEngine?.triggerProbe()
+        mdnsProvider.refresh()
+    }
+
+    suspend fun onNetworkChanged() {
+        triggerDiscovery()
+        val probeWindow = min(2500L, maxOf(400L, config.heartbeatIntervalMs * 2))
+        val now = System.currentTimeMillis()
+        val toWake = mutableListOf<String>()
+
+        peersMutex.withLock {
+            for (peer in peers.values) {
+                val conn = peer.activeConn
+                if (conn != null && !conn.closed.get()) {
+                    conn.probeDeadlineMs.compareAndSet(0L, now + probeWindow)
+                    conn.probeTrigger.trySend(Unit)
+                } else if (pairedStore.isPaired(peer.deviceId) && !peer.keyMismatchBlocked) {
+                    peer.reconnectWake.trySend(Unit)
+                    toWake.add(peer.deviceId)
+                }
+            }
+        }
+        toWake.forEach { spawnReconnectLoop(it) }
+    }
+
+    suspend fun connectByAddress(addr: HostPort): String = connectOutboundAndHello(addr)
+
+    suspend fun connectPeer(deviceId: String) {
+        val candidates = linkedSetOf<HostPort>()
+        pairedStore.get(deviceId)?.knownAddresses?.let { candidates.addAll(it) }
+        peersMutex.withLock {
+            peers[deviceId]?.discoveredAddrs?.let { candidates.addAll(it) }
+        }
+        if (candidates.isEmpty()) {
+            throw IOException("no known or discovered addresses for $deviceId")
+        }
+        var lastErr: Throwable? = null
+        for (addr in candidates) {
+            try {
+                connectOutboundAndHello(addr)
+                return
+            } catch (t: Throwable) {
+                lastErr = t
+            }
+        }
+        throw lastErr ?: IOException("failed to connect to $deviceId")
+    }
+
+    suspend fun requestPair(deviceId: String): String {
+        if (pairedStore.isPaired(deviceId)) {
+            throw IllegalStateException("device $deviceId is already paired")
+        }
+        val hasConn = peersMutex.withLock {
+            val c = peers[deviceId]?.activeConn
+            c != null && !c.closed.get()
+        }
+        if (!hasConn) {
+            connectPeer(deviceId)
+        }
+
+        val (outbound, sas, remoteName, remoteType, remoteFp) = peersMutex.withLock {
+            val p = peers[deviceId] ?: throw IOException("device not found: $deviceId")
+            val c = p.activeConn?.takeIf { !it.closed.get() } ?: throw IOException("device not connected: $deviceId")
+            val code = computeSas(identity.certFingerprint, c.tlsPeerFp)
+            p.pendingPairing = PendingPairInfo(
+                deviceId = deviceId,
+                deviceName = p.deviceName,
+                deviceType = p.deviceType,
+                verificationCode = code,
+                certFingerprint = c.tlsPeerFp,
+                incoming = false,
+            )
+            Tuple5(c.outboundChannel, code, p.deviceName, p.deviceType, c.tlsPeerFp)
+        }
+
+        outbound.send(
+            ControlMessage.PairRequest(
+                PairRequestPayload(
+                    deviceId = identity.deviceId,
+                    deviceName = config.deviceName,
+                    deviceType = config.deviceType,
+                    certFingerprint = identity.certFingerprint,
+                    verificationCode = sas,
+                ),
+            ),
+        )
+        refreshSnapshot()
+        return sas
+    }
+
+    suspend fun requestPairByAddress(addr: HostPort): Pair<String, String> {
+        val id = connectOutboundAndHello(addr)
+        val sas = requestPair(id)
+        return id to sas
+    }
+
+    suspend fun approvePair(deviceId: String) {
+        respondPair(deviceId, accepted = true, reason = null)
+    }
+
+    suspend fun rejectPair(deviceId: String, reason: String? = null) {
+        respondPair(deviceId, accepted = false, reason = reason)
+    }
+
+    private suspend fun respondPair(deviceId: String, accepted: Boolean, reason: String?) {
+        val (outbound, listenAddr, remoteFp, devName, devType) = peersMutex.withLock {
+            val p = peers[deviceId] ?: throw IOException("device not found: $deviceId")
+            val pending = p.pendingPairing ?: throw IllegalStateException("no pending pair request for $deviceId")
+            p.pendingPairing = null
+            val c = p.activeConn?.takeIf { !it.closed.get() } ?: throw IOException("device not connected: $deviceId")
+            if (accepted) {
+                p.state = ConnectionState.CONNECTED_AUTHENTICATED
+            }
+            Tuple5(c.outboundChannel, c.remoteListenAddr, pending.certFingerprint, p.deviceName, p.deviceType)
+        }
+
+        if (accepted) {
+            val now = System.currentTimeMillis()
+            pairedStore.upsert(
+                PairedDeviceRecord(
+                    deviceId = deviceId,
+                    deviceName = devName,
+                    deviceType = devType,
+                    certFingerprint = remoteFp,
+                    knownAddresses = listOf(listenAddr),
+                    pairedAtMs = now,
+                    lastSeenMs = now,
+                ),
+            )
+        }
+
+        outbound.send(ControlMessage.PairResponse(PairResponsePayload(accepted = accepted, reason = reason)))
+
+        if (accepted) {
+            emit(ArmadaEvent.Paired(deviceId, devName, devType, remoteFp))
+            emit(ArmadaEvent.PeerStateChanged(deviceId, ConnectionState.CONNECTED_AUTHENTICATED))
+            val bat = batteryProvider.current()
+            outbound.trySend(
+                ControlMessage.BatteryStatus(
+                    BatteryStatusPayload(bat.level, bat.isCharging, bat.isPresent),
+                ),
+            )
+        } else {
+            emit(ArmadaEvent.PairingRejected(deviceId, reason))
+        }
+        refreshSnapshot()
+    }
+
+    suspend fun unpairDevice(deviceId: String) {
+        val removed = pairedStore.remove(deviceId)
+        val conn = peersMutex.withLock {
+            val p = peers[deviceId] ?: return@withLock null
+            p.battery = null
+            p.pendingPairing = null
+            p.keyMismatchBlocked = false
+            p.state = ConnectionState.DISCONNECTED
+            p.activeConn
+        }
+        if (conn != null && !conn.closed.get()) {
+            runCatching {
+                conn.outboundChannel.trySend(ControlMessage.Unpair(UnpairPayload(reason = "user_removed")))
+                delay(40)
+            }
+            conn.closeNow()
+        }
+        if (removed != null) {
+            emit(ArmadaEvent.Unpaired(deviceId, "user_removed"))
+            emit(ArmadaEvent.PeerStateChanged(deviceId, ConnectionState.DISCONNECTED))
+        }
+        refreshSnapshot()
+    }
+
+    suspend fun updateLocalBattery(state: BatteryState) {
+        if (batteryProvider is StaticBatteryProvider) {
+            batteryProvider.set(state)
+        } else {
+            broadcastBatteryState(state)
+        }
+    }
+
+    private suspend fun broadcastBatteryState(state: BatteryState) {
+        val msg = ControlMessage.BatteryStatus(
+            BatteryStatusPayload(state.level, state.isCharging, state.isPresent),
+        )
+        val chans = peersMutex.withLock {
+            peers.values
+                .filter { it.state == ConnectionState.CONNECTED_AUTHENTICATED }
+                .mapNotNull { it.activeConn?.takeIf { c -> !c.closed.get() }?.outboundChannel }
+        }
+        for (ch in chans) {
+            ch.trySend(msg)
+        }
+    }
+
+    suspend fun sendFiles(deviceId: String, sources: List<FileInputSource>): TransferSnapshot {
+        if (sources.isEmpty()) throw IllegalArgumentException("no files provided")
+        if (!pairedStore.isPaired(deviceId)) throw IllegalStateException("device $deviceId is not paired")
+
+        val outbound = peersMutex.withLock {
+            val p = peers[deviceId] ?: throw IOException("device not found: $deviceId")
+            if (p.state != ConnectionState.CONNECTED_AUTHENTICATED) {
+                throw IOException("device $deviceId is not authenticated")
+            }
+            p.activeConn?.takeIf { !it.closed.get() }?.outboundChannel
+                ?: throw IOException("device $deviceId is not connected")
+        }
+
+        val items = sources.mapIndexed { idx, src ->
+            FileOfferItem(
+                fileId = "f-$idx-${UUID.randomUUID().toString().replace("-", "")}",
+                name = sanitizeFilename(src.name),
+                size = src.size,
+                mimeType = src.mimeType,
+            )
+        }
+        val transferId = UUID.randomUUID().toString()
+        val snap = transfers.registerOutgoing(transferId, deviceId, items.zip(sources))
+
+        outbound.send(ControlMessage.FileOffer(FileOfferPayload(transferId, items)))
+        emit(ArmadaEvent.TransferOffered(snap))
+        refreshSnapshot()
+        return snap
+    }
+
+    suspend fun cancelTransfer(transferId: String) {
+        cancelTransferInternal(transferId, "cancelled_by_user")
+    }
+
+    private suspend fun cancelTransferInternal(transferId: String, reason: String) {
+        val (peerId, snap) = transfers.cancelTransfer(transferId, reason)
+            ?: throw IOException("transfer not active or unknown: $transferId")
+        val ch = peersMutex.withLock { peers[peerId]?.activeConn?.takeIf { !it.closed.get() }?.outboundChannel }
+        ch?.trySend(ControlMessage.FileCancel(FileCancelPayload(transferId, reason)))
+        emit(ArmadaEvent.TransferCancelled(snap))
+        refreshSnapshot()
+    }
+
+    suspend fun shutdown() {
+        if (!stopped.compareAndSet(false, true)) return
+        udpEngine?.stop()
+        runCatching { mdnsProvider.stop() }
+        batteryProvider.stop()
+        runCatching { serverSocket?.close() }
+        peersMutex.withLock {
+            for (p in peers.values) {
+                p.activeConn?.closeNow()
+                p.reconnectWake.close()
+            }
+        }
+        scope.cancel()
+    }
+
+    private fun emit(event: ArmadaEvent) {
+        _events.tryEmit(event)
+    }
+
+    private suspend fun refreshSnapshot() {
+        if (!started.get() || stopped.get()) return
+        _snapshot.value = ArmadaSnapshot(
+            localInfo = localInfo(),
+            peers = listPeers(),
+            transfers = listTransfers(),
+            pendingPairRequests = listPendingPairRequests(),
+        )
+    }
+
+    private suspend fun handleDiscoveryEvent(evt: DiscoveryEvent) {
+        when (evt) {
+            is DiscoveryEvent.Found -> {
+                val dev = evt.device
+                if (dev.deviceId == identity.deviceId) return
+                val isPaired = pairedStore.isPaired(dev.deviceId)
+                var wakeReconnect = false
+                var blocked = false
+                peersMutex.withLock {
+                    val entry = peers.getOrPut(dev.deviceId) {
+                        PeerRuntime(dev.deviceId, dev.deviceName, dev.deviceType)
+                    }
+                    entry.deviceName = dev.deviceName
+                    entry.deviceType = dev.deviceType
+                    entry.pushDiscoveredAddr(dev.addr)
+                    blocked = entry.keyMismatchBlocked
+                    if (isPaired && !blocked && entry.state != ConnectionState.CONNECTED_AUTHENTICATED) {
+                        wakeReconnect = true
+                        entry.reconnectWake.trySend(Unit)
+                    }
+                }
+                if (isPaired) {
+                    pairedStore.recordAddress(dev.deviceId, dev.addr)
+                }
+                emit(ArmadaEvent.DiscoveryFound(dev.deviceId, dev.deviceName, dev.deviceType, dev.addr, dev.source))
+                refreshSnapshot()
+                if (wakeReconnect && !blocked) {
+                    spawnReconnectLoop(dev.deviceId)
+                }
+            }
+            is DiscoveryEvent.Lost -> {
+                emit(ArmadaEvent.DiscoveryLost(evt.deviceId, evt.source))
+            }
+        }
+    }
+
+    private suspend fun handleInboundSocket(socket: SSLSocket) {
+        try {
+            socket.soTimeout = 5000
+            socket.startHandshake()
+            val tlsPeerFp = ArmadaTlsContext.peerFingerprint(socket)
+            val inp = DataInputStream(BufferedInputStream(socket.inputStream))
+            val out = DataOutputStream(BufferedOutputStream(socket.outputStream))
+            val streamType = inp.readByte()
+            socket.soTimeout = 0
+
+            val remoteHost = socket.inetAddress?.hostAddress?.substringBefore('%') ?: "127.0.0.1"
+            val remoteSocketAddr = HostPort(remoteHost, socket.port)
+
+            when (streamType) {
+                ProtocolConstants.STREAM_CONTROL -> {
+                    runControlConnection(
+                        socket = socket,
+                        inp = inp,
+                        out = out,
+                        peerSocketAddr = remoteSocketAddr,
+                        tlsPeerFp = tlsPeerFp,
+                        isOutbound = false,
+                        ready = null,
+                    )
+                }
+                ProtocolConstants.STREAM_DATA -> {
+                    handleInboundDataStream(socket, inp, out, tlsPeerFp)
+                }
+                else -> {
+                    runCatching { socket.close() }
+                }
+            }
+        } catch (_: Throwable) {
+            runCatching { socket.close() }
+        }
+    }
+
+    private suspend fun connectOutboundAndHello(addr: HostPort): String {
+        val (socket, tlsPeerFp, inp, out) = withContext(Dispatchers.IO) {
+            val s = tlsCtx.connect(InetSocketAddress(addr.host, addr.port), timeoutMs = 3000)
+            val fp = ArmadaTlsContext.peerFingerprint(s)
+            val o = DataOutputStream(BufferedOutputStream(s.outputStream))
+            val i = DataInputStream(BufferedInputStream(s.inputStream))
+            o.writeByte(ProtocolConstants.STREAM_CONTROL.toInt())
+            o.flush()
+            Tuple4(s, fp, i, o)
+        }
+
+        val ready = CompletableDeferred<String>()
+        scope.launch(Dispatchers.IO) {
+            runControlConnection(
+                socket = socket,
+                inp = inp,
+                out = out,
+                peerSocketAddr = addr,
+                tlsPeerFp = tlsPeerFp,
+                isOutbound = true,
+                ready = ready,
+            )
+        }
+        return withTimeout(5000L) { ready.await() }
+    }
+
+    private suspend fun runControlConnection(
+        socket: SSLSocket,
+        inp: DataInputStream,
+        out: DataOutputStream,
+        peerSocketAddr: HostPort,
+        tlsPeerFp: String,
+        isOutbound: Boolean,
+        ready: CompletableDeferred<String>?,
+    ) {
+        var connId = 0L
+        var peerId: String? = null
+        var connHandle: ActiveConnHandle? = null
+
+        try {
+            val hello = ControlMessage.Hello(
+                HelloPayload(
+                    deviceId = identity.deviceId,
+                    deviceName = config.deviceName,
+                    deviceType = config.deviceType,
+                    protocolVersion = ProtocolConstants.PROTOCOL_VERSION,
+                    tcpPort = actualTcpPort,
+                    certFingerprint = identity.certFingerprint,
+                ),
+            )
+            FrameCodec.writeControlMessage(out, hello)
+
+            socket.soTimeout = 5000
+            val firstMsg = FrameCodec.readControlMessage(inp)
+            socket.soTimeout = 0
+
+            val remoteHello = (firstMsg as? ControlMessage.Hello)?.payload
+                ?: throw IOException("expected hello as first frame, got ${firstMsg.msgType}")
+
+            if (remoteHello.protocolVersion != ProtocolConstants.PROTOCOL_VERSION) {
+                val err = IOException("protocol version mismatch: ${remoteHello.protocolVersion}")
+                runCatching {
+                    FrameCodec.writeControlMessage(
+                        out,
+                        ControlMessage.Error(ErrorPayload("PROTOCOL_ERROR", err.message ?: "version mismatch")),
+                    )
+                }
+                throw err
+            }
+            if (remoteHello.deviceId == identity.deviceId) {
+                throw IOException("cannot connect to self")
+            }
+            if (!remoteHello.certFingerprint.equals(tlsPeerFp, ignoreCase = true)) {
+                val msg = "hello cert_fingerprint does not match TLS leaf certificate"
+                runCatching {
+                    FrameCodec.writeControlMessage(out, ControlMessage.Error(ErrorPayload("KEY_MISMATCH", msg)))
+                }
+                emit(ArmadaEvent.SecurityError(remoteHello.deviceId, peerSocketAddr, "KEY_MISMATCH", msg))
+                throw SecurityException(msg)
+            }
+
+            val rId = remoteHello.deviceId
+            peerId = rId
+            val remoteListenAddr = HostPort(peerSocketAddr.host, remoteHello.tcpPort)
+
+            val pairedRec = pairedStore.get(rId)
+            val isPaired = if (pairedRec != null) {
+                if (!pairedRec.certFingerprint.equals(tlsPeerFp, ignoreCase = true)) {
+                    val msg = "certificate fingerprint mismatch for paired device $rId: expected ${pairedRec.certFingerprint}, got $tlsPeerFp"
+                    runCatching {
+                        FrameCodec.writeControlMessage(out, ControlMessage.Error(ErrorPayload("KEY_MISMATCH", msg)))
+                    }
+                    peersMutex.withLock {
+                        val entry = peers.getOrPut(rId) {
+                            PeerRuntime(rId, remoteHello.deviceName, remoteHello.deviceType)
+                        }
+                        entry.keyMismatchBlocked = true
+                        entry.state = ConnectionState.DISCONNECTED
+                    }
+                    emit(ArmadaEvent.SecurityError(rId, peerSocketAddr, "KEY_MISMATCH", msg))
+                    emit(ArmadaEvent.PeerStateChanged(rId, ConnectionState.DISCONNECTED))
+                    refreshSnapshot()
+                    throw SecurityException(msg)
+                }
+                true
+            } else {
+                false
+            }
+
+            connId = nextConnId.getAndIncrement()
+            val outboundChan = Channel<ControlMessage>(capacity = 128)
+            val closed = AtomicBoolean(false)
+            val lastActivityMs = AtomicLong(System.currentTimeMillis())
+            val probeDeadlineMs = AtomicLong(0L)
+            val probeTrigger = Channel<Unit>(Channel.CONFLATED)
+
+            val handle = ActiveConnHandle(
+                connId = connId,
+                isOutbound = isOutbound,
+                remoteListenAddr = remoteListenAddr,
+                tlsPeerFp = tlsPeerFp,
+                socket = socket,
+                outboundChannel = outboundChan,
+                closed = closed,
+                probeDeadlineMs = probeDeadlineMs,
+                probeTrigger = probeTrigger,
+            )
+
+            var keepThisConn = true
+            val newState = if (isPaired) ConnectionState.CONNECTED_AUTHENTICATED else ConnectionState.CONNECTED_UNPAIRED
+
+            peersMutex.withLock {
+                val entry = peers.getOrPut(rId) {
+                    PeerRuntime(rId, remoteHello.deviceName, remoteHello.deviceType)
+                }
+                entry.deviceName = remoteHello.deviceName
+                entry.deviceType = remoteHello.deviceType
+                entry.certFingerprint = tlsPeerFp
+                entry.keyMismatchBlocked = false
+                entry.pushDiscoveredAddr(remoteListenAddr)
+
+                val existing = entry.activeConn
+                if (existing != null && !existing.closed.get()) {
+                    if (existing.isOutbound != isOutbound) {
+                        val preferOutbound = identity.deviceId < rId
+                        if (isOutbound != preferOutbound) {
+                            keepThisConn = false
+                        } else {
+                            existing.closeNow()
+                        }
+                    } else {
+                        existing.closeNow()
+                    }
+                }
+
+                if (keepThisConn) {
+                    entry.state = newState
+                    entry.activeConn = handle
+                }
+            }
+
+            if (!keepThisConn) {
+                ready?.complete(rId)
+                handle.closeNow()
+                return
+            }
+
+            connHandle = handle
+            if (isPaired) {
+                pairedStore.recordAddress(rId, remoteListenAddr)
+            }
+            emit(ArmadaEvent.PeerStateChanged(rId, newState))
+            refreshSnapshot()
+
+            if (isPaired) {
+                val bat = batteryProvider.current()
+                outboundChan.trySend(
+                    ControlMessage.BatteryStatus(BatteryStatusPayload(bat.level, bat.isCharging, bat.isPresent)),
+                )
+            }
+
+            ready?.complete(rId)
+
+            val writeMutex = Mutex()
+            val seqCounter = AtomicLong(1L)
+
+            // Outbound writer coroutine
+            val writerJob = scope.launch(Dispatchers.IO) {
+                try {
+                    for (msg in outboundChan) {
+                        if (closed.get()) break
+                        writeMutex.withLock {
+                            FrameCodec.writeControlMessage(out, msg)
+                        }
+                    }
+                } catch (_: Throwable) {
+                    handle.closeNow()
+                }
+            }
+
+            // Heartbeat & probe deadline coroutine
+            val hbJob = scope.launch(Dispatchers.IO) {
+                var lastPingAt = System.currentTimeMillis()
+                while (isActive && !closed.get() && !stopped.get()) {
+                    delay(200L)
+                    if (closed.get()) break
+                    val now = System.currentTimeMillis()
+                    val probeDeadline = probeDeadlineMs.get()
+                    if (probeDeadline in 1 until now) {
+                        handle.closeNow()
+                        break
+                    }
+                    if (probeTrigger.tryReceive().isSuccess) {
+                        val ok = runCatching {
+                            writeMutex.withLock {
+                                FrameCodec.writeControlMessage(
+                                    out,
+                                    ControlMessage.Ping(PingPayload(seqCounter.getAndIncrement(), now)),
+                                )
+                            }
+                        }.isSuccess
+                        if (!ok) {
+                            handle.closeNow()
+                            break
+                        }
+                    }
+                    if (now - lastPingAt >= config.heartbeatIntervalMs) {
+                        lastPingAt = now
+                        val staleLimit = maxOf(600L, config.heartbeatIntervalMs * 3L)
+                        if (now - lastActivityMs.get() > staleLimit) {
+                            handle.closeNow()
+                            break
+                        }
+                        val ok = runCatching {
+                            writeMutex.withLock {
+                                FrameCodec.writeControlMessage(
+                                    out,
+                                    ControlMessage.Ping(PingPayload(seqCounter.getAndIncrement(), now)),
+                                )
+                            }
+                        }.isSuccess
+                        if (!ok) {
+                            handle.closeNow()
+                            break
+                        }
+                    }
+                }
+            }
+
+            // Reader loop
+            try {
+                while (!closed.get() && !stopped.get()) {
+                    val msg = FrameCodec.readControlMessage(inp)
+                    lastActivityMs.set(System.currentTimeMillis())
+                    probeDeadlineMs.set(0L)
+
+                    val currentlyPaired = pairedStore.isPaired(rId)
+                    if (msg.requiresAuthentication && !currentlyPaired) {
+                        outboundChan.trySend(
+                            ControlMessage.Error(
+                                ErrorPayload("UNAUTHENTICATED", "message '${msg.msgType}' requires pairing"),
+                            ),
+                        )
+                        continue
+                    }
+
+                    if (!handleControlMessage(rId, tlsPeerFp, remoteListenAddr, msg, outboundChan)) {
+                        break
+                    }
+                }
+            } finally {
+                writerJob.cancel()
+                hbJob.cancel()
+            }
+        } catch (t: Throwable) {
+            ready?.completeExceptionally(t)
+        } finally {
+            connHandle?.closeNow() ?: runCatching { socket.close() }
+            val rId = peerId
+            if (rId != null && connHandle != null) {
+                var startReconnect = false
+                peersMutex.withLock {
+                    val entry = peers[rId]
+                    if (entry != null && entry.activeConn?.connId == connId) {
+                        entry.activeConn = null
+                        if (pairedStore.isPaired(rId) && !entry.keyMismatchBlocked && !stopped.get()) {
+                            entry.state = ConnectionState.RECONNECTING
+                            startReconnect = true
+                            emit(ArmadaEvent.PeerStateChanged(rId, ConnectionState.RECONNECTING))
+                        } else {
+                            entry.state = ConnectionState.DISCONNECTED
+                            emit(ArmadaEvent.PeerStateChanged(rId, ConnectionState.DISCONNECTED))
+                        }
+                    }
+                }
+                refreshSnapshot()
+                if (startReconnect) {
+                    spawnReconnectLoop(rId)
+                }
+            }
+        }
+    }
+
+    private suspend fun handleControlMessage(
+        peerId: String,
+        tlsPeerFp: String,
+        remoteListenAddr: HostPort,
+        msg: ControlMessage,
+        outbound: Channel<ControlMessage>,
+    ): Boolean {
+        when (msg) {
+            is ControlMessage.Hello -> Unit
+            is ControlMessage.Ping -> {
+                outbound.trySend(ControlMessage.Pong(PongPayload(msg.payload.seq, msg.payload.sentAtMs)))
+            }
+            is ControlMessage.Pong -> Unit
+            is ControlMessage.PairRequest -> {
+                val req = msg.payload
+                if (req.deviceId != peerId || !req.certFingerprint.equals(tlsPeerFp, ignoreCase = true)) {
+                    outbound.trySend(ControlMessage.Error(ErrorPayload("KEY_MISMATCH", "pair_request identity mismatch")))
+                    return false
+                }
+                val expectedSas = computeSas(identity.certFingerprint, tlsPeerFp)
+                if (req.verificationCode != expectedSas) {
+                    outbound.trySend(ControlMessage.Error(ErrorPayload("PROTOCOL_ERROR", "verification_code mismatch")))
+                    return true
+                }
+                if (pairedStore.isPaired(peerId)) {
+                    outbound.trySend(ControlMessage.PairResponse(PairResponsePayload(accepted = true, reason = null)))
+                    return true
+                }
+                val pending = PendingPairInfo(
+                    deviceId = peerId,
+                    deviceName = req.deviceName,
+                    deviceType = req.deviceType,
+                    verificationCode = expectedSas,
+                    certFingerprint = tlsPeerFp,
+                    incoming = true,
+                )
+                peersMutex.withLock {
+                    peers[peerId]?.pendingPairing = pending
+                }
+                emit(ArmadaEvent.PairingRequested(peerId, req.deviceName, req.deviceType, expectedSas, tlsPeerFp))
+                refreshSnapshot()
+            }
+            is ControlMessage.PairResponse -> {
+                val resp = msg.payload
+                if (resp.accepted) {
+                    val (devName, devType) = peersMutex.withLock {
+                        val entry = peers[peerId] ?: return true
+                        entry.pendingPairing = null
+                        entry.state = ConnectionState.CONNECTED_AUTHENTICATED
+                        entry.deviceName to entry.deviceType
+                    }
+                    val now = System.currentTimeMillis()
+                    pairedStore.upsert(
+                        PairedDeviceRecord(
+                            deviceId = peerId,
+                            deviceName = devName,
+                            deviceType = devType,
+                            certFingerprint = tlsPeerFp,
+                            knownAddresses = listOf(remoteListenAddr),
+                            pairedAtMs = now,
+                            lastSeenMs = now,
+                        ),
+                    )
+                    emit(ArmadaEvent.Paired(peerId, devName, devType, tlsPeerFp))
+                    emit(ArmadaEvent.PeerStateChanged(peerId, ConnectionState.CONNECTED_AUTHENTICATED))
+                    refreshSnapshot()
+                    val bat = batteryProvider.current()
+                    outbound.trySend(
+                        ControlMessage.BatteryStatus(BatteryStatusPayload(bat.level, bat.isCharging, bat.isPresent)),
+                    )
+                } else {
+                    peersMutex.withLock { peers[peerId]?.pendingPairing = null }
+                    emit(ArmadaEvent.PairingRejected(peerId, resp.reason))
+                    refreshSnapshot()
+                }
+            }
+            is ControlMessage.Unpair -> {
+                pairedStore.remove(peerId)
+                peersMutex.withLock {
+                    peers[peerId]?.apply {
+                        battery = null
+                        pendingPairing = null
+                        state = ConnectionState.DISCONNECTED
+                    }
+                }
+                emit(ArmadaEvent.Unpaired(peerId, msg.payload.reason))
+                refreshSnapshot()
+                return false
+            }
+            is ControlMessage.BatteryStatus -> {
+                val b = BatteryState(msg.payload.level, msg.payload.isCharging, msg.payload.isPresent)
+                peersMutex.withLock { peers[peerId]?.battery = b }
+                emit(ArmadaEvent.BatteryUpdated(peerId, b))
+                refreshSnapshot()
+            }
+            is ControlMessage.FileOffer -> {
+                val offer = msg.payload
+                val (snap, token) = transfers.registerIncoming(offer.transferId, peerId, tlsPeerFp, offer.items)
+                emit(ArmadaEvent.TransferOffered(snap))
+                refreshSnapshot()
+                outbound.trySend(
+                    ControlMessage.FileAccept(
+                        FileAcceptPayload(
+                            transferId = offer.transferId,
+                            accepted = true,
+                            authToken = token,
+                            reason = null,
+                        ),
+                    ),
+                )
+            }
+            is ControlMessage.FileAccept -> {
+                val acc = msg.payload
+                if (!acc.accepted) {
+                    transfers.finishOutgoing(acc.transferId, TransferStatus.FAILED, acc.reason ?: "rejected")?.let {
+                        emit(ArmadaEvent.TransferFailed(it))
+                        refreshSnapshot()
+                    }
+                    return true
+                }
+                val token = acc.authToken ?: return true
+                val exec = transfers.takeOutgoingForExecution(acc.transferId) ?: return true
+                val (cancelled, items, _) = exec
+                scope.launch(Dispatchers.IO) {
+                    executeOutgoingTransfer(acc.transferId, remoteListenAddr, token, items, cancelled, outbound)
+                }
+            }
+            is ControlMessage.FileProgress -> Unit
+            is ControlMessage.FileCancel -> {
+                transfers.cancelTransfer(msg.payload.transferId, msg.payload.reason ?: "cancelled_by_peer")?.let { (_, snap) ->
+                    emit(ArmadaEvent.TransferCancelled(snap))
+                    refreshSnapshot()
+                }
+            }
+            is ControlMessage.FileComplete -> {
+                if (!msg.payload.success) {
+                    transfers.failIncoming(msg.payload.transferId, msg.payload.error ?: "sender failed")?.let {
+                        emit(ArmadaEvent.TransferFailed(it))
+                        refreshSnapshot()
+                    }
+                }
+            }
+            is ControlMessage.Error -> {
+                if (msg.payload.code == "KEY_MISMATCH") {
+                    emit(ArmadaEvent.SecurityError(peerId, remoteListenAddr, msg.payload.code, msg.payload.message))
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    private suspend fun executeOutgoingTransfer(
+        transferId: String,
+        remoteAddr: HostPort,
+        authToken: String,
+        items: List<Pair<com.gammagamma.armada.transfer.TransferItemInfo, FileInputSource>>,
+        cancelled: AtomicBoolean,
+        outbound: Channel<ControlMessage>,
+    ) {
+        var errorMsg: String? = null
+        for ((item, src) in items) {
+            if (cancelled.get()) {
+                errorMsg = "cancelled"
+                break
+            }
+            var dataSock: SSLSocket? = null
+            try {
+                dataSock = tlsCtx.connect(InetSocketAddress(remoteAddr.host, remoteAddr.port), timeoutMs = 5000)
+                transfers.attachOutgoingSocket(transferId, dataSock)
+                DataStreamIo.streamSendFile(
+                    socket = dataSock,
+                    transferId = transferId,
+                    fileId = item.fileId,
+                    authToken = authToken,
+                    source = src,
+                    cancelled = cancelled,
+                ) { sent, total ->
+                    scope.launch {
+                        transfers.updateOutgoingProgress(transferId, item.fileId, sent, false)?.let {
+                            emit(ArmadaEvent.TransferProgress(it))
+                        }
+                        outbound.trySend(
+                            ControlMessage.FileProgress(FileProgressPayload(transferId, item.fileId, sent, total)),
+                        )
+                    }
+                }
+                transfers.updateOutgoingProgress(transferId, item.fileId, item.size, true)?.let {
+                    emit(ArmadaEvent.TransferProgress(it))
+                }
+            } catch (_: CancellationException) {
+                errorMsg = "cancelled"
+                break
+            } catch (t: Throwable) {
+                if (cancelled.get()) {
+                    errorMsg = "cancelled"
+                } else {
+                    errorMsg = t.message ?: t::class.java.simpleName
+                }
+                break
+            } finally {
+                if (dataSock != null) {
+                    transfers.detachOutgoingSocket(transferId, dataSock)
+                    runCatching { dataSock.close() }
+                }
+            }
+        }
+
+        if (cancelled.get()) {
+            outbound.trySend(ControlMessage.FileCancel(FileCancelPayload(transferId, "cancelled_by_sender")))
+            val existing = transfers.getSnapshot(transferId)
+            if (existing?.status != TransferStatus.CANCELLED) {
+                transfers.cancelTransfer(transferId, "cancelled_by_sender")?.let { (_, snap) ->
+                    emit(ArmadaEvent.TransferCancelled(snap))
+                }
+            }
+            refreshSnapshot()
+            return
+        }
+
+        if (errorMsg == null) {
+            transfers.finishOutgoing(transferId, TransferStatus.COMPLETED)?.let { snap ->
+                outbound.trySend(ControlMessage.FileComplete(FileCompletePayload(transferId, true, null)))
+                emit(ArmadaEvent.TransferCompleted(snap))
+            }
+        } else {
+            transfers.finishOutgoing(transferId, TransferStatus.FAILED, errorMsg)?.let { snap ->
+                outbound.trySend(ControlMessage.FileComplete(FileCompletePayload(transferId, false, errorMsg)))
+                emit(ArmadaEvent.TransferFailed(snap))
+            }
+        }
+        refreshSnapshot()
+    }
+
+    private suspend fun handleInboundDataStream(
+        socket: SSLSocket,
+        inp: DataInputStream,
+        out: DataOutputStream,
+        tlsPeerFp: String,
+    ) {
+        try {
+            val (transferId, fileId, receivedBytes, savedPath) = DataStreamIo.streamReceiveFile(
+                socket = socket,
+                inp = inp,
+                out = out,
+                outputSink = outputSink,
+                registry = transfers,
+                tlsPeerFp = tlsPeerFp,
+            ) { tid, fid, received, _ ->
+                transfers.updateIncomingProgress(tid, fid, received, false, null)?.let { snap ->
+                    emit(ArmadaEvent.TransferProgress(snap))
+                }
+            }
+            transfers.updateIncomingProgress(transferId, fileId, receivedBytes, true, savedPath)?.let { snap ->
+                if (snap.status == TransferStatus.COMPLETED) {
+                    emit(ArmadaEvent.TransferCompleted(snap))
+                } else {
+                    emit(ArmadaEvent.TransferProgress(snap))
+                }
+                refreshSnapshot()
+            }
+        } catch (_: CancellationException) {
+            // Cancelled cleanly
+        } catch (_: Throwable) {
+            // Cleaned up inside streamReceiveFile
+        } finally {
+            runCatching { socket.close() }
+        }
+    }
+
+    private fun spawnReconnectLoop(deviceId: String) {
+        if (!reconnectActive.add(deviceId)) return
+        scope.launch(Dispatchers.IO) {
+            try {
+                var attempt = 0
+                while (isActive && !stopped.get() && pairedStore.isPaired(deviceId)) {
+                    val (alreadyConn, blocked, wakeChan, candidates) = peersMutex.withLock {
+                        val p = peers[deviceId] ?: return@withLock null
+                        val cands = linkedSetOf<HostPort>()
+                        pairedStore.get(deviceId)?.knownAddresses?.let { cands.addAll(it) }
+                        cands.addAll(p.discoveredAddrs)
+                        Tuple4(
+                            p.state == ConnectionState.CONNECTED_AUTHENTICATED,
+                            p.keyMismatchBlocked,
+                            p.reconnectWake,
+                            cands.toList(),
+                        )
+                    } ?: break
+
+                    if (alreadyConn || blocked) break
+
+                    var connected = false
+                    for (addr in candidates) {
+                        if (stopped.get() || !pairedStore.isPaired(deviceId)) break
+                        try {
+                            connectOutboundAndHello(addr)
+                            connected = true
+                            break
+                        } catch (_: Throwable) {
+                            // Try next address
+                        }
+                    }
+                    if (connected) break
+
+                    val mult = 1L shl min(attempt, 10)
+                    val rawMs = min(config.maxBackoffMs, config.baseBackoffMs * mult)
+                    val jitter = if (rawMs > 20L) Random.nextLong(0L, rawMs / 5L + 1L) else 0L
+                    val sleepMs = rawMs + jitter
+                    attempt += 1
+
+                    val woken = kotlinx.coroutines.withTimeoutOrNull(sleepMs) {
+                        wakeChan.receive()
+                        true
+                    } ?: false
+                    if (woken) attempt = 0
+                }
+            } finally {
+                reconnectActive.remove(deviceId)
+            }
+        }
+    }
+}
+
+private data class Tuple4<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+private data class Tuple5<A, B, C, D, E>(val first: A, val second: B, val third: C, val fourth: D, val fifth: E)

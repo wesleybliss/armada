@@ -1,0 +1,565 @@
+#!/usr/bin/env python3
+"""Live cross-platform Rust <-> Kotlin Armada interop test suite."""
+
+import hashlib
+import json
+import os
+import queue
+import shutil
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+RUST_CLI = ROOT / "linux" / "target" / "debug" / "armada-cli"
+KOTLIN_CLI = ROOT / "android" / "cli" / "build" / "install" / "cli" / "bin" / "cli"
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+class CliProc:
+    def __init__(self, binary: Path, args: list[str], label: str):
+        self.label = label
+        self.events: list[dict] = []
+        self.stderr_lines: list[str] = []
+        self._q: queue.Queue[dict] = queue.Queue()
+        self._lock = threading.Lock()
+        self.proc = subprocess.Popen(
+            [str(binary), *args],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            start_new_session=True,
+        )
+        threading.Thread(target=self._read_stdout, daemon=True).start()
+        threading.Thread(target=self._read_stderr, daemon=True).start()
+
+    def _read_stdout(self) -> None:
+        assert self.proc.stdout is not None
+        for raw in self.proc.stdout:
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                self.stderr_lines.append(f"[non-json stdout] {line}")
+                continue
+            with self._lock:
+                self.events.append(obj)
+            self._q.put(obj)
+
+    def _read_stderr(self) -> None:
+        assert self.proc.stderr is not None
+        for raw in self.proc.stderr:
+            self.stderr_lines.append(raw.rstrip())
+
+    def wait_for(self, pred, timeout: float = 10.0, start_idx: int = 0) -> tuple[dict, int]:
+        deadline = time.monotonic() + timeout
+        idx = start_idx
+        while True:
+            with self._lock:
+                while idx < len(self.events):
+                    ev = self.events[idx]
+                    idx += 1
+                    if pred(ev):
+                        return ev, idx
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                recent = self.events[-20:]
+                errs = self.stderr_lines[-20:]
+                raise TimeoutError(
+                    f"[{self.label}] timed out waiting for event.\n"
+                    f"Recent events: {json.dumps(recent, indent=2)}\n"
+                    f"Recent stderr: {errs}"
+                )
+            try:
+                self._q.get(timeout=min(remaining, 0.2))
+            except queue.Empty:
+                pass
+
+    def mark(self) -> int:
+        with self._lock:
+            return len(self.events)
+
+    def cmd(self, line: str, cmd_name: str | None = None, timeout: float = 10.0) -> dict:
+        assert self.proc.stdin is not None
+        start = self.mark()
+        verb = cmd_name or line.split()[0]
+        self.proc.stdin.write(line + "\n")
+        self.proc.stdin.flush()
+        ev, _ = self.wait_for(
+            lambda e: e.get("event") == "command_result" and e.get("cmd") == verb,
+            timeout=timeout,
+            start_idx=start,
+        )
+        return ev
+
+    def stop(self) -> None:
+        if self.proc.poll() is not None:
+            return
+        try:
+            assert self.proc.stdin is not None
+            self.proc.stdin.write("quit\n")
+            self.proc.stdin.flush()
+            self.proc.wait(timeout=3)
+        except Exception:
+            self.kill()
+
+    def kill(self) -> None:
+        if self.proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(self.proc.pid), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                self.proc.wait(timeout=3)
+            except Exception:
+                pass
+        for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+    def pause(self) -> None:
+        os.killpg(os.getpgid(self.proc.pid), signal.SIGSTOP)
+
+    def resume(self) -> None:
+        os.killpg(os.getpgid(self.proc.pid), signal.SIGCONT)
+
+
+class ArmadaInteropTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.assertTrue(RUST_CLI.exists(), f"Missing Rust CLI binary: {RUST_CLI}")
+        self.assertTrue(KOTLIN_CLI.exists(), f"Missing Kotlin CLI script: {KOTLIN_CLI}")
+        self.tmp = Path(tempfile.mkdtemp(prefix="armada_interop_"))
+        self.procs: list[CliProc] = []
+
+    def tearDown(self) -> None:
+        for p in self.procs:
+            try:
+                p.resume()
+            except Exception:
+                pass
+            p.kill()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def spawn_rust(self, name: str, data_dir: Path, dl_dir: Path, extra: list[str] | None = None) -> tuple[CliProc, dict]:
+        args = [
+            "--name", name,
+            "--data-dir", str(data_dir),
+            "--download-dir", str(dl_dir),
+            "--heartbeat-ms", "500",
+            "--backoff-ms", "200",
+            "--no-mdns",
+            "--json",
+        ]
+        if extra:
+            args.extend(extra)
+        p = CliProc(RUST_CLI, args, f"rust:{name}")
+        self.procs.append(p)
+        started, _ = p.wait_for(lambda e: e.get("event") == "started", timeout=10.0)
+        return p, started
+
+    def spawn_kotlin(self, name: str, data_dir: Path, dl_dir: Path, extra: list[str] | None = None) -> tuple[CliProc, dict]:
+        args = [
+            "--name", name,
+            "--data-dir", str(data_dir),
+            "--download-dir", str(dl_dir),
+            "--heartbeat-ms", "500",
+            "--backoff-ms", "200",
+            "--no-mdns",
+            "--json",
+        ]
+        if extra:
+            args.extend(extra)
+        p = CliProc(KOTLIN_CLI, args, f"kotlin:{name}")
+        self.procs.append(p)
+        started, _ = p.wait_for(lambda e: e.get("event") == "started", timeout=15.0)
+        return p, started
+
+    def pair_nodes(self, rust: CliProc, r_info: dict, kotlin: CliProc, k_info: dict) -> None:
+        r_mark = rust.mark()
+        k_mark = kotlin.mark()
+        res = rust.cmd(f"pair 127.0.0.1:{k_info['tcp_port']}")
+        self.assertTrue(res["ok"], f"pair cmd failed: {res}")
+        sas_rust = res["data"]["verification_code"]
+
+        req, _ = kotlin.wait_for(
+            lambda e: e.get("event") == "pairing_requested" and e.get("device_id") == r_info["device_id"],
+            start_idx=k_mark,
+        )
+        self.assertEqual(req["verification_code"], sas_rust)
+
+        app = kotlin.cmd(f"approve {r_info['device_id']}")
+        self.assertTrue(app["ok"], f"approve failed: {app}")
+
+        rust.wait_for(
+            lambda e: e.get("event") == "state_changed"
+            and e.get("device_id") == k_info["device_id"]
+            and e.get("state") == "connected_authenticated",
+            start_idx=r_mark,
+        )
+        kotlin.wait_for(
+            lambda e: e.get("event") == "state_changed"
+            and e.get("device_id") == r_info["device_id"]
+            and e.get("state") == "connected_authenticated",
+            start_idx=k_mark,
+        )
+
+    def test_01_udp_discovery_resolution(self) -> None:
+        rust, r_info = self.spawn_rust(
+            "fedora-r", self.tmp / "r_data", self.tmp / "r_dl",
+            ["--port", "0", "--udp-port", "0"],
+        )
+        r_udp = r_info["udp_port"]
+        self.assertIsNotNone(r_udp)
+
+        kotlin, k_info = self.spawn_kotlin(
+            "pixel-k", self.tmp / "k_data", self.tmp / "k_dl",
+            ["--port", "0", "--udp-port", "0", "--udp-target", f"127.0.0.1:{r_udp}"],
+        )
+
+        ev_r, _ = rust.wait_for(
+            lambda e: e.get("event") == "discovered" and e.get("device_id") == k_info["device_id"]
+        )
+        self.assertEqual(ev_r["device_type"], "android")
+        self.assertEqual(ev_r["device_name"], "pixel-k")
+        self.assertTrue(ev_r["addr"].endswith(f":{k_info['tcp_port']}"))
+
+        ev_k, _ = kotlin.wait_for(
+            lambda e: e.get("event") == "discovered" and e.get("device_id") == r_info["device_id"]
+        )
+        self.assertEqual(ev_k["device_type"], "linux")
+        self.assertEqual(ev_k["device_name"], "fedora-r")
+        self.assertTrue(ev_k["addr"].endswith(f":{r_info['tcp_port']}"))
+
+    def test_02_mtls_sas_pairing_and_auth_gate(self) -> None:
+        rust, r_info = self.spawn_rust(
+            "fedora-r", self.tmp / "r_data", self.tmp / "r_dl",
+            ["--port", "0", "--no-udp"],
+        )
+        kotlin, k_info = self.spawn_kotlin(
+            "pixel-k", self.tmp / "k_data", self.tmp / "k_dl",
+            ["--port", "0", "--no-udp"],
+        )
+
+        conn = rust.cmd(f"connect 127.0.0.1:{k_info['tcp_port']}")
+        self.assertTrue(conn["ok"], conn)
+
+        rust.wait_for(
+            lambda e: e.get("event") == "state_changed"
+            and e.get("device_id") == k_info["device_id"]
+            and e.get("state") == "connected_unpaired"
+        )
+        kotlin.wait_for(
+            lambda e: e.get("event") == "state_changed"
+            and e.get("device_id") == r_info["device_id"]
+            and e.get("state") == "connected_unpaired"
+        )
+
+        # Auth gate: cannot send files before pairing
+        sample = self.tmp / "unpaired.txt"
+        sample.write_text("blocked")
+        denied = rust.cmd(f"send {k_info['device_id']} {sample}")
+        self.assertFalse(denied["ok"])
+
+        self.pair_nodes(rust, r_info, kotlin, k_info)
+
+    def test_03_persistence_and_remembered_address_reconnect_no_discovery(self) -> None:
+        r_data, r_dl = self.tmp / "r_data", self.tmp / "r_dl"
+        k_data, k_dl = self.tmp / "k_data", self.tmp / "k_dl"
+
+        rust, r_info = self.spawn_rust("fedora-r", r_data, r_dl, ["--port", "0", "--no-udp"])
+        kotlin, k_info = self.spawn_kotlin("pixel-k", k_data, k_dl, ["--port", "0", "--no-udp"])
+        self.pair_nodes(rust, r_info, kotlin, k_info)
+
+        k_port = k_info["tcp_port"]
+        r_mark = rust.mark()
+        kotlin.kill()
+
+        rust.wait_for(
+            lambda e: e.get("event") == "state_changed"
+            and e.get("device_id") == k_info["device_id"]
+            and e.get("state") == "reconnecting",
+            start_idx=r_mark,
+        )
+
+        r_mark2 = rust.mark()
+        kotlin2, k_info2 = self.spawn_kotlin(
+            "pixel-k", k_data, k_dl, ["--port", str(k_port), "--no-udp"]
+        )
+        self.assertEqual(k_info2["device_id"], k_info["device_id"])
+
+        rust.wait_for(
+            lambda e: e.get("event") == "state_changed"
+            and e.get("device_id") == k_info["device_id"]
+            and e.get("state") == "connected_authenticated",
+            timeout=10.0,
+            start_idx=r_mark2,
+        )
+        kotlin2.wait_for(
+            lambda e: e.get("event") == "state_changed"
+            and e.get("device_id") == r_info["device_id"]
+            and e.get("state") == "connected_authenticated",
+            timeout=10.0,
+        )
+
+    def test_04_port_change_rediscovery_reconnect(self) -> None:
+        r_data, r_dl = self.tmp / "r_data", self.tmp / "r_dl"
+        k_data, k_dl = self.tmp / "k_data", self.tmp / "k_dl"
+
+        rust, r_info = self.spawn_rust("fedora-r", r_data, r_dl, ["--port", "0", "--udp-port", "0"])
+        r_udp = r_info["udp_port"]
+        kotlin, k_info = self.spawn_kotlin(
+            "pixel-k", k_data, k_dl,
+            ["--port", "0", "--udp-port", "0", "--udp-target", f"127.0.0.1:{r_udp}"],
+        )
+        self.pair_nodes(rust, r_info, kotlin, k_info)
+
+        r_mark = rust.mark()
+        kotlin.kill()
+        rust.wait_for(
+            lambda e: e.get("event") == "state_changed"
+            and e.get("device_id") == k_info["device_id"]
+            and e.get("state") == "reconnecting",
+            start_idx=r_mark,
+        )
+
+        r_mark2 = rust.mark()
+        kotlin2, k_info2 = self.spawn_kotlin(
+            "pixel-k", k_data, k_dl,
+            ["--port", "0", "--udp-port", "0", "--udp-target", f"127.0.0.1:{r_udp}"],
+        )
+        self.assertNotEqual(k_info2["tcp_port"], k_info["tcp_port"])
+
+        rust.wait_for(
+            lambda e: e.get("event") == "state_changed"
+            and e.get("device_id") == k_info["device_id"]
+            and e.get("state") == "connected_authenticated",
+            timeout=10.0,
+            start_idx=r_mark2,
+        )
+        kotlin2.wait_for(
+            lambda e: e.get("event") == "state_changed"
+            and e.get("device_id") == r_info["device_id"]
+            and e.get("state") == "connected_authenticated",
+            timeout=10.0,
+        )
+
+    def test_05_network_change_and_heartbeat_stale_recovery(self) -> None:
+        rust, r_info = self.spawn_rust("fedora-r", self.tmp / "r_data", self.tmp / "r_dl", ["--port", "0", "--no-udp"])
+        kotlin, k_info = self.spawn_kotlin("pixel-k", self.tmp / "k_data", self.tmp / "k_dl", ["--port", "0", "--no-udp"])
+        self.pair_nodes(rust, r_info, kotlin, k_info)
+
+        self.assertTrue(rust.cmd("network-changed")["ok"])
+        self.assertTrue(kotlin.cmd("network-changed")["ok"])
+
+        # Pause Kotlin JVM so heartbeats stall -> Rust detects stale socket and transitions to reconnecting
+        r_mark = rust.mark()
+        kotlin.pause()
+        try:
+            rust.wait_for(
+                lambda e: e.get("event") == "state_changed"
+                and e.get("device_id") == k_info["device_id"]
+                and e.get("state") == "reconnecting",
+                timeout=8.0,
+                start_idx=r_mark,
+            )
+            r_mark2 = rust.mark()
+        finally:
+            kotlin.resume()
+
+        rust.wait_for(
+            lambda e: e.get("event") == "state_changed"
+            and e.get("device_id") == k_info["device_id"]
+            and e.get("state") == "connected_authenticated",
+            timeout=10.0,
+            start_idx=r_mark2,
+        )
+
+    def test_06_bidirectional_battery(self) -> None:
+        rust, r_info = self.spawn_rust("fedora-r", self.tmp / "r_data", self.tmp / "r_dl", ["--port", "0", "--no-udp"])
+        kotlin, k_info = self.spawn_kotlin("pixel-k", self.tmp / "k_data", self.tmp / "k_dl", ["--port", "0", "--no-udp"])
+        self.pair_nodes(rust, r_info, kotlin, k_info)
+
+        r_mark = rust.mark()
+        self.assertTrue(kotlin.cmd("battery 73 true")["ok"])
+        ev_r, _ = rust.wait_for(
+            lambda e: e.get("event") == "battery_updated"
+            and e.get("device_id") == k_info["device_id"]
+            and e.get("level") == 73,
+            start_idx=r_mark,
+        )
+        self.assertTrue(ev_r["is_charging"])
+
+        k_mark = kotlin.mark()
+        self.assertTrue(rust.cmd("battery 91 false")["ok"])
+        ev_k, _ = kotlin.wait_for(
+            lambda e: e.get("event") == "battery_updated"
+            and e.get("device_id") == r_info["device_id"]
+            and e.get("level") == 91,
+            start_idx=k_mark,
+        )
+        self.assertFalse(ev_k["is_charging"])
+
+    def test_07_bidirectional_multifile_streaming(self) -> None:
+        r_dl = self.tmp / "r_dl"
+        k_dl = self.tmp / "k_dl"
+        src = self.tmp / "src"
+        src.mkdir()
+
+        rust, r_info = self.spawn_rust("fedora-r", self.tmp / "r_data", r_dl, ["--port", "0", "--no-udp"])
+        kotlin, k_info = self.spawn_kotlin("pixel-k", self.tmp / "k_data", k_dl, ["--port", "0", "--no-udp"])
+        self.pair_nodes(rust, r_info, kotlin, k_info)
+
+        # Rust -> Kotlin (text + 10 MiB binary)
+        f1 = src / "note.txt"
+        f1.write_text("rust to kotlin payload\n")
+        f2 = src / "large_rk.bin"
+        f2.write_bytes(os.urandom(10 * 1024 * 1024))
+        sha1, sha2 = sha256_file(f1), sha256_file(f2)
+
+        r_mark = rust.mark()
+        k_mark = kotlin.mark()
+        res1 = rust.cmd(f"send {k_info['device_id']} {f1} {f2}")
+        self.assertTrue(res1["ok"], res1)
+        tid1 = res1["data"]["transfer_id"]
+
+        rust.wait_for(lambda e: e.get("event") == "transfer_completed" and e.get("transfer_id") == tid1, timeout=20.0, start_idx=r_mark)
+        k_done, _ = kotlin.wait_for(lambda e: e.get("event") == "transfer_completed" and e.get("transfer_id") == tid1, timeout=20.0, start_idx=k_mark)
+        self.assertEqual(len(k_done["saved_paths"]), 2)
+        self.assertEqual(sha256_file(k_dl / "note.txt"), sha1)
+        self.assertEqual(sha256_file(k_dl / "large_rk.bin"), sha2)
+
+        # Kotlin -> Rust (text + 10 MiB binary)
+        f3 = src / "from_android.txt"
+        f3.write_text("kotlin to rust payload\n")
+        f4 = src / "large_kr.bin"
+        f4.write_bytes(os.urandom(10 * 1024 * 1024))
+        sha3, sha4 = sha256_file(f3), sha256_file(f4)
+
+        r_mark2 = rust.mark()
+        k_mark2 = kotlin.mark()
+        res2 = kotlin.cmd(f"send {r_info['device_id']} {f3} {f4}")
+        self.assertTrue(res2["ok"], res2)
+        tid2 = res2["data"]["transfer_id"]
+
+        kotlin.wait_for(lambda e: e.get("event") == "transfer_completed" and e.get("transfer_id") == tid2, timeout=20.0, start_idx=k_mark2)
+        r_done, _ = rust.wait_for(lambda e: e.get("event") == "transfer_completed" and e.get("transfer_id") == tid2, timeout=20.0, start_idx=r_mark2)
+        self.assertEqual(len(r_done["saved_paths"]), 2)
+        self.assertEqual(sha256_file(r_dl / "from_android.txt"), sha3)
+        self.assertEqual(sha256_file(r_dl / "large_kr.bin"), sha4)
+
+    def test_08_mid_transfer_cancellation_and_cleanup(self) -> None:
+        r_dl = self.tmp / "r_dl"
+        k_dl = self.tmp / "k_dl"
+        src = self.tmp / "src"
+        src.mkdir()
+
+        rust, r_info = self.spawn_rust("fedora-r", self.tmp / "r_data", r_dl, ["--port", "0", "--no-udp"])
+        kotlin, k_info = self.spawn_kotlin("pixel-k", self.tmp / "k_data", k_dl, ["--port", "0", "--no-udp"])
+        self.pair_nodes(rust, r_info, kotlin, k_info)
+
+        huge = src / "cancel_me_50m.bin"
+        huge.write_bytes(b"\x5a" * (50 * 1024 * 1024))
+
+        k_mark = kotlin.mark()
+        r_mark = rust.mark()
+        res = rust.cmd(f"send {k_info['device_id']} {huge}")
+        self.assertTrue(res["ok"], res)
+        tid = res["data"]["transfer_id"]
+
+        rust.wait_for(
+            lambda e: e.get("event") in ("transfer_started", "transfer_progress") and e.get("transfer_id") == tid,
+            start_idx=r_mark,
+        )
+        c_res = rust.cmd(f"cancel {tid}")
+        self.assertTrue(c_res["ok"], c_res)
+
+        kotlin.wait_for(lambda e: e.get("event") == "transfer_cancelled" and e.get("transfer_id") == tid, timeout=10.0, start_idx=k_mark)
+        time.sleep(0.2)
+        part_files = list(k_dl.glob("*.armada.part"))
+        self.assertEqual(part_files, [], f"Found leftover .armada.part files: {part_files}")
+
+        # Verify control channel remains healthy after cancel
+        k_mark2 = kotlin.mark()
+        self.assertTrue(rust.cmd("battery 66 true")["ok"])
+        kotlin.wait_for(
+            lambda e: e.get("event") == "battery_updated" and e.get("level") == 66,
+            start_idx=k_mark2,
+        )
+
+    def test_09_key_mismatch_rejection(self) -> None:
+        k_data = self.tmp / "k_data"
+        rust, r_info = self.spawn_rust("fedora-r", self.tmp / "r_data", self.tmp / "r_dl", ["--port", "0", "--no-udp"])
+        kotlin, k_info = self.spawn_kotlin("pixel-k", k_data, self.tmp / "k_dl", ["--port", "0", "--no-udp"])
+        self.pair_nodes(rust, r_info, kotlin, k_info)
+
+        kotlin.kill()
+        # Preserve device_id in identity.json, regenerate cert.pem + key.pem
+        (k_data / "cert.pem").unlink()
+        (k_data / "key.pem").unlink()
+
+        kotlin2, k_info2 = self.spawn_kotlin("pixel-spoof", k_data, self.tmp / "k_dl", ["--port", "0", "--no-udp"])
+        self.assertEqual(k_info2["device_id"], k_info["device_id"])
+        self.assertNotEqual(k_info2["cert_fingerprint"], k_info["cert_fingerprint"])
+
+        r_mark = rust.mark()
+        conn = rust.cmd(f"connect 127.0.0.1:{k_info2['tcp_port']}")
+        self.assertFalse(conn["ok"])
+
+        sec, _ = rust.wait_for(
+            lambda e: e.get("event") == "security_error" and e.get("code") == "KEY_MISMATCH",
+            start_idx=r_mark,
+        )
+        self.assertEqual(sec["device_id"], k_info["device_id"])
+
+    def test_10_unpair_revocation(self) -> None:
+        rust, r_info = self.spawn_rust("fedora-r", self.tmp / "r_data", self.tmp / "r_dl", ["--port", "0", "--no-udp"])
+        kotlin, k_info = self.spawn_kotlin("pixel-k", self.tmp / "k_data", self.tmp / "k_dl", ["--port", "0", "--no-udp"])
+        self.pair_nodes(rust, r_info, kotlin, k_info)
+
+        k_mark = kotlin.mark()
+        up = rust.cmd(f"unpair {k_info['device_id']}")
+        self.assertTrue(up["ok"], up)
+        kotlin.wait_for(
+            lambda e: e.get("event") == "unpaired" and e.get("device_id") == r_info["device_id"],
+            start_idx=k_mark,
+        )
+
+        # Reconnect afterwards should stay connected_unpaired and reject file sends
+        r_mark = rust.mark()
+        conn = rust.cmd(f"connect 127.0.0.1:{k_info['tcp_port']}")
+        self.assertTrue(conn["ok"], conn)
+        rust.wait_for(
+            lambda e: e.get("event") == "state_changed"
+            and e.get("device_id") == k_info["device_id"]
+            and e.get("state") == "connected_unpaired",
+            start_idx=r_mark,
+        )
+        f = self.tmp / "denied.txt"
+        f.write_text("nope")
+        denied = rust.cmd(f"send {k_info['device_id']} {f}")
+        self.assertFalse(denied["ok"])
+
+
+if __name__ == "__main__":
+    unittest.main()

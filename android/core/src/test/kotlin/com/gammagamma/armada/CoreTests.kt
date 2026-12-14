@@ -1,0 +1,447 @@
+package com.gammagamma.armada
+
+import com.gammagamma.armada.battery.StaticBatteryProvider
+import com.gammagamma.armada.crypto.DeviceIdentity
+import com.gammagamma.armada.crypto.FileIdentityStore
+import com.gammagamma.armada.crypto.computeSas
+import com.gammagamma.armada.crypto.sha256Hex
+import com.gammagamma.armada.manager.ArmadaConfig
+import com.gammagamma.armada.manager.ArmadaEvent
+import com.gammagamma.armada.manager.ArmadaManager
+import com.gammagamma.armada.protocol.BatteryState
+import com.gammagamma.armada.protocol.BatteryStatusPayload
+import com.gammagamma.armada.protocol.ConnectionState
+import com.gammagamma.armada.protocol.ControlMessage
+import com.gammagamma.armada.protocol.DeviceType
+import com.gammagamma.armada.protocol.FileOfferItem
+import com.gammagamma.armada.protocol.FileOfferPayload
+import com.gammagamma.armada.protocol.FrameCodec
+import com.gammagamma.armada.protocol.HelloPayload
+import com.gammagamma.armada.protocol.HostPort
+import com.gammagamma.armada.protocol.ProtocolConstants
+import com.gammagamma.armada.protocol.ProtocolException
+import com.gammagamma.armada.store.AtomicFilePairedDeviceStore
+import com.gammagamma.armada.transfer.DirectoryFileOutputSink
+import com.gammagamma.armada.transfer.LocalFileInputSource
+import com.gammagamma.armada.transfer.TransferStatus
+import com.gammagamma.armada.transport.ArmadaTlsContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.File
+import java.net.InetSocketAddress
+import java.security.MessageDigest
+import java.util.Locale
+
+class CoreTests {
+    @get:Rule
+    val tmp = TemporaryFolder()
+
+    private fun testConfig(name: String): ArmadaConfig = ArmadaConfig(
+        deviceName = name,
+        deviceType = DeviceType.ANDROID,
+        tcpPort = 0,
+        udpPort = 0,
+        enableUdp = false,
+        heartbeatIntervalMs = 250L,
+        baseBackoffMs = 80L,
+        maxBackoffMs = 400L,
+    )
+
+    private fun createManager(dir: File, name: String, bat: StaticBatteryProvider = StaticBatteryProvider()): ArmadaManager {
+        val dataDir = File(dir, "data").apply { mkdirs() }
+        val dlDir = File(dir, "downloads").apply { mkdirs() }
+        return ArmadaManager(
+            config = testConfig(name),
+            identityStore = FileIdentityStore(dataDir),
+            pairedStore = AtomicFilePairedDeviceStore(dataDir),
+            outputSink = DirectoryFileOutputSink(dlDir),
+            batteryProvider = bat,
+        )
+    }
+
+    private suspend inline fun <reified T : ArmadaEvent> waitForEvent(
+        mgr: ArmadaManager,
+        timeoutMs: Long = 5000L,
+        crossinline pred: (T) -> Boolean = { true },
+    ): T = withTimeout(timeoutMs) {
+        mgr.events.first { evt -> evt is T && pred(evt) } as T
+    }
+
+    @Test
+    fun protocolFramingAndSasVector() {
+        val fpA = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        val fpB = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+        val sas1 = computeSas(fpA, fpB)
+        val sas2 = computeSas(fpB, fpA)
+        assertEquals(sas1, sas2)
+        assertEquals(9, sas1.length)
+        assertEquals('-', sas1[4])
+
+        val digest = MessageDigest.getInstance("SHA-256").digest("$fpA:$fpB".toByteArray(Charsets.UTF_8))
+        val n = (((digest[0].toLong() and 0xffL) shl 24) or
+            ((digest[1].toLong() and 0xffL) shl 16) or
+            ((digest[2].toLong() and 0xffL) shl 8) or
+            (digest[3].toLong() and 0xffL)) % 100_000_000L
+        val expected = "%04d-%04d".format(Locale.ROOT, n / 10_000L, n % 10_000L)
+        assertEquals(expected, sas1)
+
+        val msg = ControlMessage.Hello(
+            HelloPayload(
+                deviceId = "id-1",
+                deviceName = "pixel",
+                deviceType = DeviceType.ANDROID,
+                protocolVersion = ProtocolConstants.PROTOCOL_VERSION,
+                tcpPort = 51716,
+                certFingerprint = fpA,
+            ),
+        )
+        val baos = ByteArrayOutputStream()
+        FrameCodec.writeControlMessage(DataOutputStream(baos), msg)
+        val decoded = FrameCodec.readControlMessage(DataInputStream(ByteArrayInputStream(baos.toByteArray())))
+        assertEquals(msg, decoded)
+
+        var threw = false
+        try {
+            val bad = ByteArrayOutputStream()
+            DataOutputStream(bad).writeInt(ProtocolConstants.MAX_FRAME_LEN + 1)
+            FrameCodec.readFrame(DataInputStream(ByteArrayInputStream(bad.toByteArray())))
+        } catch (_: ProtocolException) {
+            threw = true
+        }
+        assertTrue(threw)
+    }
+
+    @Test
+    fun identityPersistenceAndMtlsLoopback() = runBlocking {
+        val dirA = tmp.newFolder("id_a")
+        val dirB = tmp.newFolder("id_b")
+
+        val idA1 = FileIdentityStore(dirA).loadOrCreate()
+        val idA2 = FileIdentityStore(dirA).loadOrCreate()
+        assertEquals(idA1.deviceId, idA2.deviceId)
+        assertEquals(idA1.certFingerprint, idA2.certFingerprint)
+        assertEquals(idA1.spkiFingerprint, idA2.spkiFingerprint)
+
+        val idB = FileIdentityStore(dirB).loadOrCreate()
+        assertNotEquals(idA1.deviceId, idB.deviceId)
+
+        val tlsA = ArmadaTlsContext(idA1)
+        val tlsB = ArmadaTlsContext(idB)
+
+        val srv = tlsA.createServerSocket(0)
+        val port = srv.localPort
+
+        val srvJob = launch(Dispatchers.IO) {
+            val s = srv.accept() as javax.net.ssl.SSLSocket
+            s.startHandshake()
+            val fp = ArmadaTlsContext.peerFingerprint(s)
+            assertEquals(idB.certFingerprint, fp)
+            val inp = DataInputStream(s.inputStream)
+            val out = DataOutputStream(s.outputStream)
+            val buf = ByteArray(4)
+            inp.readFully(buf)
+            assertEquals("ping", String(buf))
+            out.write("pong".toByteArray())
+            out.flush()
+            s.close()
+        }
+
+        val c = tlsB.connect(InetSocketAddress("127.0.0.1", port))
+        assertEquals(idA1.certFingerprint, ArmadaTlsContext.peerFingerprint(c))
+        c.outputStream.write("ping".toByteArray())
+        c.outputStream.flush()
+        val resp = ByteArray(4)
+        DataInputStream(c.inputStream).readFully(resp)
+        assertEquals("pong", String(resp))
+        c.close()
+        srvJob.join()
+        srv.close()
+    }
+
+    @Test
+    fun unpairedAuthGateRejectsPrivilegedMessages() = runBlocking {
+        val dirA = tmp.newFolder("gate_a")
+        val dirB = tmp.newFolder("gate_b")
+        val mgrA = createManager(dirA, "node-a")
+        mgrA.start()
+        val infoA = mgrA.localInfo()
+
+        val idB = FileIdentityStore(dirB).loadOrCreate()
+        val tlsB = ArmadaTlsContext(idB)
+        val sock = tlsB.connect(InetSocketAddress("127.0.0.1", infoA.tcpPort))
+        val out = DataOutputStream(BufferedOutputStream(sock.outputStream))
+        val inp = DataInputStream(BufferedInputStream(sock.inputStream))
+
+        out.writeByte(ProtocolConstants.STREAM_CONTROL.toInt())
+        FrameCodec.writeControlMessage(
+            out,
+            ControlMessage.Hello(
+                HelloPayload(
+                    deviceId = idB.deviceId,
+                    deviceName = "raw-client",
+                    deviceType = DeviceType.LINUX,
+                    protocolVersion = ProtocolConstants.PROTOCOL_VERSION,
+                    tcpPort = 55555,
+                    certFingerprint = idB.certFingerprint,
+                ),
+            ),
+        )
+        val hello = FrameCodec.readControlMessage(inp)
+        assertTrue(hello is ControlMessage.Hello)
+
+        FrameCodec.writeControlMessage(
+            out,
+            ControlMessage.BatteryStatus(BatteryStatusPayload(level = 50, isCharging = false, isPresent = true)),
+        )
+        val err1 = FrameCodec.readControlMessage(inp) as ControlMessage.Error
+        assertEquals("UNAUTHENTICATED", err1.payload.code)
+
+        FrameCodec.writeControlMessage(
+            out,
+            ControlMessage.FileOffer(
+                FileOfferPayload(
+                    transferId = "t1",
+                    items = listOf(FileOfferItem("f1", "x.txt", 5L)),
+                ),
+            ),
+        )
+        val err2 = FrameCodec.readControlMessage(inp) as ControlMessage.Error
+        assertEquals("UNAUTHENTICATED", err2.payload.code)
+
+        sock.close()
+        mgrA.shutdown()
+    }
+
+    @Test
+    fun pairingReconnectWithoutDiscoveryAndUnpairing() = runBlocking {
+        val dirA = tmp.newFolder("pair_a")
+        val dirB = tmp.newFolder("pair_b")
+        val batB = StaticBatteryProvider(BatteryState(level = 77, isCharging = true, isPresent = true))
+        val mgrA = createManager(dirA, "node-a")
+        val mgrB = createManager(dirB, "node-b", batB)
+        mgrA.start()
+        mgrB.start()
+
+        val infoA = mgrA.localInfo()
+        val infoB = mgrB.localInfo()
+
+        val pairReqWait = launch {
+            val req = waitForEvent<ArmadaEvent.PairingRequested>(mgrB)
+            assertEquals(infoA.deviceId, req.deviceId)
+            mgrB.approvePair(infoA.deviceId)
+        }
+        val pairedWait = launch {
+            waitForEvent<ArmadaEvent.Paired>(mgrA)
+        }
+        val batWait = launch {
+            val evt = waitForEvent<ArmadaEvent.BatteryUpdated>(mgrA)
+            assertEquals(77, evt.battery.level)
+            assertTrue(evt.battery.isCharging)
+        }
+
+        val (peerId, sas) = mgrA.requestPairByAddress(HostPort("127.0.0.1", infoB.tcpPort))
+        assertEquals(infoB.deviceId, peerId)
+        assertEquals(9, sas.length)
+
+        pairReqWait.join()
+        pairedWait.join()
+        batWait.join()
+
+        // Shutdown B and wait for A to enter RECONNECTING
+        val reconnectingJob = launch {
+            waitForEvent<ArmadaEvent.PeerStateChanged>(mgrA) { it.state == ConnectionState.RECONNECTING }
+        }
+        mgrB.shutdown()
+        reconnectingJob.join()
+
+        // Restart B on SAME data dir & SAME port with UDP disabled -> A reconnects via remembered address!
+        val dataDirB = File(dirB, "data")
+        val dlDirB = File(dirB, "downloads")
+        val mgrB2 = ArmadaManager(
+            config = testConfig("node-b").copy(tcpPort = infoB.tcpPort),
+            identityStore = FileIdentityStore(dataDirB),
+            pairedStore = AtomicFilePairedDeviceStore(dataDirB),
+            outputSink = DirectoryFileOutputSink(dlDirB),
+            batteryProvider = batB,
+        )
+        val reauthJob = launch {
+            waitForEvent<ArmadaEvent.PeerStateChanged>(mgrA) { it.state == ConnectionState.CONNECTED_AUTHENTICATED }
+        }
+        mgrB2.start()
+        reauthJob.join()
+
+        // Unpair
+        val unpairWait = launch {
+            waitForEvent<ArmadaEvent.Unpaired>(mgrB2)
+        }
+        mgrA.unpairDevice(infoB.deviceId)
+        unpairWait.join()
+        assertTrue(mgrA.listPeers().none { it.paired })
+        assertTrue(mgrB2.listPeers().none { it.paired })
+
+        mgrA.shutdown()
+        mgrB2.shutdown()
+    }
+
+    @Test
+    fun keyMismatchRejectsSpoofedPeer() = runBlocking {
+        val dirA = tmp.newFolder("km_a")
+        val dirB = tmp.newFolder("km_b")
+        val mgrA = createManager(dirA, "node-a")
+        val mgrB = createManager(dirB, "node-b")
+        mgrA.start()
+        mgrB.start()
+
+        val infoA = mgrA.localInfo()
+        val infoB = mgrB.localInfo()
+
+        val pairApprove = launch {
+            waitForEvent<ArmadaEvent.PairingRequested>(mgrB)
+            mgrB.approvePair(infoA.deviceId)
+        }
+        val pairedA = launch { waitForEvent<ArmadaEvent.Paired>(mgrA) }
+        mgrA.requestPairByAddress(HostPort("127.0.0.1", infoB.tcpPort))
+        pairApprove.join()
+        pairedA.join()
+        mgrB.shutdown()
+
+        // Delete cert.pem & key.pem while preserving identity.json (same device_id, different key)
+        File(dirB, "data/cert.pem").delete()
+        File(dirB, "data/key.pem").delete()
+        val mgrBSpoof = createManager(dirB, "node-b-spoof")
+        mgrBSpoof.start()
+
+        val secErrJob = launch {
+            val evt = waitForEvent<ArmadaEvent.SecurityError>(mgrA)
+            assertEquals("KEY_MISMATCH", evt.code)
+        }
+        runCatching {
+            mgrA.connectByAddress(HostPort("127.0.0.1", mgrBSpoof.localInfo().tcpPort))
+        }
+        secErrJob.join()
+
+        mgrA.shutdown()
+        mgrBSpoof.shutdown()
+    }
+
+    @Test
+    fun multifileStreamingAndCancellation() = runBlocking {
+        val dirA = tmp.newFolder("xfer_a")
+        val dirB = tmp.newFolder("xfer_b")
+        val srcDir = tmp.newFolder("xfer_src")
+        val mgrA = createManager(dirA, "node-a")
+        val mgrB = createManager(dirB, "node-b")
+        mgrA.start()
+        mgrB.start()
+
+        val infoA = mgrA.localInfo()
+        val infoB = mgrB.localInfo()
+
+        val approve = launch {
+            waitForEvent<ArmadaEvent.PairingRequested>(mgrB)
+            mgrB.approvePair(infoA.deviceId)
+        }
+        val paired = launch { waitForEvent<ArmadaEvent.Paired>(mgrA) }
+        mgrA.requestPairByAddress(HostPort("127.0.0.1", infoB.tcpPort))
+        approve.join()
+        paired.join()
+
+        val f1 = File(srcDir, "hello.txt").apply { writeText("Hello Kotlin Armada!") }
+        val blobBytes = ByteArray(2 * 1024 * 1024) { idx -> ((idx * 31) % 251).toByte() }
+        val f2 = File(srcDir, "blob.bin").apply { writeBytes(blobBytes) }
+
+        val sha1 = sha256Hex("Hello Kotlin Armada!".toByteArray())
+        val sha2 = sha256Hex(blobBytes)
+
+        val doneB = launch {
+            waitForEvent<ArmadaEvent.TransferCompleted>(mgrB, timeoutMs = 15_000L)
+        }
+        val doneA = launch {
+            waitForEvent<ArmadaEvent.TransferCompleted>(mgrA, timeoutMs = 15_000L)
+        }
+        mgrA.sendFiles(infoB.deviceId, listOf(LocalFileInputSource(f1), LocalFileInputSource(f2)))
+        doneB.join()
+        doneA.join()
+
+        assertEquals(sha1, sha256Hex(File(dirB, "downloads/hello.txt").readBytes()))
+        assertEquals(sha2, sha256Hex(File(dirB, "downloads/blob.bin").readBytes()))
+
+        // Cancellation test with 24 MiB file
+        val huge = File(srcDir, "huge.bin").apply { writeBytes(ByteArray(24 * 1024 * 1024) { 0x55 }) }
+        val cancelWait = launch {
+            waitForEvent<ArmadaEvent.TransferCancelled>(mgrB, timeoutMs = 10_000L)
+        }
+        val snap = mgrA.sendFiles(infoB.deviceId, listOf(LocalFileInputSource(huge)))
+        delay(30)
+        mgrA.cancelTransfer(snap.transferId)
+        cancelWait.join()
+
+        delay(150)
+        val leftovers = File(dirB, "downloads").listFiles()?.filter { it.name.endsWith(".armada.part") } ?: emptyList()
+        assertTrue("found leftover .armada.part files: $leftovers", leftovers.isEmpty())
+        assertEquals(ConnectionState.CONNECTED_AUTHENTICATED, mgrA.listPeers().first().state)
+
+        mgrA.shutdown()
+        mgrB.shutdown()
+    }
+
+    @Test
+    fun udpDiscoveryLoopbackAndNetworkChange() = runBlocking {
+        val dirA = tmp.newFolder("udp_a")
+        val dirB = tmp.newFolder("udp_b")
+
+        val mgrA = ArmadaManager(
+            config = testConfig("udp-a").copy(enableUdp = true, udpPort = 0),
+            identityStore = FileIdentityStore(File(dirA, "data")),
+            pairedStore = AtomicFilePairedDeviceStore(File(dirA, "data")),
+            outputSink = DirectoryFileOutputSink(File(dirA, "downloads")),
+        )
+        mgrA.start()
+        val infoA = mgrA.localInfo()
+
+        val mgrB = ArmadaManager(
+            config = testConfig("udp-b").copy(
+                enableUdp = true,
+                udpPort = 0,
+                udpUnicastTargets = listOf(HostPort("127.0.0.1", infoA.udpPort!!)),
+            ),
+            identityStore = FileIdentityStore(File(dirB, "data")),
+            pairedStore = AtomicFilePairedDeviceStore(File(dirB, "data")),
+            outputSink = DirectoryFileOutputSink(File(dirB, "downloads")),
+        )
+
+        val foundOnA = launch {
+            waitForEvent<ArmadaEvent.DiscoveryFound>(mgrA)
+        }
+        val foundOnB = launch {
+            waitForEvent<ArmadaEvent.DiscoveryFound>(mgrB)
+        }
+        mgrB.start()
+        foundOnA.join()
+        foundOnB.join()
+
+        mgrA.onNetworkChanged()
+        mgrB.onNetworkChanged()
+
+        assertFalse(mgrA.localInfo().deviceId.isBlank())
+        mgrA.shutdown()
+        mgrB.shutdown()
+    }
+}

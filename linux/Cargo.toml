@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/armada-core",
+    "crates/armada-cli",
+    "crates/armada-daemon",
+    "crates/armada-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"

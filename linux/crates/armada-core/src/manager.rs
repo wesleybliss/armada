@@ -1,0 +1,2021 @@
+use std::collections::{HashMap, HashSet};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use rand::Rng;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{broadcast, mpsc, Mutex, Notify, RwLock};
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, trace, warn};
+use uuid::Uuid;
+
+use crate::battery::{BatteryProvider, StaticBatteryProvider};
+use crate::discovery::avahi::{start_avahi_discovery, AvahiConfig, AvahiDiscoveryHandle};
+use crate::discovery::udp::{start_udp_discovery, UdpDiscoveryConfig, UdpDiscoveryHandle};
+use crate::discovery::{DiscoveryEvent, DiscoverySource};
+use crate::error::{ArmadaError, Result};
+use crate::identity::{compute_sas, DeviceIdentity};
+use crate::network::{start_network_monitor, NetworkMonitorHandle};
+use crate::protocol::{
+    now_ms, read_control_message, write_control_message, BatteryState, BatteryStatusPayload,
+    ConnectionState, ControlMessage, DeviceType, ErrorPayload, FileAcceptPayload,
+    FileCancelPayload, FileCompletePayload, FileOfferItem, FileOfferPayload, FileProgressPayload,
+    HelloPayload, PairRequestPayload, PairResponsePayload, PingPayload, PongPayload,
+    UnpairPayload, DEFAULT_TCP_PORT, DEFAULT_UDP_PORT, PROTOCOL_VERSION, STREAM_CONTROL,
+    STREAM_DATA,
+};
+use crate::store::{FilePairedDeviceStore, PairedDeviceRecord, PairedDeviceStore};
+use crate::tls::{peer_cert_fingerprint, ArmadaTlsContext};
+use crate::transfer::{
+    sanitize_filename, stream_receive_file, stream_send_file, TransferRegistry, TransferSnapshot,
+    TransferStatus,
+};
+
+#[derive(Debug, Clone)]
+pub struct ArmadaConfig {
+    pub device_name: String,
+    pub device_type: DeviceType,
+    pub data_dir: PathBuf,
+    pub download_dir: PathBuf,
+    pub tcp_port: u16,
+    pub udp_port: u16,
+    pub enable_udp: bool,
+    pub udp_broadcast_interval: Duration,
+    pub udp_unicast_targets: Vec<SocketAddr>,
+    pub enable_mdns: bool,
+    pub enable_netlink: bool,
+    pub heartbeat_interval: Duration,
+    pub base_backoff: Duration,
+    pub max_backoff: Duration,
+}
+
+impl ArmadaConfig {
+    pub fn with_dirs(device_name: impl Into<String>, data_dir: PathBuf, download_dir: PathBuf) -> Self {
+        Self {
+            device_name: device_name.into(),
+            device_type: DeviceType::Linux,
+            data_dir,
+            download_dir,
+            tcp_port: DEFAULT_TCP_PORT,
+            udp_port: DEFAULT_UDP_PORT,
+            enable_udp: true,
+            udp_broadcast_interval: Duration::from_secs(20),
+            udp_unicast_targets: Vec::new(),
+            enable_mdns: true,
+            enable_netlink: true,
+            heartbeat_interval: Duration::from_secs(10),
+            base_backoff: Duration::from_secs(1),
+            max_backoff: Duration::from_secs(30),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalInfo {
+    pub device_id: String,
+    pub device_name: String,
+    pub device_type: DeviceType,
+    pub tcp_port: u16,
+    pub udp_port: Option<u16>,
+    pub cert_fingerprint: String,
+    pub spki_fingerprint: String,
+    pub download_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingPairInfo {
+    pub device_id: String,
+    pub device_name: String,
+    pub device_type: DeviceType,
+    pub verification_code: String,
+    pub cert_fingerprint: String,
+    pub incoming: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerSnapshot {
+    pub device_id: String,
+    pub device_name: String,
+    pub device_type: DeviceType,
+    pub paired: bool,
+    pub state: ConnectionState,
+    pub known_addresses: Vec<SocketAddr>,
+    pub discovered_addrs: Vec<SocketAddr>,
+    pub cert_fingerprint: Option<String>,
+    pub battery: Option<BatteryState>,
+    pub pending_pairing: Option<PendingPairInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum ArmadaEvent {
+    DiscoveryFound {
+        device_id: String,
+        device_name: String,
+        device_type: DeviceType,
+        addr: SocketAddr,
+        source: DiscoverySource,
+    },
+    DiscoveryLost {
+        device_id: String,
+        source: DiscoverySource,
+    },
+    PeerStateChanged {
+        device_id: String,
+        state: ConnectionState,
+    },
+    PairingRequested {
+        device_id: String,
+        device_name: String,
+        device_type: DeviceType,
+        verification_code: String,
+        cert_fingerprint: String,
+    },
+    Paired {
+        device_id: String,
+        device_name: String,
+        device_type: DeviceType,
+        cert_fingerprint: String,
+    },
+    PairingRejected {
+        device_id: String,
+        reason: Option<String>,
+    },
+    Unpaired {
+        device_id: String,
+        reason: Option<String>,
+    },
+    BatteryUpdated {
+        device_id: String,
+        battery: BatteryState,
+    },
+    TransferOffered {
+        transfer: TransferSnapshot,
+    },
+    TransferProgress {
+        transfer: TransferSnapshot,
+    },
+    TransferCompleted {
+        transfer: TransferSnapshot,
+    },
+    TransferCancelled {
+        transfer: TransferSnapshot,
+    },
+    TransferFailed {
+        transfer: TransferSnapshot,
+    },
+    SecurityError {
+        device_id: Option<String>,
+        addr: Option<SocketAddr>,
+        code: String,
+        message: String,
+    },
+}
+
+struct ActiveConnHandle {
+    conn_id: u64,
+    is_outbound: bool,
+    remote_listen_addr: SocketAddr,
+    tls_peer_fp: String,
+    outbound_tx: mpsc::Sender<ControlMessage>,
+    cancel: CancellationToken,
+    probe_deadline_ms: Arc<AtomicI64>,
+    probe_notify: Arc<Notify>,
+}
+
+struct PeerRuntime {
+    device_id: String,
+    device_name: String,
+    device_type: DeviceType,
+    state: ConnectionState,
+    discovered_addrs: Vec<SocketAddr>,
+    cert_fingerprint: Option<String>,
+    battery: Option<BatteryState>,
+    pending_pairing: Option<PendingPairInfo>,
+    key_mismatch_blocked: bool,
+    active_conn: Option<ActiveConnHandle>,
+    reconnect_notify: Arc<Notify>,
+}
+
+impl PeerRuntime {
+    fn new(device_id: String, device_name: String, device_type: DeviceType) -> Self {
+        Self {
+            device_id,
+            device_name,
+            device_type,
+            state: ConnectionState::Disconnected,
+            discovered_addrs: Vec::new(),
+            cert_fingerprint: None,
+            battery: None,
+            pending_pairing: None,
+            key_mismatch_blocked: false,
+            active_conn: None,
+            reconnect_notify: Arc::new(Notify::new()),
+        }
+    }
+
+    fn push_discovered_addr(&mut self, addr: SocketAddr) {
+        self.discovered_addrs.retain(|a| *a != addr);
+        self.discovered_addrs.insert(0, addr);
+        self.discovered_addrs.truncate(5);
+    }
+}
+
+pub struct ArmadaNode {
+    inner: Arc<NodeInner>,
+    udp_handle: Option<UdpDiscoveryHandle>,
+    avahi_handle: Option<AvahiDiscoveryHandle>,
+    net_handle: Option<NetworkMonitorHandle>,
+}
+
+struct NodeInner {
+    config: RwLock<ArmadaConfig>,
+    tcp_port: u16,
+    udp_port: Option<u16>,
+    identity: DeviceIdentity,
+    tls_ctx: ArmadaTlsContext,
+    store: Arc<dyn PairedDeviceStore>,
+    battery_provider: Arc<dyn BatteryProvider>,
+    transfers: Arc<TransferRegistry>,
+    peers: RwLock<HashMap<String, PeerRuntime>>,
+    reconnect_active: Mutex<HashSet<String>>,
+    next_conn_id: AtomicU64,
+    events_tx: broadcast::Sender<ArmadaEvent>,
+    cancel: CancellationToken,
+}
+
+impl ArmadaNode {
+    pub async fn start(
+        config: ArmadaConfig,
+        battery_provider: Option<Arc<dyn BatteryProvider>>,
+    ) -> Result<Self> {
+        let identity = DeviceIdentity::load_or_create(&config.data_dir)?;
+        let tls_ctx = ArmadaTlsContext::new(&identity)?;
+        let store: Arc<dyn PairedDeviceStore> = Arc::new(FilePairedDeviceStore::open(&config.data_dir)?);
+        std::fs::create_dir_all(&config.download_dir)?;
+
+        let listener = TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::UNSPECIFIED,
+            config.tcp_port,
+        )))
+        .await?;
+        let tcp_port = listener.local_addr()?.port();
+
+        let battery_provider = battery_provider
+            .unwrap_or_else(|| Arc::new(StaticBatteryProvider::new(BatteryState::default())));
+        let (events_tx, _) = broadcast::channel(512);
+        let cancel = CancellationToken::new();
+
+        // Populate initial runtime entries from paired device store
+        let mut initial_peers = HashMap::new();
+        let paired_list = store.list();
+        for rec in &paired_list {
+            let mut rt = PeerRuntime::new(
+                rec.device_id.clone(),
+                rec.device_name.clone(),
+                rec.device_type,
+            );
+            rt.cert_fingerprint = Some(rec.cert_fingerprint.clone());
+            rt.state = ConnectionState::Reconnecting;
+            initial_peers.insert(rec.device_id.clone(), rt);
+        }
+
+        let (disc_tx, mut disc_rx) = mpsc::channel::<DiscoveryEvent>(128);
+
+        let udp_handle = if config.enable_udp {
+            let udp_cfg = UdpDiscoveryConfig {
+                device_id: identity.device_id.clone(),
+                device_name: config.device_name.clone(),
+                device_type: config.device_type,
+                tcp_port,
+                udp_port: config.udp_port,
+                fp_prefix: identity.fp_prefix(),
+                broadcast_interval: config.udp_broadcast_interval,
+                unicast_targets: config.udp_unicast_targets.clone(),
+            };
+            Some(start_udp_discovery(udp_cfg, disc_tx.clone())?)
+        } else {
+            None
+        };
+
+        let actual_udp_port = udp_handle.as_ref().map(|h| h.local_port());
+
+        let avahi_handle = if config.enable_mdns {
+            let avahi_cfg = AvahiConfig {
+                device_id: identity.device_id.clone(),
+                device_name: config.device_name.clone(),
+                device_type: config.device_type,
+                tcp_port,
+                fp_prefix: identity.fp_prefix(),
+            };
+            Some(start_avahi_discovery(avahi_cfg, disc_tx))
+        } else {
+            None
+        };
+
+        let inner = Arc::new(NodeInner {
+            config: RwLock::new(config.clone()),
+            tcp_port,
+            udp_port: actual_udp_port,
+            identity,
+            tls_ctx,
+            store,
+            battery_provider: battery_provider.clone(),
+            transfers: Arc::new(TransferRegistry::new()),
+            peers: RwLock::new(initial_peers),
+            reconnect_active: Mutex::new(HashSet::new()),
+            next_conn_id: AtomicU64::new(1),
+            events_tx,
+            cancel: cancel.clone(),
+        });
+
+        // TCP Accept loop
+        {
+            let inner = inner.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = inner.cancel.cancelled() => break,
+                        res = listener.accept() => {
+                            match res {
+                                Ok((tcp, addr)) => {
+                                    let inner_conn = inner.clone();
+                                    tokio::spawn(async move {
+                                        if let Err(e) = inner_conn.handle_inbound_tcp(tcp, addr).await {
+                                            debug!("inbound connection from {addr} ended: {e}");
+                                        }
+                                    });
+                                }
+                                Err(e) => {
+                                    warn!("tcp accept error: {e}");
+                                    tokio::time::sleep(Duration::from_millis(100)).await;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        // Discovery events loop
+        {
+            let inner = inner.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = inner.cancel.cancelled() => break,
+                        Some(evt) = disc_rx.recv() => {
+                            inner.handle_discovery_event(evt).await;
+                        }
+                    }
+                }
+            });
+        }
+
+        // Battery change broadcaster
+        {
+            let inner = inner.clone();
+            let mut bat_rx = battery_provider.subscribe();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = inner.cancel.cancelled() => break,
+                        res = bat_rx.changed() => {
+                            if res.is_err() {
+                                break;
+                            }
+                            let state = bat_rx.borrow().clone();
+                            inner.broadcast_battery_state(state).await;
+                        }
+                    }
+                }
+            });
+        }
+
+        // Netlink network change watcher
+        let net_handle = if config.enable_netlink {
+            let (net_tx, mut net_rx) = mpsc::channel::<()>(16);
+            let inner_net = inner.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = inner_net.cancel.cancelled() => break,
+                        Some(()) = net_rx.recv() => {
+                            inner_net.on_network_changed().await;
+                        }
+                    }
+                }
+            });
+            Some(start_network_monitor(net_tx))
+        } else {
+            None
+        };
+
+        // Start reconnect loops for all previously paired devices
+        for rec in paired_list {
+            inner.spawn_reconnect_loop(rec.device_id);
+        }
+
+        info!(
+            "armada node '{}' ({}) listening on TCP {}",
+            config.device_name, inner.identity.device_id, tcp_port
+        );
+
+        Ok(Self {
+            inner,
+            udp_handle,
+            avahi_handle,
+            net_handle,
+        })
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<ArmadaEvent> {
+        self.inner.events_tx.subscribe()
+    }
+
+    pub async fn local_info(&self) -> LocalInfo {
+        let cfg = self.inner.config.read().await;
+        LocalInfo {
+            device_id: self.inner.identity.device_id.clone(),
+            device_name: cfg.device_name.clone(),
+            device_type: cfg.device_type,
+            tcp_port: self.inner.tcp_port,
+            udp_port: self.inner.udp_port,
+            cert_fingerprint: self.inner.identity.cert_fingerprint.clone(),
+            spki_fingerprint: self.inner.identity.spki_fingerprint.clone(),
+            download_dir: cfg.download_dir.clone(),
+        }
+    }
+
+    pub async fn set_download_dir(&self, dir: PathBuf) -> Result<()> {
+        std::fs::create_dir_all(&dir)?;
+        self.inner.config.write().await.download_dir = dir;
+        Ok(())
+    }
+
+    pub async fn list_peers(&self) -> Vec<PeerSnapshot> {
+        self.inner.list_peers().await
+    }
+
+    pub async fn list_transfers(&self) -> Vec<TransferSnapshot> {
+        self.inner.transfers.list_snapshots().await
+    }
+
+    pub async fn list_pending_pair_requests(&self) -> Vec<PendingPairInfo> {
+        self.inner
+            .peers
+            .read()
+            .await
+            .values()
+            .filter_map(|p| p.pending_pairing.clone())
+            .filter(|req| req.incoming)
+            .collect()
+    }
+
+    pub fn trigger_discovery(&self) {
+        if let Some(udp) = &self.udp_handle {
+            udp.trigger_probe();
+        }
+        if let Some(avahi) = &self.avahi_handle {
+            avahi.trigger_refresh();
+        }
+    }
+
+    pub async fn on_network_changed(&self) {
+        self.trigger_discovery();
+        self.inner.on_network_changed().await;
+    }
+
+    pub async fn connect_by_address(&self, addr: SocketAddr) -> Result<String> {
+        self.inner.connect_outbound_and_hello(addr).await
+    }
+
+    pub async fn connect_peer(&self, device_id: &str) -> Result<()> {
+        self.inner.connect_peer(device_id).await
+    }
+
+    pub async fn request_pair(&self, device_id: &str) -> Result<String> {
+        self.inner.request_pair(device_id).await
+    }
+
+    pub async fn request_pair_by_address(&self, addr: SocketAddr) -> Result<(String, String)> {
+        let device_id = self.inner.connect_outbound_and_hello(addr).await?;
+        let sas = self.inner.request_pair(&device_id).await?;
+        Ok((device_id, sas))
+    }
+
+    pub async fn approve_pair(&self, device_id: &str) -> Result<()> {
+        self.inner.respond_pair(device_id, true, None).await
+    }
+
+    pub async fn reject_pair(&self, device_id: &str, reason: Option<String>) -> Result<()> {
+        self.inner.respond_pair(device_id, false, reason).await
+    }
+
+    pub async fn unpair_device(&self, device_id: &str) -> Result<()> {
+        self.inner.unpair_device(device_id).await
+    }
+
+    pub async fn update_local_battery(&self, state: BatteryState) {
+        self.inner.broadcast_battery_state(state).await;
+    }
+
+    pub async fn send_files(&self, device_id: &str, paths: Vec<PathBuf>) -> Result<TransferSnapshot> {
+        self.inner.send_files(device_id, paths).await
+    }
+
+    pub async fn cancel_transfer(&self, transfer_id: &str) -> Result<()> {
+        self.inner.cancel_transfer(transfer_id, "cancelled_by_user").await
+    }
+
+    pub async fn shutdown(&self) {
+        self.inner.cancel.cancel();
+        if let Some(udp) = &self.udp_handle {
+            udp.stop();
+        }
+        if let Some(avahi) = &self.avahi_handle {
+            avahi.stop();
+        }
+        if let Some(net) = &self.net_handle {
+            net.stop();
+        }
+        let peers = self.inner.peers.read().await;
+        for p in peers.values() {
+            if let Some(conn) = &p.active_conn {
+                conn.cancel.cancel();
+            }
+        }
+    }
+}
+
+impl Drop for ArmadaNode {
+    fn drop(&mut self) {
+        self.inner.cancel.cancel();
+        if let Some(udp) = &self.udp_handle {
+            udp.stop();
+        }
+        if let Some(avahi) = &self.avahi_handle {
+            avahi.stop();
+        }
+        if let Some(net) = &self.net_handle {
+            net.stop();
+        }
+    }
+}
+
+impl NodeInner {
+    fn emit(&self, evt: ArmadaEvent) {
+        let _ = self.events_tx.send(evt);
+    }
+
+    async fn list_peers(&self) -> Vec<PeerSnapshot> {
+        let peers = self.peers.read().await;
+        let mut out: Vec<PeerSnapshot> = peers
+            .values()
+            .map(|p| {
+                let rec = self.store.get(&p.device_id);
+                PeerSnapshot {
+                    device_id: p.device_id.clone(),
+                    device_name: p.device_name.clone(),
+                    device_type: p.device_type,
+                    paired: rec.is_some(),
+                    state: p.state,
+                    known_addresses: rec.map(|r| r.known_addresses).unwrap_or_default(),
+                    discovered_addrs: p.discovered_addrs.clone(),
+                    cert_fingerprint: p.cert_fingerprint.clone(),
+                    battery: p.battery.clone(),
+                    pending_pairing: p.pending_pairing.clone(),
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| a.device_name.cmp(&b.device_name).then(a.device_id.cmp(&b.device_id)));
+        out
+    }
+
+    async fn handle_discovery_event(self: &Arc<Self>, evt: DiscoveryEvent) {
+        match evt {
+            DiscoveryEvent::Found(dev) => {
+                if dev.device_id == self.identity.device_id {
+                    return;
+                }
+                let is_paired = self.store.is_paired(&dev.device_id);
+                let mut should_wake_reconnect = false;
+                let blocked;
+                {
+                    let mut peers = self.peers.write().await;
+                    let entry = peers.entry(dev.device_id.clone()).or_insert_with(|| {
+                        PeerRuntime::new(
+                            dev.device_id.clone(),
+                            dev.device_name.clone(),
+                            dev.device_type,
+                        )
+                    });
+                    entry.device_name = dev.device_name.clone();
+                    entry.device_type = dev.device_type;
+                    entry.push_discovered_addr(dev.addr);
+                    blocked = entry.key_mismatch_blocked;
+                    if is_paired && !blocked && entry.state != ConnectionState::ConnectedAuthenticated {
+                        should_wake_reconnect = true;
+                        entry.reconnect_notify.notify_one();
+                    }
+                }
+                if is_paired {
+                    let _ = self.store.record_address(&dev.device_id, dev.addr);
+                }
+                self.emit(ArmadaEvent::DiscoveryFound {
+                    device_id: dev.device_id.clone(),
+                    device_name: dev.device_name,
+                    device_type: dev.device_type,
+                    addr: dev.addr,
+                    source: dev.source,
+                });
+                if should_wake_reconnect && !blocked {
+                    self.spawn_reconnect_loop(dev.device_id);
+                }
+            }
+            DiscoveryEvent::Lost { device_id, source } => {
+                self.emit(ArmadaEvent::DiscoveryLost { device_id, source });
+            }
+        }
+    }
+
+    async fn on_network_changed(self: &Arc<Self>) {
+        info!("handling network change: probing active connections and waking reconnect loops");
+        let hb_ms = self.config.read().await.heartbeat_interval.as_millis() as i64;
+        let probe_window = (hb_ms * 2).min(2500).max(400);
+        let now = now_ms();
+
+        let mut paired_to_wake = Vec::new();
+        {
+            let peers = self.peers.read().await;
+            for peer in peers.values() {
+                if let Some(conn) = &peer.active_conn {
+                    let cur = conn.probe_deadline_ms.load(Ordering::Relaxed);
+                    if cur == 0 {
+                        conn.probe_deadline_ms.store(now + probe_window, Ordering::Relaxed);
+                    }
+                    conn.probe_notify.notify_one();
+                } else if self.store.is_paired(&peer.device_id) && !peer.key_mismatch_blocked {
+                    peer.reconnect_notify.notify_one();
+                    paired_to_wake.push(peer.device_id.clone());
+                }
+            }
+        }
+        for id in paired_to_wake {
+            self.spawn_reconnect_loop(id);
+        }
+    }
+
+    async fn connect_peer(self: &Arc<Self>, device_id: &str) -> Result<()> {
+        let mut candidates = Vec::new();
+        if let Some(rec) = self.store.get(device_id) {
+            candidates.extend(rec.known_addresses);
+        }
+        if let Some(p) = self.peers.read().await.get(device_id) {
+            for a in &p.discovered_addrs {
+                if !candidates.contains(a) {
+                    candidates.push(*a);
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return Err(ArmadaError::DeviceNotFound(format!(
+                "no known or discovered addresses for {device_id}"
+            )));
+        }
+        let mut last_err = None;
+        for addr in candidates {
+            match self.connect_outbound_and_hello(addr).await {
+                Ok(_) => return Ok(()),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| ArmadaError::NotConnected(device_id.into())))
+    }
+
+    async fn handle_inbound_tcp(self: Arc<Self>, tcp: TcpStream, peer_addr: SocketAddr) -> Result<()> {
+        let _ = tcp.set_nodelay(true);
+        let mut tls_stream = tokio::time::timeout(
+            Duration::from_secs(5),
+            self.tls_ctx.acceptor.accept(tcp),
+        )
+        .await
+        .map_err(|_| ArmadaError::Tls("TLS accept timed out".into()))?
+        .map_err(|e| ArmadaError::Tls(format!("TLS accept failed: {e}")))?;
+
+        let (_, server_conn) = tls_stream.get_ref();
+        let tls_peer_fp = peer_cert_fingerprint(server_conn.peer_certificates())?;
+
+        let mut kind_byte = [0u8; 1];
+        tokio::time::timeout(Duration::from_secs(5), tls_stream.read_exact(&mut kind_byte))
+            .await
+            .map_err(|_| ArmadaError::Protocol("stream preamble timed out".into()))??;
+
+        match kind_byte[0] {
+            STREAM_CONTROL => {
+                let (reader, writer) = tokio::io::split(tls_stream);
+                self.run_control_connection(reader, writer, peer_addr, tls_peer_fp, false, None)
+                    .await
+            }
+            STREAM_DATA => self.handle_inbound_data_stream(tls_stream, tls_peer_fp).await,
+            other => Err(ArmadaError::Protocol(format!(
+                "unknown stream preamble byte: 0x{other:02x}"
+            ))),
+        }
+    }
+
+    async fn connect_outbound_and_hello(self: &Arc<Self>, addr: SocketAddr) -> Result<String> {
+        let tcp = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(addr))
+            .await
+            .map_err(|_| ArmadaError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timeout")))??;
+        let _ = tcp.set_nodelay(true);
+
+        let mut tls_stream = tokio::time::timeout(
+            Duration::from_secs(4),
+            self.tls_ctx
+                .connector
+                .connect(ArmadaTlsContext::dummy_server_name(), tcp),
+        )
+        .await
+        .map_err(|_| ArmadaError::Tls("TLS connect timed out".into()))?
+        .map_err(|e| ArmadaError::Tls(format!("TLS connect failed: {e}")))?;
+
+        let (_, client_conn) = tls_stream.get_ref();
+        let tls_peer_fp = peer_cert_fingerprint(client_conn.peer_certificates())?;
+
+        tls_stream.write_all(&[STREAM_CONTROL]).await?;
+        tls_stream.flush().await?;
+
+        let (tx_ready, rx_ready) = tokio::sync::oneshot::channel::<Result<String>>();
+        let (reader, writer) = tokio::io::split(tls_stream);
+        let this = self.clone();
+        tokio::spawn(async move {
+            if let Err(e) = this
+                .run_control_connection(reader, writer, addr, tls_peer_fp, true, Some(tx_ready))
+                .await
+            {
+                debug!("outbound control connection to {addr} ended: {e}");
+            }
+        });
+
+        rx_ready
+            .await
+            .map_err(|_| ArmadaError::NotConnected(format!("control handshake dropped for {addr}")))?
+    }
+
+    async fn run_control_connection<R, W>(
+        self: Arc<Self>,
+        mut reader: R,
+        mut writer: W,
+        peer_socket_addr: SocketAddr,
+        tls_peer_fp: String,
+        is_outbound: bool,
+        mut ready_tx: Option<tokio::sync::oneshot::Sender<Result<String>>>,
+    ) -> Result<()>
+    where
+        R: tokio::io::AsyncRead + Unpin + Send + 'static,
+        W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let local_cfg = self.config.read().await.clone();
+        let hello = ControlMessage::Hello(HelloPayload {
+            device_id: self.identity.device_id.clone(),
+            device_name: local_cfg.device_name.clone(),
+            device_type: local_cfg.device_type,
+            protocol_version: PROTOCOL_VERSION,
+            tcp_port: self.tcp_port,
+            cert_fingerprint: self.identity.cert_fingerprint.clone(),
+        });
+        write_control_message(&mut writer, &hello).await?;
+
+        let first = tokio::time::timeout(Duration::from_secs(5), read_control_message(&mut reader))
+            .await
+            .map_err(|_| ArmadaError::Protocol("hello timeout".into()))??;
+
+        let remote_hello = match first {
+            ControlMessage::Hello(h) => h,
+            other => {
+                let err = ArmadaError::Protocol(format!(
+                    "expected hello as first frame, got {}",
+                    other.msg_type()
+                ));
+                if let Some(tx) = ready_tx.take() {
+                    let _ = tx.send(Err(ArmadaError::Protocol(err.to_string())));
+                }
+                return Err(err);
+            }
+        };
+
+        if remote_hello.protocol_version != PROTOCOL_VERSION {
+            let err = ArmadaError::Protocol(format!(
+                "protocol version mismatch: {}",
+                remote_hello.protocol_version
+            ));
+            let _ = write_control_message(
+                &mut writer,
+                &ControlMessage::Error(ErrorPayload {
+                    code: "PROTOCOL_ERROR".into(),
+                    message: err.to_string(),
+                }),
+            )
+            .await;
+            if let Some(tx) = ready_tx.take() {
+                let _ = tx.send(Err(ArmadaError::Protocol(err.to_string())));
+            }
+            return Err(err);
+        }
+
+        if remote_hello.device_id == self.identity.device_id {
+            let err = ArmadaError::Protocol("cannot connect to self".into());
+            if let Some(tx) = ready_tx.take() {
+                let _ = tx.send(Err(ArmadaError::Protocol(err.to_string())));
+            }
+            return Err(err);
+        }
+
+        if !remote_hello
+            .cert_fingerprint
+            .eq_ignore_ascii_case(&tls_peer_fp)
+        {
+            let msg = "hello cert_fingerprint does not match TLS leaf certificate";
+            let _ = write_control_message(
+                &mut writer,
+                &ControlMessage::Error(ErrorPayload {
+                    code: "KEY_MISMATCH".into(),
+                    message: msg.into(),
+                }),
+            )
+            .await;
+            self.emit(ArmadaEvent::SecurityError {
+                device_id: Some(remote_hello.device_id.clone()),
+                addr: Some(peer_socket_addr),
+                code: "KEY_MISMATCH".into(),
+                message: msg.into(),
+            });
+            if let Some(tx) = ready_tx.take() {
+                let _ = tx.send(Err(ArmadaError::Security {
+                    code: "KEY_MISMATCH".into(),
+                    message: msg.into(),
+                }));
+            }
+            return Err(ArmadaError::Security {
+                code: "KEY_MISMATCH".into(),
+                message: msg.into(),
+            });
+        }
+
+        let peer_id = remote_hello.device_id.clone();
+        let remote_listen_addr = SocketAddr::new(peer_socket_addr.ip(), remote_hello.tcp_port);
+
+        // Key-mismatch check against persistent paired device store
+        let paired_rec = self.store.get(&peer_id);
+        let is_paired = if let Some(rec) = &paired_rec {
+            if !rec.cert_fingerprint.eq_ignore_ascii_case(&tls_peer_fp) {
+                let msg = format!(
+                    "certificate fingerprint mismatch for paired device {peer_id}: expected {}, got {tls_peer_fp}",
+                    rec.cert_fingerprint
+                );
+                let _ = write_control_message(
+                    &mut writer,
+                    &ControlMessage::Error(ErrorPayload {
+                        code: "KEY_MISMATCH".into(),
+                        message: msg.clone(),
+                    }),
+                )
+                .await;
+                {
+                    let mut peers = self.peers.write().await;
+                    let entry = peers.entry(peer_id.clone()).or_insert_with(|| {
+                        PeerRuntime::new(
+                            peer_id.clone(),
+                            remote_hello.device_name.clone(),
+                            remote_hello.device_type,
+                        )
+                    });
+                    entry.key_mismatch_blocked = true;
+                    entry.state = ConnectionState::Disconnected;
+                }
+                self.emit(ArmadaEvent::SecurityError {
+                    device_id: Some(peer_id.clone()),
+                    addr: Some(peer_socket_addr),
+                    code: "KEY_MISMATCH".into(),
+                    message: msg.clone(),
+                });
+                self.emit(ArmadaEvent::PeerStateChanged {
+                    device_id: peer_id,
+                    state: ConnectionState::Disconnected,
+                });
+                if let Some(tx) = ready_tx.take() {
+                    let _ = tx.send(Err(ArmadaError::Security {
+                        code: "KEY_MISMATCH".into(),
+                        message: msg.clone(),
+                    }));
+                }
+                return Err(ArmadaError::Security {
+                    code: "KEY_MISMATCH".into(),
+                    message: msg,
+                });
+            }
+            true
+        } else {
+            false
+        };
+
+        let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
+        let (outbound_tx, mut outbound_rx) = mpsc::channel::<ControlMessage>(128);
+        let conn_cancel = CancellationToken::new();
+        let last_activity_ms = Arc::new(AtomicI64::new(now_ms()));
+        let probe_deadline_ms = Arc::new(AtomicI64::new(0));
+        let probe_notify = Arc::new(Notify::new());
+
+        // Tie-breaker and peer runtime registration
+        let mut keep_this_conn = true;
+        let new_state = if is_paired {
+            ConnectionState::ConnectedAuthenticated
+        } else {
+            ConnectionState::ConnectedUnpaired
+        };
+
+        {
+            let mut peers = self.peers.write().await;
+            let entry = peers.entry(peer_id.clone()).or_insert_with(|| {
+                PeerRuntime::new(
+                    peer_id.clone(),
+                    remote_hello.device_name.clone(),
+                    remote_hello.device_type,
+                )
+            });
+            entry.device_name = remote_hello.device_name.clone();
+            entry.device_type = remote_hello.device_type;
+            entry.cert_fingerprint = Some(tls_peer_fp.clone());
+            entry.key_mismatch_blocked = false;
+            entry.push_discovered_addr(remote_listen_addr);
+
+            if let Some(existing) = &entry.active_conn {
+                if !existing.cancel.is_cancelled() {
+                    if existing.is_outbound != is_outbound {
+                        // Smaller device_id keeps outbound; larger device_id keeps inbound.
+                        let prefer_outbound = self.identity.device_id < peer_id;
+                        if is_outbound != prefer_outbound {
+                            keep_this_conn = false;
+                        } else {
+                            existing.cancel.cancel();
+                        }
+                    } else {
+                        // Same direction (reconnect race): replace older with newer.
+                        existing.cancel.cancel();
+                    }
+                }
+            }
+
+            if keep_this_conn {
+                entry.state = new_state;
+                entry.active_conn = Some(ActiveConnHandle {
+                    conn_id,
+                    is_outbound,
+                    remote_listen_addr,
+                    tls_peer_fp: tls_peer_fp.clone(),
+                    outbound_tx: outbound_tx.clone(),
+                    cancel: conn_cancel.clone(),
+                    probe_deadline_ms: probe_deadline_ms.clone(),
+                    probe_notify: probe_notify.clone(),
+                });
+            }
+        }
+
+        if !keep_this_conn {
+            debug!("simultaneous connect tie-breaker yielded connection {conn_id} for {peer_id}");
+            if let Some(tx) = ready_tx.take() {
+                let _ = tx.send(Ok(peer_id));
+            }
+            return Ok(());
+        }
+
+        if is_paired {
+            let _ = self.store.record_address(&peer_id, remote_listen_addr);
+        }
+
+        self.emit(ArmadaEvent::PeerStateChanged {
+            device_id: peer_id.clone(),
+            state: new_state,
+        });
+
+        if is_paired {
+            let bat = self.battery_provider.current();
+            let _ = outbound_tx
+                .send(ControlMessage::BatteryStatus(BatteryStatusPayload {
+                    level: bat.level,
+                    is_charging: bat.is_charging,
+                    is_present: bat.is_present,
+                }))
+                .await;
+        }
+
+        if let Some(tx) = ready_tx.take() {
+            let _ = tx.send(Ok(peer_id.clone()));
+        }
+
+        // Writer + heartbeat loop
+        let hb_interval = local_cfg.heartbeat_interval;
+        let writer_cancel = conn_cancel.clone();
+        let node_cancel = self.cancel.clone();
+        let writer_activity = last_activity_ms.clone();
+        let writer_probe_deadline = probe_deadline_ms.clone();
+        let writer_probe_notify = probe_notify.clone();
+        let peer_id_w = peer_id.clone();
+
+        tokio::spawn(async move {
+            let mut seq: u64 = 1;
+            let mut ticker = tokio::time::interval(hb_interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+
+            // Tick check interval for probe deadline (short when probing, else matches hb)
+            let mut probe_check = tokio::time::interval(Duration::from_millis(200));
+            probe_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+            loop {
+                tokio::select! {
+                    _ = node_cancel.cancelled() => break,
+                    _ = writer_cancel.cancelled() => break,
+                    Some(msg) = outbound_rx.recv() => {
+                        if let Err(e) = write_control_message(&mut writer, &msg).await {
+                            debug!("control write error to {peer_id_w}: {e}");
+                            writer_cancel.cancel();
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        let now = now_ms();
+                        let last = writer_activity.load(Ordering::Relaxed);
+                        let stale_limit = (hb_interval.as_millis() as i64).saturating_mul(3).max(600);
+                        if now - last > stale_limit {
+                            warn!("closing stale connection to {peer_id_w} after {}ms inactivity", now - last);
+                            writer_cancel.cancel();
+                            break;
+                        }
+                        let ping = ControlMessage::Ping(PingPayload { seq, sent_at_ms: now });
+                        seq += 1;
+                        if let Err(e) = write_control_message(&mut writer, &ping).await {
+                            debug!("ping write error to {peer_id_w}: {e}");
+                            writer_cancel.cancel();
+                            break;
+                        }
+                    }
+                    _ = writer_probe_notify.notified() => {
+                        let ping = ControlMessage::Ping(PingPayload { seq, sent_at_ms: now_ms() });
+                        seq += 1;
+                        if let Err(e) = write_control_message(&mut writer, &ping).await {
+                            debug!("probe ping write error to {peer_id_w}: {e}");
+                            writer_cancel.cancel();
+                            break;
+                        }
+                    }
+                    _ = probe_check.tick() => {
+                        let deadline = writer_probe_deadline.load(Ordering::Relaxed);
+                        if deadline > 0 && now_ms() > deadline {
+                            warn!("probe deadline exceeded for {peer_id_w}; closing stale socket");
+                            writer_cancel.cancel();
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        // Reader loop
+        loop {
+            let msg = tokio::select! {
+                _ = self.cancel.cancelled() => break,
+                _ = conn_cancel.cancelled() => break,
+                res = read_control_message(&mut reader) => {
+                    match res {
+                        Ok(m) => m,
+                        Err(e) => {
+                            debug!("control read ended for {peer_id}: {e}");
+                            break;
+                        }
+                    }
+                }
+            };
+
+            last_activity_ms.store(now_ms(), Ordering::Relaxed);
+            probe_deadline_ms.store(0, Ordering::Relaxed);
+
+            let currently_paired = self.store.is_paired(&peer_id);
+            if msg.requires_authentication() && !currently_paired {
+                warn!("rejected unauthenticated {} from {peer_id}", msg.msg_type());
+                let _ = outbound_tx
+                    .send(ControlMessage::Error(ErrorPayload {
+                        code: "UNAUTHENTICATED".into(),
+                        message: format!("message '{}' requires pairing", msg.msg_type()),
+                    }))
+                    .await;
+                continue;
+            }
+
+            if !self
+                .handle_control_message(&peer_id, &tls_peer_fp, remote_listen_addr, msg, &outbound_tx)
+                .await
+            {
+                break;
+            }
+        }
+
+        conn_cancel.cancel();
+
+        // Cleanup runtime slot if still ours
+        let mut start_reconnect = false;
+        {
+            let mut peers = self.peers.write().await;
+            if let Some(entry) = peers.get_mut(&peer_id) {
+                if entry.active_conn.as_ref().map(|c| c.conn_id) == Some(conn_id) {
+                    entry.active_conn = None;
+                    if self.store.is_paired(&peer_id) && !entry.key_mismatch_blocked && !self.cancel.is_cancelled() {
+                        entry.state = ConnectionState::Reconnecting;
+                        start_reconnect = true;
+                        self.emit(ArmadaEvent::PeerStateChanged {
+                            device_id: peer_id.clone(),
+                            state: ConnectionState::Reconnecting,
+                        });
+                    } else {
+                        entry.state = ConnectionState::Disconnected;
+                        self.emit(ArmadaEvent::PeerStateChanged {
+                            device_id: peer_id.clone(),
+                            state: ConnectionState::Disconnected,
+                        });
+                    }
+                }
+            }
+        }
+
+        if start_reconnect {
+            self.spawn_reconnect_loop(peer_id);
+        }
+
+        Ok(())
+    }
+
+    async fn handle_control_message(
+        self: &Arc<Self>,
+        peer_id: &str,
+        tls_peer_fp: &str,
+        remote_listen_addr: SocketAddr,
+        msg: ControlMessage,
+        outbound_tx: &mpsc::Sender<ControlMessage>,
+    ) -> bool {
+        match msg {
+            ControlMessage::Hello(_) => {
+                trace!("ignoring duplicate hello from {peer_id}");
+            }
+            ControlMessage::Ping(p) => {
+                let _ = outbound_tx
+                    .send(ControlMessage::Pong(PongPayload {
+                        seq: p.seq,
+                        echo_sent_at_ms: p.sent_at_ms,
+                    }))
+                    .await;
+            }
+            ControlMessage::Pong(_) => {}
+            ControlMessage::PairRequest(req) => {
+                if req.device_id != peer_id || !req.cert_fingerprint.eq_ignore_ascii_case(tls_peer_fp) {
+                    let _ = outbound_tx
+                        .send(ControlMessage::Error(ErrorPayload {
+                            code: "KEY_MISMATCH".into(),
+                            message: "pair_request identity mismatch".into(),
+                        }))
+                        .await;
+                    return false;
+                }
+                let expected_sas = compute_sas(&self.identity.cert_fingerprint, tls_peer_fp);
+                if req.verification_code != expected_sas {
+                    let _ = outbound_tx
+                        .send(ControlMessage::Error(ErrorPayload {
+                            code: "PROTOCOL_ERROR".into(),
+                            message: "verification_code mismatch".into(),
+                        }))
+                        .await;
+                    return true;
+                }
+                if self.store.is_paired(peer_id) {
+                    let _ = outbound_tx
+                        .send(ControlMessage::PairResponse(PairResponsePayload {
+                            accepted: true,
+                            reason: None,
+                        }))
+                        .await;
+                    return true;
+                }
+                let info = PendingPairInfo {
+                    device_id: peer_id.to_string(),
+                    device_name: req.device_name.clone(),
+                    device_type: req.device_type,
+                    verification_code: expected_sas.clone(),
+                    cert_fingerprint: tls_peer_fp.to_string(),
+                    incoming: true,
+                };
+                if let Some(entry) = self.peers.write().await.get_mut(peer_id) {
+                    entry.pending_pairing = Some(info);
+                }
+                self.emit(ArmadaEvent::PairingRequested {
+                    device_id: peer_id.to_string(),
+                    device_name: req.device_name,
+                    device_type: req.device_type,
+                    verification_code: expected_sas,
+                    cert_fingerprint: tls_peer_fp.to_string(),
+                });
+            }
+            ControlMessage::PairResponse(resp) => {
+                if resp.accepted {
+                    let (dev_name, dev_type) = {
+                        let mut peers = self.peers.write().await;
+                        let Some(entry) = peers.get_mut(peer_id) else {
+                            return true;
+                        };
+                        entry.pending_pairing = None;
+                        entry.state = ConnectionState::ConnectedAuthenticated;
+                        (entry.device_name.clone(), entry.device_type)
+                    };
+                    let mut rec = PairedDeviceRecord {
+                        device_id: peer_id.to_string(),
+                        device_name: dev_name.clone(),
+                        device_type: dev_type,
+                        cert_fingerprint: tls_peer_fp.to_string(),
+                        cert_pem: None,
+                        known_addresses: vec![remote_listen_addr],
+                        paired_at_ms: now_ms(),
+                        last_seen_ms: Some(now_ms()),
+                    };
+                    rec.record_address(remote_listen_addr);
+                    if let Err(e) = self.store.upsert(rec) {
+                        warn!("failed to persist paired device {peer_id}: {e}");
+                    }
+                    self.emit(ArmadaEvent::Paired {
+                        device_id: peer_id.to_string(),
+                        device_name: dev_name,
+                        device_type: dev_type,
+                        cert_fingerprint: tls_peer_fp.to_string(),
+                    });
+                    self.emit(ArmadaEvent::PeerStateChanged {
+                        device_id: peer_id.to_string(),
+                        state: ConnectionState::ConnectedAuthenticated,
+                    });
+                    let bat = self.battery_provider.current();
+                    let _ = outbound_tx
+                        .send(ControlMessage::BatteryStatus(BatteryStatusPayload {
+                            level: bat.level,
+                            is_charging: bat.is_charging,
+                            is_present: bat.is_present,
+                        }))
+                        .await;
+                } else {
+                    if let Some(entry) = self.peers.write().await.get_mut(peer_id) {
+                        entry.pending_pairing = None;
+                    }
+                    self.emit(ArmadaEvent::PairingRejected {
+                        device_id: peer_id.to_string(),
+                        reason: resp.reason,
+                    });
+                }
+            }
+            ControlMessage::Unpair(u) => {
+                let _ = self.store.remove(peer_id);
+                if let Some(entry) = self.peers.write().await.get_mut(peer_id) {
+                    entry.battery = None;
+                    entry.pending_pairing = None;
+                    entry.state = ConnectionState::Disconnected;
+                }
+                self.emit(ArmadaEvent::Unpaired {
+                    device_id: peer_id.to_string(),
+                    reason: u.reason,
+                });
+                return false;
+            }
+            ControlMessage::BatteryStatus(b) => {
+                let state = BatteryState {
+                    level: b.level,
+                    is_charging: b.is_charging,
+                    is_present: b.is_present,
+                };
+                if let Some(entry) = self.peers.write().await.get_mut(peer_id) {
+                    entry.battery = Some(state.clone());
+                }
+                self.emit(ArmadaEvent::BatteryUpdated {
+                    device_id: peer_id.to_string(),
+                    battery: state,
+                });
+            }
+            ControlMessage::FileOffer(offer) => {
+                let (snapshot, auth_token) = self
+                    .transfers
+                    .register_incoming(
+                        offer.transfer_id.clone(),
+                        peer_id.to_string(),
+                        tls_peer_fp.to_string(),
+                        offer.items,
+                    )
+                    .await;
+                self.emit(ArmadaEvent::TransferOffered {
+                    transfer: snapshot,
+                });
+                let _ = outbound_tx
+                    .send(ControlMessage::FileAccept(FileAcceptPayload {
+                        transfer_id: offer.transfer_id,
+                        accepted: true,
+                        auth_token: Some(auth_token),
+                        reason: None,
+                    }))
+                    .await;
+            }
+            ControlMessage::FileAccept(acc) => {
+                if !acc.accepted {
+                    if let Some(snap) = self
+                        .transfers
+                        .finish_outgoing(
+                            &acc.transfer_id,
+                            TransferStatus::Failed,
+                            Some(acc.reason.unwrap_or_else(|| "rejected by peer".into())),
+                        )
+                        .await
+                    {
+                        self.emit(ArmadaEvent::TransferFailed { transfer: snap });
+                    }
+                    return true;
+                }
+                let Some(auth_token) = acc.auth_token else {
+                    return true;
+                };
+                let Some((cancel, items)) = self
+                    .transfers
+                    .take_outgoing_cancel_and_items(&acc.transfer_id)
+                    .await
+                else {
+                    return true;
+                };
+
+                let this = self.clone();
+                let transfer_id = acc.transfer_id;
+                let peer_id_s = peer_id.to_string();
+                let tx_ctrl = outbound_tx.clone();
+                tokio::spawn(async move {
+                    this.execute_outgoing_transfer(
+                        transfer_id,
+                        peer_id_s,
+                        remote_listen_addr,
+                        auth_token,
+                        items,
+                        cancel,
+                        tx_ctrl,
+                    )
+                    .await;
+                });
+            }
+            ControlMessage::FileProgress(_) => {}
+            ControlMessage::FileCancel(c) => {
+                if let Some((_, snap)) = self
+                    .transfers
+                    .cancel_transfer(
+                        &c.transfer_id,
+                        c.reason.as_deref().unwrap_or("cancelled_by_peer"),
+                    )
+                    .await
+                {
+                    self.emit(ArmadaEvent::TransferCancelled { transfer: snap });
+                }
+            }
+            ControlMessage::FileComplete(c) => {
+                if !c.success {
+                    if let Some(snap) = self
+                        .transfers
+                        .fail_incoming(
+                            &c.transfer_id,
+                            c.error.unwrap_or_else(|| "sender reported failure".into()),
+                        )
+                        .await
+                    {
+                        self.emit(ArmadaEvent::TransferFailed { transfer: snap });
+                    }
+                }
+            }
+            ControlMessage::Error(e) => {
+                warn!("peer {peer_id} sent error {}: {}", e.code, e.message);
+                if e.code == "KEY_MISMATCH" {
+                    self.emit(ArmadaEvent::SecurityError {
+                        device_id: Some(peer_id.to_string()),
+                        addr: Some(remote_listen_addr),
+                        code: e.code,
+                        message: e.message,
+                    });
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_outgoing_transfer(
+        self: &Arc<Self>,
+        transfer_id: String,
+        peer_id: String,
+        remote_addr: SocketAddr,
+        auth_token: String,
+        items: Vec<(crate::transfer::TransferItemInfo, PathBuf)>,
+        cancel: CancellationToken,
+        tx_ctrl: mpsc::Sender<ControlMessage>,
+    ) {
+        let mut err_msg: Option<String> = None;
+
+        for (item, path) in items {
+            if cancel.is_cancelled() {
+                err_msg = Some("cancelled".into());
+                break;
+            }
+            let stream_res = self.open_data_stream(remote_addr).await;
+            let mut tls_stream = match stream_res {
+                Ok(s) => s,
+                Err(e) => {
+                    err_msg = Some(e.to_string());
+                    break;
+                }
+            };
+
+            let this = self.clone();
+            let tid = transfer_id.clone();
+            let fid = item.file_id.clone();
+            let tx_ctrl_p = tx_ctrl.clone();
+            let res = stream_send_file(
+                &mut tls_stream,
+                &transfer_id,
+                &item.file_id,
+                &auth_token,
+                &path,
+                &cancel,
+                move |sent, total| {
+                    let this_p = this.clone();
+                    let tid_p = tid.clone();
+                    let fid_p = fid.clone();
+                    let tx_c = tx_ctrl_p.clone();
+                    tokio::spawn(async move {
+                        if let Some(snap) = this_p
+                            .transfers
+                            .update_outgoing_progress(&tid_p, &fid_p, sent, false)
+                            .await
+                        {
+                            this_p.emit(ArmadaEvent::TransferProgress { transfer: snap });
+                        }
+                        let _ = tx_c
+                            .try_send(ControlMessage::FileProgress(FileProgressPayload {
+                                transfer_id: tid_p,
+                                file_id: fid_p,
+                                bytes_transferred: sent,
+                                total_bytes: total,
+                            }));
+                    });
+                },
+            )
+            .await;
+
+            match res {
+                Ok(_) => {
+                    if let Some(snap) = self
+                        .transfers
+                        .update_outgoing_progress(&transfer_id, &item.file_id, item.size, true)
+                        .await
+                    {
+                        self.emit(ArmadaEvent::TransferProgress { transfer: snap });
+                    }
+                }
+                Err(ArmadaError::Cancelled) => {
+                    err_msg = Some("cancelled".into());
+                    break;
+                }
+                Err(e) => {
+                    err_msg = Some(e.to_string());
+                    break;
+                }
+            }
+        }
+
+        if cancel.is_cancelled() {
+            let _ = tx_ctrl
+                .send(ControlMessage::FileCancel(FileCancelPayload {
+                    transfer_id: transfer_id.clone(),
+                    reason: Some("cancelled_by_sender".into()),
+                }))
+                .await;
+            if let Some(snap) = self.transfers.get_snapshot(&transfer_id).await {
+                if snap.status == TransferStatus::Cancelled {
+                    return;
+                }
+            }
+            if let Some((_, snap)) = self
+                .transfers
+                .cancel_transfer(&transfer_id, "cancelled_by_sender")
+                .await
+            {
+                self.emit(ArmadaEvent::TransferCancelled { transfer: snap });
+            }
+            return;
+        }
+
+        match err_msg {
+            None => {
+                if let Some(snap) = self
+                    .transfers
+                    .finish_outgoing(&transfer_id, TransferStatus::Completed, None)
+                    .await
+                {
+                    let _ = tx_ctrl
+                        .send(ControlMessage::FileComplete(FileCompletePayload {
+                            transfer_id,
+                            success: true,
+                            error: None,
+                        }))
+                        .await;
+                    self.emit(ArmadaEvent::TransferCompleted { transfer: snap });
+                }
+            }
+            Some(err) => {
+                warn!("outgoing transfer {transfer_id} to {peer_id} failed: {err}");
+                let _ = tx_ctrl
+                    .send(ControlMessage::FileComplete(FileCompletePayload {
+                        transfer_id: transfer_id.clone(),
+                        success: false,
+                        error: Some(err.clone()),
+                    }))
+                    .await;
+                if let Some(snap) = self
+                    .transfers
+                    .finish_outgoing(&transfer_id, TransferStatus::Failed, Some(err))
+                    .await
+                {
+                    self.emit(ArmadaEvent::TransferFailed { transfer: snap });
+                }
+            }
+        }
+    }
+
+    async fn open_data_stream(
+        &self,
+        addr: SocketAddr,
+    ) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+        let tcp = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr))
+            .await
+            .map_err(|_| ArmadaError::Transfer("data stream connect timeout".into()))??;
+        let _ = tcp.set_nodelay(true);
+        let tls = tokio::time::timeout(
+            Duration::from_secs(5),
+            self.tls_ctx
+                .connector
+                .connect(ArmadaTlsContext::dummy_server_name(), tcp),
+        )
+        .await
+        .map_err(|_| ArmadaError::Tls("data stream TLS timeout".into()))?
+        .map_err(|e| ArmadaError::Tls(format!("data stream TLS failed: {e}")))?;
+        Ok(tls)
+    }
+
+    async fn handle_inbound_data_stream(
+        self: Arc<Self>,
+        mut tls_stream: tokio_rustls::server::TlsStream<TcpStream>,
+        tls_peer_fp: String,
+    ) -> Result<()> {
+        let download_dir = self.config.read().await.download_dir.clone();
+        let this = self.clone();
+        let res = stream_receive_file(
+            &mut tls_stream,
+            &download_dir,
+            &self.transfers,
+            &tls_peer_fp,
+            move |tid, fid, received, _total| {
+                let this_p = this.clone();
+                let tid_s = tid.to_string();
+                let fid_s = fid.to_string();
+                tokio::spawn(async move {
+                    if let Some(snap) = this_p
+                        .transfers
+                        .update_incoming_progress(&tid_s, &fid_s, received, false, None)
+                        .await
+                    {
+                        this_p.emit(ArmadaEvent::TransferProgress { transfer: snap });
+                    }
+                });
+            },
+        )
+        .await;
+
+        match res {
+            Ok((transfer_id, file_id, received_bytes, final_path)) => {
+                if let Some(snap) = self
+                    .transfers
+                    .update_incoming_progress(
+                        &transfer_id,
+                        &file_id,
+                        received_bytes,
+                        true,
+                        Some(final_path),
+                    )
+                    .await
+                {
+                    if snap.status == TransferStatus::Completed {
+                        self.emit(ArmadaEvent::TransferCompleted { transfer: snap });
+                    } else {
+                        self.emit(ArmadaEvent::TransferProgress { transfer: snap });
+                    }
+                }
+                Ok(())
+            }
+            Err(ArmadaError::Cancelled) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn request_pair(self: &Arc<Self>, device_id: &str) -> Result<String> {
+        if self.store.is_paired(device_id) {
+            return Err(ArmadaError::InvalidState(format!(
+                "device {device_id} is already paired"
+            )));
+        }
+
+        // Connect if not yet connected
+        let has_active = self
+            .peers
+            .read()
+            .await
+            .get(device_id)
+            .and_then(|p| p.active_conn.as_ref())
+            .is_some();
+        if !has_active {
+            self.connect_peer(device_id).await?;
+        }
+
+        let local_name = self.config.read().await.device_name.clone();
+        let local_type = self.config.read().await.device_type;
+
+        let (outbound_tx, sas, remote_name, remote_type, remote_fp) = {
+            let peers = self.peers.read().await;
+            let p = peers
+                .get(device_id)
+                .ok_or_else(|| ArmadaError::DeviceNotFound(device_id.into()))?;
+            let conn = p
+                .active_conn
+                .as_ref()
+                .ok_or_else(|| ArmadaError::NotConnected(device_id.into()))?;
+            let sas = compute_sas(&self.identity.cert_fingerprint, &conn.tls_peer_fp);
+            (
+                conn.outbound_tx.clone(),
+                sas,
+                p.device_name.clone(),
+                p.device_type,
+                conn.tls_peer_fp.clone(),
+            )
+        };
+
+        if let Some(p) = self.peers.write().await.get_mut(device_id) {
+            p.pending_pairing = Some(PendingPairInfo {
+                device_id: device_id.to_string(),
+                device_name: remote_name,
+                device_type: remote_type,
+                verification_code: sas.clone(),
+                cert_fingerprint: remote_fp,
+                incoming: false,
+            });
+        }
+
+        outbound_tx
+            .send(ControlMessage::PairRequest(PairRequestPayload {
+                device_id: self.identity.device_id.clone(),
+                device_name: local_name,
+                device_type: local_type,
+                cert_fingerprint: self.identity.cert_fingerprint.clone(),
+                verification_code: sas.clone(),
+            }))
+            .await
+            .map_err(|_| ArmadaError::NotConnected(device_id.into()))?;
+
+        Ok(sas)
+    }
+
+    async fn respond_pair(
+        &self,
+        device_id: &str,
+        accepted: bool,
+        reason: Option<String>,
+    ) -> Result<()> {
+        let (outbound_tx, remote_listen_addr, remote_fp, dev_name, dev_type) = {
+            let mut peers = self.peers.write().await;
+            let p = peers
+                .get_mut(device_id)
+                .ok_or_else(|| ArmadaError::DeviceNotFound(device_id.into()))?;
+            let pending = p
+                .pending_pairing
+                .take()
+                .ok_or_else(|| ArmadaError::InvalidState("no pending pair request".into()))?;
+            let conn = p
+                .active_conn
+                .as_ref()
+                .ok_or_else(|| ArmadaError::NotConnected(device_id.into()))?;
+            if accepted {
+                p.state = ConnectionState::ConnectedAuthenticated;
+            }
+            (
+                conn.outbound_tx.clone(),
+                conn.remote_listen_addr,
+                pending.cert_fingerprint,
+                p.device_name.clone(),
+                p.device_type,
+            )
+        };
+
+        if accepted {
+            let mut rec = PairedDeviceRecord {
+                device_id: device_id.to_string(),
+                device_name: dev_name.clone(),
+                device_type: dev_type,
+                cert_fingerprint: remote_fp.clone(),
+                cert_pem: None,
+                known_addresses: vec![remote_listen_addr],
+                paired_at_ms: now_ms(),
+                last_seen_ms: Some(now_ms()),
+            };
+            rec.record_address(remote_listen_addr);
+            self.store.upsert(rec)?;
+        }
+
+        outbound_tx
+            .send(ControlMessage::PairResponse(PairResponsePayload {
+                accepted,
+                reason: reason.clone(),
+            }))
+            .await
+            .map_err(|_| ArmadaError::NotConnected(device_id.into()))?;
+
+        if accepted {
+            self.emit(ArmadaEvent::Paired {
+                device_id: device_id.to_string(),
+                device_name: dev_name,
+                device_type: dev_type,
+                cert_fingerprint: remote_fp,
+            });
+            self.emit(ArmadaEvent::PeerStateChanged {
+                device_id: device_id.to_string(),
+                state: ConnectionState::ConnectedAuthenticated,
+            });
+            let bat = self.battery_provider.current();
+            let _ = outbound_tx
+                .send(ControlMessage::BatteryStatus(BatteryStatusPayload {
+                    level: bat.level,
+                    is_charging: bat.is_charging,
+                    is_present: bat.is_present,
+                }))
+                .await;
+        } else {
+            self.emit(ArmadaEvent::PairingRejected {
+                device_id: device_id.to_string(),
+                reason,
+            });
+        }
+
+        Ok(())
+    }
+
+    async fn unpair_device(&self, device_id: &str) -> Result<()> {
+        let removed = self.store.remove(device_id)?;
+        let tx_and_cancel = {
+            let mut peers = self.peers.write().await;
+            if let Some(p) = peers.get_mut(device_id) {
+                p.battery = None;
+                p.pending_pairing = None;
+                p.key_mismatch_blocked = false;
+                p.state = ConnectionState::Disconnected;
+                p.active_conn
+                    .as_ref()
+                    .map(|c| (c.outbound_tx.clone(), c.cancel.clone()))
+            } else {
+                None
+            }
+        };
+
+        if let Some((tx, cancel)) = tx_and_cancel {
+            let _ = tx
+                .send(ControlMessage::Unpair(UnpairPayload {
+                    reason: Some("user_removed".into()),
+                }))
+                .await;
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            cancel.cancel();
+        }
+
+        if removed.is_some() {
+            self.emit(ArmadaEvent::Unpaired {
+                device_id: device_id.to_string(),
+                reason: Some("user_removed".into()),
+            });
+            self.emit(ArmadaEvent::PeerStateChanged {
+                device_id: device_id.to_string(),
+                state: ConnectionState::Disconnected,
+            });
+        }
+        Ok(())
+    }
+
+    async fn broadcast_battery_state(&self, state: BatteryState) {
+        let msg = ControlMessage::BatteryStatus(BatteryStatusPayload {
+            level: state.level,
+            is_charging: state.is_charging,
+            is_present: state.is_present,
+        });
+        let peers = self.peers.read().await;
+        for peer in peers.values() {
+            if peer.state == ConnectionState::ConnectedAuthenticated {
+                if let Some(conn) = &peer.active_conn {
+                    let _ = conn.outbound_tx.send(msg.clone()).await;
+                }
+            }
+        }
+    }
+
+    async fn send_files(&self, device_id: &str, paths: Vec<PathBuf>) -> Result<TransferSnapshot> {
+        if paths.is_empty() {
+            return Err(ArmadaError::Transfer("no files provided".into()));
+        }
+        if !self.store.is_paired(device_id) {
+            return Err(ArmadaError::NotPaired(device_id.into()));
+        }
+        let outbound_tx = {
+            let peers = self.peers.read().await;
+            let p = peers
+                .get(device_id)
+                .ok_or_else(|| ArmadaError::DeviceNotFound(device_id.into()))?;
+            if p.state != ConnectionState::ConnectedAuthenticated {
+                return Err(ArmadaError::NotConnected(device_id.into()));
+            }
+            p.active_conn
+                .as_ref()
+                .ok_or_else(|| ArmadaError::NotConnected(device_id.into()))?
+                .outbound_tx
+                .clone()
+        };
+
+        let mut offer_items = Vec::with_capacity(paths.len());
+        let mut pairs = Vec::with_capacity(paths.len());
+        for (idx, path) in paths.into_iter().enumerate() {
+            let meta = tokio::fs::metadata(&path).await?;
+            if !meta.is_file() {
+                return Err(ArmadaError::Transfer(format!(
+                    "not a regular file: {}",
+                    path.display()
+                )));
+            }
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(sanitize_filename)
+                .unwrap_or_else(|| format!("file-{idx}"));
+            let item = FileOfferItem {
+                file_id: format!("f-{idx}-{}", Uuid::new_v4().simple()),
+                name,
+                size: meta.len(),
+                mime_type: None,
+            };
+            offer_items.push(item.clone());
+            pairs.push((item, path));
+        }
+
+        let transfer_id = Uuid::new_v4().to_string();
+        let snapshot = self
+            .transfers
+            .register_outgoing(transfer_id.clone(), device_id.to_string(), pairs)
+            .await;
+
+        outbound_tx
+            .send(ControlMessage::FileOffer(FileOfferPayload {
+                transfer_id,
+                items: offer_items,
+            }))
+            .await
+            .map_err(|_| ArmadaError::NotConnected(device_id.into()))?;
+
+        self.emit(ArmadaEvent::TransferOffered {
+            transfer: snapshot.clone(),
+        });
+
+        Ok(snapshot)
+    }
+
+    async fn cancel_transfer(&self, transfer_id: &str, reason: &str) -> Result<()> {
+        let Some((peer_id, snap)) = self.transfers.cancel_transfer(transfer_id, reason).await else {
+            return Err(ArmadaError::Transfer(format!(
+                "transfer not active or unknown: {transfer_id}"
+            )));
+        };
+        if let Some(p) = self.peers.read().await.get(&peer_id) {
+            if let Some(conn) = &p.active_conn {
+                let _ = conn
+                    .outbound_tx
+                    .send(ControlMessage::FileCancel(FileCancelPayload {
+                        transfer_id: transfer_id.to_string(),
+                        reason: Some(reason.to_string()),
+                    }))
+                    .await;
+            }
+        }
+        self.emit(ArmadaEvent::TransferCancelled { transfer: snap });
+        Ok(())
+    }
+
+    fn spawn_reconnect_loop(self: &Arc<Self>, device_id: String) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            {
+                let mut active = this.reconnect_active.lock().await;
+                if !active.insert(device_id.clone()) {
+                    return;
+                }
+            }
+
+            let mut attempt: u32 = 0;
+            loop {
+                if this.cancel.is_cancelled() || !this.store.is_paired(&device_id) {
+                    break;
+                }
+
+                let (already_connected, blocked, notify, mut candidates) = {
+                    let peers = this.peers.read().await;
+                    let Some(p) = peers.get(&device_id) else {
+                        break;
+                    };
+                    let mut cands = this
+                        .store
+                        .get(&device_id)
+                        .map(|r| r.known_addresses)
+                        .unwrap_or_default();
+                    for a in &p.discovered_addrs {
+                        if !cands.contains(a) {
+                            cands.push(*a);
+                        }
+                    }
+                    (
+                        p.state == ConnectionState::ConnectedAuthenticated,
+                        p.key_mismatch_blocked,
+                        p.reconnect_notify.clone(),
+                        cands,
+                    )
+                };
+
+                if already_connected || blocked {
+                    break;
+                }
+
+                let mut connected = false;
+                for addr in candidates.drain(..) {
+                    if this.cancel.is_cancelled() || !this.store.is_paired(&device_id) {
+                        break;
+                    }
+                    match this.connect_outbound_and_hello(addr).await {
+                        Ok(_) => {
+                            connected = true;
+                            break;
+                        }
+                        Err(e) => {
+                            debug!("reconnect attempt to {device_id} at {addr} failed: {e}");
+                        }
+                    }
+                }
+
+                if connected {
+                    break;
+                }
+
+                let (base, max) = {
+                    let cfg = this.config.read().await;
+                    (cfg.base_backoff, cfg.max_backoff)
+                };
+                let mult = 1u64.checked_shl(attempt.min(10)).unwrap_or(1024);
+                let raw = base.saturating_mul(mult as u32).min(max);
+                let jitter_ms = if raw.as_millis() > 20 {
+                    rand::rng().random_range(0..=(raw.as_millis() as u64 / 5))
+                } else {
+                    0
+                };
+                let sleep_dur = raw + Duration::from_millis(jitter_ms);
+                attempt = attempt.saturating_add(1);
+
+                tokio::select! {
+                    _ = this.cancel.cancelled() => break,
+                    _ = notify.notified() => {
+                        attempt = 0;
+                    }
+                    _ = tokio::time::sleep(sleep_dur) => {}
+                }
+            }
+
+            this.reconnect_active.lock().await.remove(&device_id);
+        });
+    }
+}

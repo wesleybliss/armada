@@ -1,0 +1,131 @@
+use std::collections::HashMap;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::RwLock;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::Result;
+use crate::identity::atomic_write;
+use crate::protocol::{now_ms, DeviceType};
+
+pub const MAX_KNOWN_ADDRESSES: usize = 5;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairedDeviceRecord {
+    pub device_id: String,
+    pub device_name: String,
+    pub device_type: DeviceType,
+    pub cert_fingerprint: String,
+    #[serde(default)]
+    pub cert_pem: Option<String>,
+    #[serde(default)]
+    pub known_addresses: Vec<SocketAddr>,
+    pub paired_at_ms: i64,
+    #[serde(default)]
+    pub last_seen_ms: Option<i64>,
+}
+
+impl PairedDeviceRecord {
+    pub fn record_address(&mut self, addr: SocketAddr) {
+        self.known_addresses.retain(|a| *a != addr);
+        self.known_addresses.insert(0, addr);
+        self.known_addresses.truncate(MAX_KNOWN_ADDRESSES);
+        self.last_seen_ms = Some(now_ms());
+    }
+}
+
+pub trait PairedDeviceStore: Send + Sync {
+    fn get(&self, device_id: &str) -> Option<PairedDeviceRecord>;
+    fn list(&self) -> Vec<PairedDeviceRecord>;
+    fn is_paired(&self, device_id: &str) -> bool {
+        self.get(device_id).is_some()
+    }
+    fn upsert(&self, record: PairedDeviceRecord) -> Result<()>;
+    fn record_address(&self, device_id: &str, addr: SocketAddr) -> Result<()>;
+    fn remove(&self, device_id: &str) -> Result<Option<PairedDeviceRecord>>;
+}
+
+pub struct FilePairedDeviceStore {
+    path: PathBuf,
+    records: RwLock<HashMap<String, PairedDeviceRecord>>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Default)]
+struct StoreFile {
+    devices: Vec<PairedDeviceRecord>,
+}
+
+impl FilePairedDeviceStore {
+    pub fn open(data_dir: &Path) -> Result<Self> {
+        fs::create_dir_all(data_dir)?;
+        let path = data_dir.join("paired_devices.json");
+        let mut records = HashMap::new();
+        if path.exists() {
+            let bytes = fs::read(&path)?;
+            let parsed: StoreFile = serde_json::from_slice(&bytes)?;
+            for dev in parsed.devices {
+                records.insert(dev.device_id.clone(), dev);
+            }
+        }
+        Ok(Self {
+            path,
+            records: RwLock::new(records),
+        })
+    }
+
+    fn persist_locked(&self, map: &HashMap<String, PairedDeviceRecord>) -> Result<()> {
+        let mut devices: Vec<_> = map.values().cloned().collect();
+        devices.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+        let json = serde_json::to_vec_pretty(&StoreFile { devices })?;
+        atomic_write(&self.path, &json, false)?;
+        Ok(())
+    }
+}
+
+impl PairedDeviceStore for FilePairedDeviceStore {
+    fn get(&self, device_id: &str) -> Option<PairedDeviceRecord> {
+        self.records
+            .read()
+            .expect("store lock poisoned")
+            .get(device_id)
+            .cloned()
+    }
+
+    fn list(&self) -> Vec<PairedDeviceRecord> {
+        let mut out: Vec<_> = self
+            .records
+            .read()
+            .expect("store lock poisoned")
+            .values()
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.device_name.cmp(&b.device_name).then(a.device_id.cmp(&b.device_id)));
+        out
+    }
+
+    fn upsert(&self, record: PairedDeviceRecord) -> Result<()> {
+        let mut map = self.records.write().expect("store lock poisoned");
+        map.insert(record.device_id.clone(), record);
+        self.persist_locked(&map)
+    }
+
+    fn record_address(&self, device_id: &str, addr: SocketAddr) -> Result<()> {
+        let mut map = self.records.write().expect("store lock poisoned");
+        if let Some(rec) = map.get_mut(device_id) {
+            rec.record_address(addr);
+            self.persist_locked(&map)?;
+        }
+        Ok(())
+    }
+
+    fn remove(&self, device_id: &str) -> Result<Option<PairedDeviceRecord>> {
+        let mut map = self.records.write().expect("store lock poisoned");
+        let removed = map.remove(device_id);
+        if removed.is_some() {
+            self.persist_locked(&map)?;
+        }
+        Ok(removed)
+    }
+}

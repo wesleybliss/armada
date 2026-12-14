@@ -1,0 +1,597 @@
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use tokio::sync::mpsc;
+use tracing::{debug, info, warn};
+use zbus::fdo::DBusProxy;
+use zbus::Connection;
+
+use crate::models::{
+    LocalInfo, PairByAddressResult, PeerSnapshot, PendingPairInfo, TransferSnapshot,
+};
+
+pub const DBUS_BUS_NAME: &str = "com.gammagamma.armada.Daemon";
+pub const DBUS_OBJECT_PATH: &str = "/com/gammagamma/armada/Daemon";
+
+#[zbus::proxy(
+    interface = "com.gammagamma.armada.Daemon",
+    default_service = "com.gammagamma.armada.Daemon",
+    default_path = "/com/gammagamma/armada/Daemon"
+)]
+pub trait ArmadaDaemon {
+    fn get_local_info(&self) -> zbus::Result<String>;
+    fn list_devices(&self) -> zbus::Result<String>;
+    fn list_transfers(&self) -> zbus::Result<String>;
+    fn list_pending_pair_requests(&self) -> zbus::Result<String>;
+    fn trigger_discovery(&self) -> zbus::Result<()>;
+    fn request_pair(&self, device_id: &str) -> zbus::Result<String>;
+    fn request_pair_by_address(&self, address: &str) -> zbus::Result<String>;
+    fn approve_pair(&self, device_id: &str) -> zbus::Result<()>;
+    fn reject_pair(&self, device_id: &str) -> zbus::Result<()>;
+    fn unpair_device(&self, device_id: &str) -> zbus::Result<()>;
+    fn send_files(&self, device_id: &str, file_paths: Vec<String>) -> zbus::Result<String>;
+    fn cancel_transfer(&self, transfer_id: &str) -> zbus::Result<()>;
+    fn set_download_dir(&self, path: &str) -> zbus::Result<()>;
+    fn get_download_dir(&self) -> zbus::Result<String>;
+
+    #[zbus(signal)]
+    fn devices_changed(&self, devices_json: &str) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    fn pairing_requested(&self, request_json: &str) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    fn transfers_changed(&self, transfers_json: &str) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    fn notification(&self, title: &str, body: &str) -> zbus::Result<()>;
+}
+
+#[derive(Debug, Clone)]
+pub enum DaemonCommand {
+    Reconnect,
+    TriggerDiscovery,
+    RequestPair {
+        device_id: String,
+        device_name: String,
+    },
+    RequestPairByAddress {
+        address: String,
+    },
+    ApprovePair {
+        device_id: String,
+        device_name: String,
+    },
+    RejectPair {
+        device_id: String,
+        device_name: String,
+    },
+    UnpairDevice {
+        device_id: String,
+        device_name: String,
+    },
+    SendFiles {
+        device_id: String,
+        device_name: String,
+        file_paths: Vec<String>,
+    },
+    CancelTransfer {
+        transfer_id: String,
+    },
+    SetDownloadDir {
+        path: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum UiEvent {
+    DaemonOnline {
+        local_info: LocalInfo,
+        devices: Vec<PeerSnapshot>,
+        transfers: Vec<TransferSnapshot>,
+        pending_pairs: Vec<PendingPairInfo>,
+    },
+    DaemonOffline {
+        reason: String,
+    },
+    LocalInfoUpdated(LocalInfo),
+    DevicesUpdated(Vec<PeerSnapshot>),
+    TransfersUpdated(Vec<TransferSnapshot>),
+    PairingRequested(PendingPairInfo),
+    Notification {
+        title: String,
+        body: String,
+    },
+    Toast(String),
+}
+
+pub fn spawn_dbus_worker(
+    mut cmd_rx: mpsc::UnboundedReceiver<DaemonCommand>,
+    ui_tx: mpsc::UnboundedSender<UiEvent>,
+) {
+    std::thread::Builder::new()
+        .name("armada-dbus".into())
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("failed to build tokio runtime for D-Bus worker");
+
+            rt.block_on(async move {
+                run_worker_loop(&mut cmd_rx, &ui_tx).await;
+            });
+        })
+        .expect("failed to spawn D-Bus worker thread");
+}
+
+async fn run_worker_loop(
+    cmd_rx: &mut mpsc::UnboundedReceiver<DaemonCommand>,
+    ui_tx: &mpsc::UnboundedSender<UiEvent>,
+) {
+    loop {
+        let conn = match Connection::session().await {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = ui_tx.send(UiEvent::DaemonOffline {
+                    reason: format!("Session D-Bus unavailable: {e}"),
+                });
+                if !wait_for_retry_or_exit(cmd_rx, ui_tx).await {
+                    return;
+                }
+                continue;
+            }
+        };
+
+        let proxy = match ArmadaDaemonProxy::new(&conn).await {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = ui_tx.send(UiEvent::DaemonOffline {
+                    reason: format!("Failed to create D-Bus proxy: {e}"),
+                });
+                if !wait_for_retry_or_exit(cmd_rx, ui_tx).await {
+                    return;
+                }
+                continue;
+            }
+        };
+
+        match fetch_full_snapshot(&proxy).await {
+            Ok((local_info, devices, transfers, pending_pairs)) => {
+                info!("Connected to {DBUS_BUS_NAME} at {DBUS_OBJECT_PATH}");
+                let _ = ui_tx.send(UiEvent::DaemonOnline {
+                    local_info,
+                    devices,
+                    transfers,
+                    pending_pairs,
+                });
+            }
+            Err(e) => {
+                debug!("Daemon not ready yet: {e}");
+                let _ = ui_tx.send(UiEvent::DaemonOffline {
+                    reason: e,
+                });
+                if !wait_for_retry_or_exit(cmd_rx, ui_tx).await {
+                    return;
+                }
+                continue;
+            }
+        }
+
+        // Daemon is online: subscribe to signals and service name-owner changes.
+        let keep_running = run_online_session(&conn, &proxy, cmd_rx, ui_tx).await;
+        if !keep_running {
+            return;
+        }
+    }
+}
+
+async fn wait_for_retry_or_exit(
+    cmd_rx: &mut mpsc::UnboundedReceiver<DaemonCommand>,
+    ui_tx: &mpsc::UnboundedSender<UiEvent>,
+) -> bool {
+    let sleep = tokio::time::sleep(Duration::from_secs(3));
+    tokio::pin!(sleep);
+
+    loop {
+        tokio::select! {
+            _ = &mut sleep => return true,
+            maybe_cmd = cmd_rx.recv() => {
+                match maybe_cmd {
+                    None => return false,
+                    Some(DaemonCommand::Reconnect) => return true,
+                    Some(_) => {
+                        let _ = ui_tx.send(UiEvent::Toast(
+                            "Daemon is offline. Start armada-daemon and retry.".into(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn run_online_session(
+    conn: &Connection,
+    proxy: &ArmadaDaemonProxy<'static>,
+    cmd_rx: &mut mpsc::UnboundedReceiver<DaemonCommand>,
+    ui_tx: &mpsc::UnboundedSender<UiEvent>,
+) -> bool {
+    let Ok(mut devices_stream) = proxy.receive_devices_changed().await else {
+        let _ = ui_tx.send(UiEvent::DaemonOffline {
+            reason: "Lost D-Bus signal subscription".into(),
+        });
+        return true;
+    };
+    let Ok(mut transfers_stream) = proxy.receive_transfers_changed().await else {
+        let _ = ui_tx.send(UiEvent::DaemonOffline {
+            reason: "Lost D-Bus signal subscription".into(),
+        });
+        return true;
+    };
+    let Ok(mut pairing_stream) = proxy.receive_pairing_requested().await else {
+        let _ = ui_tx.send(UiEvent::DaemonOffline {
+            reason: "Lost D-Bus signal subscription".into(),
+        });
+        return true;
+    };
+    let Ok(mut notif_stream) = proxy.receive_notification().await else {
+        let _ = ui_tx.send(UiEvent::DaemonOffline {
+            reason: "Lost D-Bus signal subscription".into(),
+        });
+        return true;
+    };
+
+    let mut owner_stream = match DBusProxy::new(conn).await {
+        Ok(dbus_proxy) => dbus_proxy.receive_name_owner_changed().await.ok(),
+        Err(_) => None,
+    };
+
+    let (lost_tx, mut lost_rx) = mpsc::unbounded_channel::<String>();
+
+    loop {
+        tokio::select! {
+            maybe_msg = devices_stream.next() => {
+                match maybe_msg {
+                    Some(msg) => {
+                        if let Ok(args) = msg.args() {
+                            match serde_json::from_str::<Vec<PeerSnapshot>>(args.devices_json) {
+                                Ok(devices) => {
+                                    let _ = ui_tx.send(UiEvent::DevicesUpdated(devices));
+                                }
+                                Err(e) => warn!("Failed to parse DevicesChanged JSON: {e}"),
+                            }
+                        }
+                    }
+                    None => {
+                        let _ = ui_tx.send(UiEvent::DaemonOffline {
+                            reason: "D-Bus stream closed".into(),
+                        });
+                        return true;
+                    }
+                }
+            }
+            maybe_msg = transfers_stream.next() => {
+                match maybe_msg {
+                    Some(msg) => {
+                        if let Ok(args) = msg.args() {
+                            match serde_json::from_str::<Vec<TransferSnapshot>>(args.transfers_json) {
+                                Ok(transfers) => {
+                                    let _ = ui_tx.send(UiEvent::TransfersUpdated(transfers));
+                                }
+                                Err(e) => warn!("Failed to parse TransfersChanged JSON: {e}"),
+                            }
+                        }
+                    }
+                    None => {
+                        let _ = ui_tx.send(UiEvent::DaemonOffline {
+                            reason: "D-Bus stream closed".into(),
+                        });
+                        return true;
+                    }
+                }
+            }
+            maybe_msg = pairing_stream.next() => {
+                if let Some(msg) = maybe_msg {
+                    if let Ok(args) = msg.args() {
+                        match serde_json::from_str::<PendingPairInfo>(args.request_json) {
+                            Ok(req) => {
+                                let _ = ui_tx.send(UiEvent::PairingRequested(req));
+                            }
+                            Err(e) => warn!("Failed to parse PairingRequested JSON: {e}"),
+                        }
+                    }
+                }
+            }
+            maybe_msg = notif_stream.next() => {
+                if let Some(msg) = maybe_msg {
+                    if let Ok(args) = msg.args() {
+                        let _ = ui_tx.send(UiEvent::Notification {
+                            title: args.title.to_string(),
+                            body: args.body.to_string(),
+                        });
+                    }
+                }
+            }
+            maybe_owner = next_owner_change(&mut owner_stream) => {
+                if let Some(msg) = maybe_owner {
+                    if let Ok(args) = msg.args() {
+                        if args.name.as_str() == DBUS_BUS_NAME && args.new_owner.is_none() {
+                            info!("Daemon owner vanished from D-Bus");
+                            let _ = ui_tx.send(UiEvent::DaemonOffline {
+                                reason: "Daemon stopped".into(),
+                            });
+                            return true;
+                        }
+                    }
+                }
+            }
+            maybe_reason = lost_rx.recv() => {
+                if let Some(reason) = maybe_reason {
+                    let _ = ui_tx.send(UiEvent::DaemonOffline { reason });
+                    return true;
+                }
+            }
+            maybe_cmd = cmd_rx.recv() => {
+                let Some(cmd) = maybe_cmd else {
+                    return false;
+                };
+                if matches!(cmd, DaemonCommand::Reconnect) {
+                    if let Ok((local_info, devices, transfers, pending_pairs)) = fetch_full_snapshot(proxy).await {
+                        let _ = ui_tx.send(UiEvent::DaemonOnline {
+                            local_info,
+                            devices,
+                            transfers,
+                            pending_pairs,
+                        });
+                        continue;
+                    } else {
+                        let _ = ui_tx.send(UiEvent::DaemonOffline {
+                            reason: "Daemon unavailable".into(),
+                        });
+                        return true;
+                    }
+                }
+
+                let proxy_clone = proxy.clone();
+                let ui_tx_clone = ui_tx.clone();
+                let lost_tx_clone = lost_tx.clone();
+                tokio::spawn(async move {
+                    handle_command(cmd, &proxy_clone, &ui_tx_clone, &lost_tx_clone).await;
+                });
+            }
+        }
+    }
+}
+
+async fn next_owner_change(
+    stream: &mut Option<zbus::fdo::NameOwnerChangedStream>,
+) -> Option<zbus::fdo::NameOwnerChanged> {
+    match stream.as_mut() {
+        Some(s) => s.next().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn fetch_full_snapshot(
+    proxy: &ArmadaDaemonProxy<'_>,
+) -> Result<(LocalInfo, Vec<PeerSnapshot>, Vec<TransferSnapshot>, Vec<PendingPairInfo>), String> {
+    let local_json = proxy.get_local_info().await.map_err(|e| e.to_string())?;
+    let devices_json = proxy.list_devices().await.map_err(|e| e.to_string())?;
+    let transfers_json = proxy.list_transfers().await.map_err(|e| e.to_string())?;
+    let pending_json = proxy
+        .list_pending_pair_requests()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let local_info: LocalInfo = serde_json::from_str(&local_json).map_err(|e| e.to_string())?;
+    let devices: Vec<PeerSnapshot> =
+        serde_json::from_str(&devices_json).map_err(|e| e.to_string())?;
+    let transfers: Vec<TransferSnapshot> =
+        serde_json::from_str(&transfers_json).map_err(|e| e.to_string())?;
+    let pending_pairs: Vec<PendingPairInfo> =
+        serde_json::from_str(&pending_json).map_err(|e| e.to_string())?;
+
+    Ok((local_info, devices, transfers, pending_pairs))
+}
+
+fn is_service_gone(err: &zbus::Error) -> bool {
+    let msg = err.to_string();
+    msg.contains("ServiceUnknown")
+        || msg.contains("NameHasNoOwner")
+        || msg.contains("Input/output error")
+        || msg.contains("Connection reset")
+}
+
+async fn handle_command(
+    cmd: DaemonCommand,
+    proxy: &ArmadaDaemonProxy<'_>,
+    ui_tx: &mpsc::UnboundedSender<UiEvent>,
+    lost_tx: &mpsc::UnboundedSender<String>,
+) {
+    match cmd {
+        DaemonCommand::Reconnect => {}
+        DaemonCommand::TriggerDiscovery => {
+            if let Err(e) = proxy.trigger_discovery().await {
+                if is_service_gone(&e) {
+                    let _ = lost_tx.send(e.to_string());
+                } else {
+                    let _ = ui_tx.send(UiEvent::Toast(format!("Discovery failed: {e}")));
+                }
+            } else {
+                let _ = ui_tx.send(UiEvent::Toast("Scanning for nearby devices…".into()));
+                refresh_devices(proxy, ui_tx).await;
+            }
+        }
+        DaemonCommand::RequestPair {
+            device_id,
+            device_name,
+        } => match proxy.request_pair(&device_id).await {
+            Ok(code) => {
+                let _ = ui_tx.send(UiEvent::Toast(format!(
+                    "Pairing {device_name} — verification code: {code}"
+                )));
+                refresh_devices(proxy, ui_tx).await;
+            }
+            Err(e) => {
+                if is_service_gone(&e) {
+                    let _ = lost_tx.send(e.to_string());
+                } else {
+                    let _ = ui_tx.send(UiEvent::Toast(format!("Pair request failed: {e}")));
+                }
+            }
+        },
+        DaemonCommand::RequestPairByAddress { address } => {
+            match proxy.request_pair_by_address(&address).await {
+                Ok(json_str) => match serde_json::from_str::<PairByAddressResult>(&json_str) {
+                    Ok(res) => {
+                        let _ = ui_tx.send(UiEvent::Toast(format!(
+                            "Pairing {} — verification code: {}",
+                            res.device_id, res.verification_code
+                        )));
+                        refresh_devices(proxy, ui_tx).await;
+                    }
+                    Err(e) => {
+                        let _ = ui_tx.send(UiEvent::Toast(format!(
+                            "Unexpected response from daemon: {e}"
+                        )));
+                    }
+                },
+                Err(e) => {
+                    if is_service_gone(&e) {
+                        let _ = lost_tx.send(e.to_string());
+                    } else {
+                        let _ = ui_tx.send(UiEvent::Toast(format!("Connect by IP failed: {e}")));
+                    }
+                }
+            }
+        }
+        DaemonCommand::ApprovePair {
+            device_id,
+            device_name,
+        } => match proxy.approve_pair(&device_id).await {
+            Ok(()) => {
+                let _ = ui_tx.send(UiEvent::Toast(format!("Paired with {device_name}")));
+                refresh_devices(proxy, ui_tx).await;
+            }
+            Err(e) => {
+                if is_service_gone(&e) {
+                    let _ = lost_tx.send(e.to_string());
+                } else {
+                    let _ = ui_tx.send(UiEvent::Toast(format!("Approve pairing failed: {e}")));
+                }
+            }
+        },
+        DaemonCommand::RejectPair {
+            device_id,
+            device_name,
+        } => match proxy.reject_pair(&device_id).await {
+            Ok(()) => {
+                let _ = ui_tx.send(UiEvent::Toast(format!(
+                    "Rejected pairing request from {device_name}"
+                )));
+                refresh_devices(proxy, ui_tx).await;
+            }
+            Err(e) => {
+                if is_service_gone(&e) {
+                    let _ = lost_tx.send(e.to_string());
+                } else {
+                    let _ = ui_tx.send(UiEvent::Toast(format!("Reject pairing failed: {e}")));
+                }
+            }
+        },
+        DaemonCommand::UnpairDevice {
+            device_id,
+            device_name,
+        } => match proxy.unpair_device(&device_id).await {
+            Ok(()) => {
+                let _ = ui_tx.send(UiEvent::Toast(format!("Unpaired {device_name}")));
+                refresh_devices(proxy, ui_tx).await;
+            }
+            Err(e) => {
+                if is_service_gone(&e) {
+                    let _ = lost_tx.send(e.to_string());
+                } else {
+                    let _ = ui_tx.send(UiEvent::Toast(format!("Unpair failed: {e}")));
+                }
+            }
+        },
+        DaemonCommand::SendFiles {
+            device_id,
+            device_name,
+            file_paths,
+        } => {
+            let count = file_paths.len();
+            match proxy.send_files(&device_id, file_paths).await {
+                Ok(_transfer_id) => {
+                    let _ = ui_tx.send(UiEvent::Toast(format!(
+                        "Sending {count} file(s) to {device_name}"
+                    )));
+                    refresh_transfers(proxy, ui_tx).await;
+                }
+                Err(e) => {
+                    if is_service_gone(&e) {
+                        let _ = lost_tx.send(e.to_string());
+                    } else {
+                        let _ = ui_tx.send(UiEvent::Toast(format!("Send files failed: {e}")));
+                    }
+                }
+            }
+        }
+        DaemonCommand::CancelTransfer { transfer_id } => {
+            match proxy.cancel_transfer(&transfer_id).await {
+                Ok(()) => {
+                    let _ = ui_tx.send(UiEvent::Toast("Transfer cancelled".into()));
+                    refresh_transfers(proxy, ui_tx).await;
+                }
+                Err(e) => {
+                    if is_service_gone(&e) {
+                        let _ = lost_tx.send(e.to_string());
+                    } else {
+                        let _ = ui_tx.send(UiEvent::Toast(format!("Cancel failed: {e}")));
+                    }
+                }
+            }
+        }
+        DaemonCommand::SetDownloadDir { path } => match proxy.set_download_dir(&path).await {
+            Ok(()) => {
+                let _ = ui_tx.send(UiEvent::Toast(format!("Download directory set to {path}")));
+                if let Ok(local_json) = proxy.get_local_info().await {
+                    if let Ok(info) = serde_json::from_str::<LocalInfo>(&local_json) {
+                        let _ = ui_tx.send(UiEvent::LocalInfoUpdated(info));
+                    }
+                }
+            }
+            Err(e) => {
+                if is_service_gone(&e) {
+                    let _ = lost_tx.send(e.to_string());
+                } else {
+                    let _ = ui_tx.send(UiEvent::Toast(format!(
+                        "Failed to set download directory: {e}"
+                    )));
+                }
+            }
+        },
+    }
+}
+
+async fn refresh_devices(
+    proxy: &ArmadaDaemonProxy<'_>,
+    ui_tx: &mpsc::UnboundedSender<UiEvent>,
+) {
+    if let Ok(json_str) = proxy.list_devices().await {
+        if let Ok(devices) = serde_json::from_str::<Vec<PeerSnapshot>>(&json_str) {
+            let _ = ui_tx.send(UiEvent::DevicesUpdated(devices));
+        }
+    }
+}
+
+async fn refresh_transfers(
+    proxy: &ArmadaDaemonProxy<'_>,
+    ui_tx: &mpsc::UnboundedSender<UiEvent>,
+) {
+    if let Ok(json_str) = proxy.list_transfers().await {
+        if let Ok(transfers) = serde_json::from_str::<Vec<TransferSnapshot>>(&json_str) {
+            let _ = ui_tx.send(UiEvent::TransfersUpdated(transfers));
+        }
+    }
+}

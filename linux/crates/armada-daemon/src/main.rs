@@ -1,0 +1,136 @@
+mod dbus_api;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use armada_core::protocol::{DEFAULT_TCP_PORT, DEFAULT_UDP_PORT};
+use armada_core::{ArmadaConfig, ArmadaNode, BatteryProvider, UPowerBatteryProvider};
+use clap::Parser;
+use tracing::info;
+use tracing_subscriber::EnvFilter;
+use zbus::connection::Builder as ConnectionBuilder;
+
+use crate::dbus_api::{spawn_dbus_event_bridge, DaemonDbus, DBUS_BUS_NAME, DBUS_OBJECT_PATH};
+
+#[derive(Debug, Parser)]
+#[command(name = "armada-daemon", about = "Armada Linux background connectivity daemon")]
+struct Args {
+    /// Persistent data directory (default: XDG_DATA_HOME/armada)
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+
+    /// Default download directory (default: ~/Downloads/Armada)
+    #[arg(long)]
+    download_dir: Option<PathBuf>,
+
+    /// Device name advertised on the network (default: system hostname)
+    #[arg(long)]
+    name: Option<String>,
+
+    /// TCP listening port for mTLS connections (0 = ephemeral)
+    #[arg(long, default_value_t = DEFAULT_TCP_PORT)]
+    port: u16,
+
+    /// UDP discovery port (0 = ephemeral)
+    #[arg(long, default_value_t = DEFAULT_UDP_PORT)]
+    udp_port: u16,
+
+    /// Disable Avahi mDNS discovery
+    #[arg(long, default_value_t = false)]
+    no_mdns: bool,
+
+    /// Disable UDP discovery fallback
+    #[arg(long, default_value_t = false)]
+    no_udp: bool,
+}
+
+fn default_device_name() -> String {
+    if let Ok(h) = std::fs::read_to_string("/etc/hostname") {
+        let trimmed = h.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Ok(h) = std::env::var("HOSTNAME") {
+        let trimmed = h.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    "Armada Linux".to_string()
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    let args = Args::parse();
+
+    let data_dir = args.data_dir.unwrap_or_else(|| {
+        dirs::data_local_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("armada")
+    });
+    let download_dir = args.download_dir.unwrap_or_else(|| {
+        dirs::download_dir()
+            .unwrap_or_else(|| data_dir.join("downloads"))
+            .join("Armada")
+    });
+    let device_name = args.name.unwrap_or_else(default_device_name);
+
+    let mut config = ArmadaConfig::with_dirs(device_name, data_dir, download_dir);
+    config.tcp_port = args.port;
+    config.udp_port = args.udp_port;
+    config.enable_mdns = !args.no_mdns;
+    config.enable_udp = !args.no_udp;
+    config.enable_netlink = true;
+
+    let upower = Arc::new(UPowerBatteryProvider::start());
+    let battery_provider: Arc<dyn BatteryProvider> = upower.clone();
+
+    let node = Arc::new(ArmadaNode::start(config, Some(battery_provider.clone())).await?);
+    let local_info = node.local_info().await;
+    info!(
+        "armada-daemon started: id={} name={} tcp={} udp={:?}",
+        local_info.device_id, local_info.device_name, local_info.tcp_port, local_info.udp_port
+    );
+
+    let dbus_service = DaemonDbus::new(node.clone(), battery_provider);
+    let conn = ConnectionBuilder::session()?
+        .name(DBUS_BUS_NAME)?
+        .serve_at(DBUS_OBJECT_PATH, dbus_service)?
+        .build()
+        .await?;
+    info!("registered session D-Bus service {DBUS_BUS_NAME} at {DBUS_OBJECT_PATH}");
+
+    spawn_dbus_event_bridge(conn, node.clone());
+
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate())?;
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                info!("received SIGINT, shutting down armada-daemon");
+            }
+            _ = sigterm.recv() => {
+                info!("received SIGTERM, shutting down armada-daemon");
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if let Err(e) = tokio::signal::ctrl_c().await {
+            warn!("ctrl_c handler error: {e}");
+        }
+    }
+
+    upower.stop();
+    node.shutdown().await;
+    Ok(())
+}

@@ -1,0 +1,404 @@
+package com.gammagamma.armada.protocol
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.encodeToJsonElement
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.EOFException
+import java.io.IOException
+import java.net.InetAddress
+import java.util.UUID
+
+object ProtocolConstants {
+    const val PROTOCOL_VERSION: Int = 1
+    const val DEFAULT_TCP_PORT: Int = 51716
+    const val DEFAULT_UDP_PORT: Int = 51717
+    const val MDNS_SERVICE_TYPE: String = "_armada._tcp."
+    const val STREAM_CONTROL: Byte = 0x01
+    const val STREAM_DATA: Byte = 0x02
+    const val MAX_FRAME_LEN: Int = 1_048_576
+    const val DATA_CHUNK_SIZE: Int = 65_536
+    const val UDP_MAGIC: String = "ARMADA_DISC"
+}
+
+val ArmadaJson: Json = Json {
+    ignoreUnknownKeys = true
+    encodeDefaults = true
+}
+
+@Serializable
+data class HostPort(
+    val host: String,
+    val port: Int,
+) {
+    override fun toString(): String = "$host:$port"
+
+    companion object {
+        fun parse(raw: String): HostPort {
+            val trimmed = raw.trim()
+            val idx = trimmed.lastIndexOf(':')
+            require(idx > 0 && idx < trimmed.length - 1) { "invalid host:port '$raw'" }
+            val host = trimmed.substring(0, idx).removePrefix("[").removeSuffix("]")
+            val port = trimmed.substring(idx + 1).toInt()
+            require(port in 1..65535) { "invalid port in '$raw'" }
+            return HostPort(host, port)
+        }
+
+        fun fromInet(addr: InetAddress, port: Int): HostPort {
+            val host = addr.hostAddress ?: addr.hostName
+            return HostPort(host.substringBefore('%'), port)
+        }
+    }
+}
+
+@Serializable
+enum class DeviceType {
+    @SerialName("linux")
+    LINUX,
+    @SerialName("android")
+    ANDROID,
+}
+
+@Serializable
+enum class ConnectionState {
+    @SerialName("disconnected")
+    DISCONNECTED,
+    @SerialName("connecting")
+    CONNECTING,
+    @SerialName("connected_unpaired")
+    CONNECTED_UNPAIRED,
+    @SerialName("connected_authenticated")
+    CONNECTED_AUTHENTICATED,
+    @SerialName("reconnecting")
+    RECONNECTING,
+}
+
+@Serializable
+data class BatteryState(
+    val level: Int? = null,
+    @SerialName("is_charging")
+    val isCharging: Boolean = false,
+    @SerialName("is_present")
+    val isPresent: Boolean = false,
+)
+
+@Serializable
+data class Envelope(
+    val v: Int = ProtocolConstants.PROTOCOL_VERSION,
+    val id: String = UUID.randomUUID().toString(),
+    val ts: Long = System.currentTimeMillis(),
+    val type: String,
+    val payload: JsonElement,
+)
+
+@Serializable
+data class HelloPayload(
+    @SerialName("device_id") val deviceId: String,
+    @SerialName("device_name") val deviceName: String,
+    @SerialName("device_type") val deviceType: DeviceType,
+    @SerialName("protocol_version") val protocolVersion: Int,
+    @SerialName("tcp_port") val tcpPort: Int,
+    @SerialName("cert_fingerprint") val certFingerprint: String,
+)
+
+@Serializable
+data class PairRequestPayload(
+    @SerialName("device_id") val deviceId: String,
+    @SerialName("device_name") val deviceName: String,
+    @SerialName("device_type") val deviceType: DeviceType,
+    @SerialName("cert_fingerprint") val certFingerprint: String,
+    @SerialName("verification_code") val verificationCode: String,
+)
+
+@Serializable
+data class PairResponsePayload(
+    val accepted: Boolean,
+    val reason: String? = null,
+)
+
+@Serializable
+data class UnpairPayload(
+    val reason: String? = null,
+)
+
+@Serializable
+data class PingPayload(
+    val seq: Long,
+    @SerialName("sent_at_ms") val sentAtMs: Long,
+)
+
+@Serializable
+data class PongPayload(
+    val seq: Long,
+    @SerialName("echo_sent_at_ms") val echoSentAtMs: Long,
+)
+
+@Serializable
+data class BatteryStatusPayload(
+    val level: Int? = null,
+    @SerialName("is_charging") val isCharging: Boolean,
+    @SerialName("is_present") val isPresent: Boolean,
+)
+
+@Serializable
+data class FileOfferItem(
+    @SerialName("file_id") val fileId: String,
+    val name: String,
+    val size: Long,
+    @SerialName("mime_type") val mimeType: String? = null,
+)
+
+@Serializable
+data class FileOfferPayload(
+    @SerialName("transfer_id") val transferId: String,
+    val items: List<FileOfferItem>,
+)
+
+@Serializable
+data class FileAcceptPayload(
+    @SerialName("transfer_id") val transferId: String,
+    val accepted: Boolean,
+    @SerialName("auth_token") val authToken: String? = null,
+    val reason: String? = null,
+)
+
+@Serializable
+data class FileProgressPayload(
+    @SerialName("transfer_id") val transferId: String,
+    @SerialName("file_id") val fileId: String,
+    @SerialName("bytes_transferred") val bytesTransferred: Long,
+    @SerialName("total_bytes") val totalBytes: Long,
+)
+
+@Serializable
+data class FileCancelPayload(
+    @SerialName("transfer_id") val transferId: String,
+    val reason: String? = null,
+)
+
+@Serializable
+data class FileCompletePayload(
+    @SerialName("transfer_id") val transferId: String,
+    val success: Boolean,
+    val error: String? = null,
+)
+
+@Serializable
+data class ErrorPayload(
+    val code: String,
+    val message: String,
+)
+
+sealed interface ControlMessage {
+    val msgType: String
+    val requiresAuthentication: Boolean
+
+    data class Hello(val payload: HelloPayload) : ControlMessage {
+        override val msgType = "hello"
+        override val requiresAuthentication = false
+    }
+
+    data class PairRequest(val payload: PairRequestPayload) : ControlMessage {
+        override val msgType = "pair_request"
+        override val requiresAuthentication = false
+    }
+
+    data class PairResponse(val payload: PairResponsePayload) : ControlMessage {
+        override val msgType = "pair_response"
+        override val requiresAuthentication = false
+    }
+
+    data class Unpair(val payload: UnpairPayload) : ControlMessage {
+        override val msgType = "unpair"
+        override val requiresAuthentication = true
+    }
+
+    data class Ping(val payload: PingPayload) : ControlMessage {
+        override val msgType = "ping"
+        override val requiresAuthentication = false
+    }
+
+    data class Pong(val payload: PongPayload) : ControlMessage {
+        override val msgType = "pong"
+        override val requiresAuthentication = false
+    }
+
+    data class BatteryStatus(val payload: BatteryStatusPayload) : ControlMessage {
+        override val msgType = "battery_status"
+        override val requiresAuthentication = true
+    }
+
+    data class FileOffer(val payload: FileOfferPayload) : ControlMessage {
+        override val msgType = "file_offer"
+        override val requiresAuthentication = true
+    }
+
+    data class FileAccept(val payload: FileAcceptPayload) : ControlMessage {
+        override val msgType = "file_accept"
+        override val requiresAuthentication = true
+    }
+
+    data class FileProgress(val payload: FileProgressPayload) : ControlMessage {
+        override val msgType = "file_progress"
+        override val requiresAuthentication = true
+    }
+
+    data class FileCancel(val payload: FileCancelPayload) : ControlMessage {
+        override val msgType = "file_cancel"
+        override val requiresAuthentication = true
+    }
+
+    data class FileComplete(val payload: FileCompletePayload) : ControlMessage {
+        override val msgType = "file_complete"
+        override val requiresAuthentication = true
+    }
+
+    data class Error(val payload: ErrorPayload) : ControlMessage {
+        override val msgType = "error"
+        override val requiresAuthentication = false
+    }
+
+    fun toEnvelope(): Envelope {
+        val elem = when (this) {
+            is Hello -> ArmadaJson.encodeToJsonElement(payload)
+            is PairRequest -> ArmadaJson.encodeToJsonElement(payload)
+            is PairResponse -> ArmadaJson.encodeToJsonElement(payload)
+            is Unpair -> ArmadaJson.encodeToJsonElement(payload)
+            is Ping -> ArmadaJson.encodeToJsonElement(payload)
+            is Pong -> ArmadaJson.encodeToJsonElement(payload)
+            is BatteryStatus -> ArmadaJson.encodeToJsonElement(payload)
+            is FileOffer -> ArmadaJson.encodeToJsonElement(payload)
+            is FileAccept -> ArmadaJson.encodeToJsonElement(payload)
+            is FileProgress -> ArmadaJson.encodeToJsonElement(payload)
+            is FileCancel -> ArmadaJson.encodeToJsonElement(payload)
+            is FileComplete -> ArmadaJson.encodeToJsonElement(payload)
+            is Error -> ArmadaJson.encodeToJsonElement(payload)
+        }
+        return Envelope(
+            v = ProtocolConstants.PROTOCOL_VERSION,
+            id = UUID.randomUUID().toString(),
+            ts = System.currentTimeMillis(),
+            type = msgType,
+            payload = elem,
+        )
+    }
+
+    companion object {
+        fun fromEnvelope(env: Envelope): ControlMessage {
+            if (env.v != ProtocolConstants.PROTOCOL_VERSION) {
+                throw ProtocolException("unsupported protocol version: ${env.v}")
+            }
+            return when (env.type) {
+                "hello" -> Hello(ArmadaJson.decodeFromJsonElement(env.payload))
+                "pair_request" -> PairRequest(ArmadaJson.decodeFromJsonElement(env.payload))
+                "pair_response" -> PairResponse(ArmadaJson.decodeFromJsonElement(env.payload))
+                "unpair" -> Unpair(ArmadaJson.decodeFromJsonElement(env.payload))
+                "ping" -> Ping(ArmadaJson.decodeFromJsonElement(env.payload))
+                "pong" -> Pong(ArmadaJson.decodeFromJsonElement(env.payload))
+                "battery_status" -> BatteryStatus(ArmadaJson.decodeFromJsonElement(env.payload))
+                "file_offer" -> FileOffer(ArmadaJson.decodeFromJsonElement(env.payload))
+                "file_accept" -> FileAccept(ArmadaJson.decodeFromJsonElement(env.payload))
+                "file_progress" -> FileProgress(ArmadaJson.decodeFromJsonElement(env.payload))
+                "file_cancel" -> FileCancel(ArmadaJson.decodeFromJsonElement(env.payload))
+                "file_complete" -> FileComplete(ArmadaJson.decodeFromJsonElement(env.payload))
+                "error" -> Error(ArmadaJson.decodeFromJsonElement(env.payload))
+                else -> throw ProtocolException("unknown control message type: ${env.type}")
+            }
+        }
+    }
+}
+
+@Serializable
+data class DataStreamHeader(
+    val version: Int = 1,
+    @SerialName("transfer_id") val transferId: String,
+    @SerialName("file_id") val fileId: String,
+    @SerialName("auth_token") val authToken: String,
+)
+
+@Serializable
+data class DataStreamFooter(
+    val sha256: String,
+    @SerialName("total_bytes") val totalBytes: Long,
+)
+
+@Serializable
+data class DataStreamAck(
+    val ok: Boolean,
+    @SerialName("saved_path") val savedPath: String? = null,
+    val error: String? = null,
+)
+
+@Serializable
+enum class UdpPacketKind {
+    @SerialName("announce")
+    ANNOUNCE,
+    @SerialName("probe")
+    PROBE,
+    @SerialName("response")
+    RESPONSE,
+}
+
+@Serializable
+data class UdpDiscoveryPacket(
+    val magic: String = ProtocolConstants.UDP_MAGIC,
+    val v: Int = ProtocolConstants.PROTOCOL_VERSION,
+    val kind: UdpPacketKind,
+    @SerialName("device_id") val deviceId: String,
+    @SerialName("device_name") val deviceName: String,
+    @SerialName("device_type") val deviceType: DeviceType,
+    @SerialName("tcp_port") val tcpPort: Int,
+    @SerialName("reply_port") val replyPort: Int,
+    @SerialName("fp_prefix") val fpPrefix: String,
+)
+
+class ProtocolException(message: String, cause: Throwable? = null) : IOException(message, cause)
+
+object FrameCodec {
+    fun writeFrame(out: DataOutputStream, bytes: ByteArray) {
+        if (bytes.isEmpty() || bytes.size > ProtocolConstants.MAX_FRAME_LEN) {
+            throw ProtocolException("invalid outgoing frame length: ${bytes.size}")
+        }
+        out.writeInt(bytes.size)
+        out.write(bytes)
+        out.flush()
+    }
+
+    fun readFrame(input: DataInputStream): ByteArray {
+        val len = try {
+            input.readInt()
+        } catch (e: EOFException) {
+            throw e
+        }
+        if (len <= 0 || len > ProtocolConstants.MAX_FRAME_LEN) {
+            throw ProtocolException("invalid incoming frame length: $len")
+        }
+        val buf = ByteArray(len)
+        input.readFully(buf)
+        return buf
+    }
+
+    inline fun <reified T> writeJsonFrame(out: DataOutputStream, value: T) {
+        val json = ArmadaJson.encodeToString(value)
+        writeFrame(out, json.toByteArray(Charsets.UTF_8))
+    }
+
+    inline fun <reified T> readJsonFrame(input: DataInputStream): T {
+        val bytes = readFrame(input)
+        return ArmadaJson.decodeFromString(bytes.toString(Charsets.UTF_8))
+    }
+
+    fun writeControlMessage(out: DataOutputStream, msg: ControlMessage) {
+        writeJsonFrame(out, msg.toEnvelope())
+    }
+
+    fun readControlMessage(input: DataInputStream): ControlMessage {
+        val env: Envelope = readJsonFrame(input)
+        return ControlMessage.fromEnvelope(env)
+    }
+}

@@ -1,0 +1,653 @@
+package com.gammagamma.armada.cli
+
+import com.gammagamma.armada.battery.StaticBatteryProvider
+import com.gammagamma.armada.crypto.FileIdentityStore
+import com.gammagamma.armada.discovery.NoopMdnsProvider
+import com.gammagamma.armada.manager.ArmadaConfig
+import com.gammagamma.armada.manager.ArmadaEvent
+import com.gammagamma.armada.manager.ArmadaManager
+import com.gammagamma.armada.manager.LocalInfo
+import com.gammagamma.armada.protocol.ArmadaJson
+import com.gammagamma.armada.protocol.BatteryState
+import com.gammagamma.armada.protocol.DeviceType
+import com.gammagamma.armada.protocol.HostPort
+import com.gammagamma.armada.protocol.ProtocolConstants
+import com.gammagamma.armada.store.AtomicFilePairedDeviceStore
+import com.gammagamma.armada.transfer.DirectoryFileOutputSink
+import com.gammagamma.armada.transfer.LocalFileInputSource
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
+import java.io.BufferedReader
+import java.io.File
+import java.io.InputStreamReader
+import java.io.PrintStream
+import java.util.Locale
+import kotlin.system.exitProcess
+
+internal data class CliOptions(
+    val dataDir: String = "./armada-data",
+    val downloadDir: String? = null,
+    val name: String = "armada-android",
+    val port: Int = ProtocolConstants.DEFAULT_TCP_PORT,
+    val udpPort: Int = ProtocolConstants.DEFAULT_UDP_PORT,
+    val noUdp: Boolean = false,
+    val udpTargets: List<HostPort> = emptyList(),
+    val noMdns: Boolean = false,
+    val heartbeatMs: Long = 10_000L,
+    val backoffMs: Long = 1_000L,
+    val json: Boolean = false,
+) {
+    fun resolvedDownloadDir(): File {
+        val base = File(dataDir)
+        return if (downloadDir != null) File(downloadDir) else File(base, "downloads")
+    }
+
+    fun toArmadaConfig(): ArmadaConfig = ArmadaConfig(
+        deviceName = name,
+        deviceType = DeviceType.ANDROID,
+        tcpPort = port,
+        udpPort = udpPort,
+        enableUdp = !noUdp,
+        udpUnicastTargets = udpTargets,
+        heartbeatIntervalMs = heartbeatMs,
+        baseBackoffMs = backoffMs,
+        maxBackoffMs = minOf(30_000L, maxOf(2_000L, backoffMs * 16L)),
+    )
+}
+
+internal sealed interface ParseResult {
+    data object Help : ParseResult
+    data class Success(val options: CliOptions) : ParseResult
+    data class Error(val message: String) : ParseResult
+}
+
+internal fun parseArgs(args: Array<String>): ParseResult {
+    var dataDir = "./armada-data"
+    var downloadDir: String? = null
+    var name = "armada-android"
+    var port = ProtocolConstants.DEFAULT_TCP_PORT
+    var udpPort = ProtocolConstants.DEFAULT_UDP_PORT
+    var noUdp = false
+    val udpTargets = mutableListOf<HostPort>()
+    var noMdns = false
+    var heartbeatMs = 10_000L
+    var backoffMs = 1_000L
+    var json = false
+
+    var i = 0
+    while (i < args.size) {
+        val raw = args[i]
+        val eqIdx = raw.indexOf('=')
+        val flag = if (eqIdx >= 0) raw.substring(0, eqIdx) else raw
+        val inlineVal = if (eqIdx >= 0) raw.substring(eqIdx + 1) else null
+
+        fun requireValue(): String {
+            if (inlineVal != null) return inlineVal
+            if (i + 1 >= args.size) {
+                throw IllegalArgumentException("missing value for $flag")
+            }
+            i += 1
+            return args[i]
+        }
+
+        try {
+            when (flag) {
+                "-h", "--help" -> return ParseResult.Help
+                "--no-udp" -> {
+                    if (inlineVal != null) throw IllegalArgumentException("$flag does not take a value")
+                    noUdp = true
+                }
+                "--no-mdns" -> {
+                    if (inlineVal != null) throw IllegalArgumentException("$flag does not take a value")
+                    noMdns = true
+                }
+                "--json" -> {
+                    if (inlineVal != null) throw IllegalArgumentException("$flag does not take a value")
+                    json = true
+                }
+                "--data-dir" -> dataDir = requireValue()
+                "--download-dir" -> downloadDir = requireValue()
+                "--name" -> name = requireValue()
+                "--port" -> {
+                    val v = requireValue().toIntOrNull()
+                        ?: throw IllegalArgumentException("invalid integer for --port")
+                    if (v !in 0..65535) throw IllegalArgumentException("--port must be in 0..65535")
+                    port = v
+                }
+                "--udp-port" -> {
+                    val v = requireValue().toIntOrNull()
+                        ?: throw IllegalArgumentException("invalid integer for --udp-port")
+                    if (v !in 0..65535) throw IllegalArgumentException("--udp-port must be in 0..65535")
+                    udpPort = v
+                }
+                "--udp-target" -> {
+                    udpTargets.add(HostPort.parse(requireValue()))
+                }
+                "--heartbeat-ms" -> {
+                    val v = requireValue().toLongOrNull()
+                        ?: throw IllegalArgumentException("invalid long for --heartbeat-ms")
+                    if (v <= 0L) throw IllegalArgumentException("--heartbeat-ms must be > 0")
+                    heartbeatMs = v
+                }
+                "--backoff-ms" -> {
+                    val v = requireValue().toLongOrNull()
+                        ?: throw IllegalArgumentException("invalid long for --backoff-ms")
+                    if (v <= 0L) throw IllegalArgumentException("--backoff-ms must be > 0")
+                    backoffMs = v
+                }
+                else -> return ParseResult.Error("unknown option: $raw")
+            }
+        } catch (e: IllegalArgumentException) {
+            return ParseResult.Error(e.message ?: "invalid argument: $raw")
+        }
+        i += 1
+    }
+
+    return ParseResult.Success(
+        CliOptions(
+            dataDir = dataDir,
+            downloadDir = downloadDir,
+            name = name,
+            port = port,
+            udpPort = udpPort,
+            noUdp = noUdp,
+            udpTargets = udpTargets.toList(),
+            noMdns = noMdns,
+            heartbeatMs = heartbeatMs,
+            backoffMs = backoffMs,
+            json = json,
+        ),
+    )
+}
+
+internal fun usageText(): String = buildString {
+    appendLine("Usage: cli [OPTIONS]")
+    appendLine()
+    appendLine("Options:")
+    appendLine("  --data-dir <path>         Data directory (default: ./armada-data)")
+    appendLine("  --download-dir <path>     Download directory (default: <data-dir>/downloads)")
+    appendLine("  --name <string>           Device name (default: armada-android)")
+    appendLine("  --port <int>              TCP listen port, 0 = ephemeral (default: 51716)")
+    appendLine("  --udp-port <int>          UDP discovery port, 0 = ephemeral (default: 51717)")
+    appendLine("  --no-udp                  Disable UDP discovery")
+    appendLine("  --udp-target <host:port>  Unicast UDP discovery target (repeatable)")
+    appendLine("  --no-mdns                 Disable mDNS discovery (CLI parity no-op)")
+    appendLine("  --heartbeat-ms <long>     Heartbeat interval in ms (default: 10000)")
+    appendLine("  --backoff-ms <long>       Base reconnect backoff in ms (default: 1000)")
+    appendLine("  --json                    Emit compact JSON-Lines events/results to stdout")
+    appendLine("  -h, --help                Show this help message and exit")
+}
+
+internal class OutputEmitter(
+    private val jsonMode: Boolean,
+    private val out: PrintStream = System.out,
+    private val err: PrintStream = System.err,
+) {
+    private val lock = Any()
+
+    fun emitJson(obj: JsonObject) {
+        val line = ArmadaJson.encodeToString(JsonObject.serializer(), obj)
+        synchronized(lock) {
+            out.println(line)
+            out.flush()
+        }
+    }
+
+    fun emitHuman(line: String) {
+        synchronized(lock) {
+            out.println(line)
+            out.flush()
+        }
+    }
+
+    fun emitError(line: String) {
+        synchronized(lock) {
+            err.println(line)
+            err.flush()
+        }
+    }
+
+    fun emitStarted(info: LocalInfo) {
+        if (jsonMode) {
+            emitJson(startedJson(info))
+        } else {
+            emitHuman(
+                "started device_id=${info.deviceId} name=${info.deviceName} " +
+                    "tcp=${info.tcpPort} udp=${info.udpPort} fp=${info.certFingerprint}",
+            )
+        }
+    }
+
+    fun emitEvent(event: ArmadaEvent) {
+        if (jsonMode) {
+            emitJson(eventToJson(event))
+        } else {
+            emitHuman(formatEventHuman(event))
+        }
+    }
+
+    fun emitCommandResult(cmd: String, ok: Boolean, data: JsonElement, error: String?) {
+        if (jsonMode) {
+            emitJson(commandResultJson(cmd, ok, data, error))
+        } else if (ok) {
+            if (data === JsonNull) {
+                emitHuman("$cmd: ok")
+            } else {
+                emitHuman("$cmd: ${ArmadaJson.encodeToString(JsonElement.serializer(), data)}")
+            }
+        } else {
+            emitError("$cmd error: ${error ?: "unknown error"}")
+        }
+    }
+}
+
+internal fun startedJson(info: LocalInfo): JsonObject = buildJsonObject {
+    put("event", "started")
+    put("device_id", info.deviceId)
+    put("device_name", info.deviceName)
+    put("device_type", ArmadaJson.encodeToJsonElement(info.deviceType))
+    put("tcp_port", info.tcpPort)
+    put("udp_port", info.udpPort)
+    put("cert_fingerprint", info.certFingerprint)
+}
+
+internal fun commandResultJson(
+    cmd: String,
+    ok: Boolean,
+    data: JsonElement,
+    error: String?,
+): JsonObject = buildJsonObject {
+    put("event", "command_result")
+    put("cmd", cmd)
+    put("ok", ok)
+    put("data", data)
+    put("error", error)
+}
+
+internal fun eventToJson(event: ArmadaEvent): JsonObject = when (event) {
+    is ArmadaEvent.DiscoveryFound -> buildJsonObject {
+        put("event", "discovered")
+        put("device_id", event.deviceId)
+        put("device_name", event.deviceName)
+        put("device_type", ArmadaJson.encodeToJsonElement(event.deviceType))
+        put("addr", event.addr.toString())
+        put("source", ArmadaJson.encodeToJsonElement(event.source))
+    }
+    is ArmadaEvent.DiscoveryLost -> buildJsonObject {
+        put("event", "discovery_lost")
+        put("device_id", event.deviceId)
+        put("source", ArmadaJson.encodeToJsonElement(event.source))
+    }
+    is ArmadaEvent.PeerStateChanged -> buildJsonObject {
+        put("event", "state_changed")
+        put("device_id", event.deviceId)
+        put("state", ArmadaJson.encodeToJsonElement(event.state))
+    }
+    is ArmadaEvent.PairingRequested -> buildJsonObject {
+        put("event", "pairing_requested")
+        put("device_id", event.deviceId)
+        put("device_name", event.deviceName)
+        put("device_type", ArmadaJson.encodeToJsonElement(event.deviceType))
+        put("verification_code", event.verificationCode)
+        put("cert_fingerprint", event.certFingerprint)
+    }
+    is ArmadaEvent.Paired -> buildJsonObject {
+        put("event", "paired")
+        put("device_id", event.deviceId)
+        put("device_name", event.deviceName)
+        put("device_type", ArmadaJson.encodeToJsonElement(event.deviceType))
+        put("cert_fingerprint", event.certFingerprint)
+    }
+    is ArmadaEvent.PairingRejected -> buildJsonObject {
+        put("event", "pairing_rejected")
+        put("device_id", event.deviceId)
+        put("reason", event.reason)
+    }
+    is ArmadaEvent.Unpaired -> buildJsonObject {
+        put("event", "unpaired")
+        put("device_id", event.deviceId)
+        put("reason", event.reason)
+    }
+    is ArmadaEvent.SecurityError -> buildJsonObject {
+        put("event", "security_error")
+        put("device_id", event.deviceId)
+        put("code", event.code)
+        put("message", event.message)
+    }
+    is ArmadaEvent.BatteryUpdated -> buildJsonObject {
+        put("event", "battery_updated")
+        put("device_id", event.deviceId)
+        put("level", event.battery.level)
+        put("is_charging", event.battery.isCharging)
+        put("is_present", event.battery.isPresent)
+    }
+    is ArmadaEvent.TransferOffered -> buildJsonObject {
+        put("event", "transfer_started")
+        put("transfer_id", event.transfer.transferId)
+        put("device_id", event.transfer.peerId)
+        put("direction", ArmadaJson.encodeToJsonElement(event.transfer.direction))
+        put("total_bytes", event.transfer.totalBytes)
+        putJsonArray("files") {
+            event.transfer.items.forEach { add(it.name) }
+        }
+    }
+    is ArmadaEvent.TransferProgress -> buildJsonObject {
+        put("event", "transfer_progress")
+        put("transfer_id", event.transfer.transferId)
+        put("bytes_transferred", event.transfer.bytesTransferred)
+        put("total_bytes", event.transfer.totalBytes)
+    }
+    is ArmadaEvent.TransferCompleted -> buildJsonObject {
+        put("event", "transfer_completed")
+        put("transfer_id", event.transfer.transferId)
+        putJsonArray("saved_paths") {
+            event.transfer.items.mapNotNull { it.localPath }.forEach { add(it) }
+        }
+    }
+    is ArmadaEvent.TransferCancelled -> buildJsonObject {
+        put("event", "transfer_cancelled")
+        put("transfer_id", event.transfer.transferId)
+        put("reason", event.transfer.error)
+    }
+    is ArmadaEvent.TransferFailed -> buildJsonObject {
+        put("event", "transfer_failed")
+        put("transfer_id", event.transfer.transferId)
+        put("error", event.transfer.error)
+    }
+}
+
+private fun formatEventHuman(event: ArmadaEvent): String = when (event) {
+    is ArmadaEvent.DiscoveryFound ->
+        "event discovered device_id=${event.deviceId} name=${event.deviceName} addr=${event.addr} source=${event.source}"
+    is ArmadaEvent.DiscoveryLost ->
+        "event discovery_lost device_id=${event.deviceId} source=${event.source}"
+    is ArmadaEvent.PeerStateChanged ->
+        "event state_changed device_id=${event.deviceId} state=${event.state}"
+    is ArmadaEvent.PairingRequested ->
+        "event pairing_requested device_id=${event.deviceId} name=${event.deviceName} code=${event.verificationCode}"
+    is ArmadaEvent.Paired ->
+        "event paired device_id=${event.deviceId} name=${event.deviceName}"
+    is ArmadaEvent.PairingRejected ->
+        "event pairing_rejected device_id=${event.deviceId} reason=${event.reason}"
+    is ArmadaEvent.Unpaired ->
+        "event unpaired device_id=${event.deviceId} reason=${event.reason}"
+    is ArmadaEvent.SecurityError ->
+        "event security_error device_id=${event.deviceId} code=${event.code} message=${event.message}"
+    is ArmadaEvent.BatteryUpdated ->
+        "event battery_updated device_id=${event.deviceId} level=${event.battery.level} charging=${event.battery.isCharging} present=${event.battery.isPresent}"
+    is ArmadaEvent.TransferOffered ->
+        "event transfer_started transfer_id=${event.transfer.transferId} device_id=${event.transfer.peerId} direction=${event.transfer.direction} bytes=${event.transfer.totalBytes}"
+    is ArmadaEvent.TransferProgress ->
+        "event transfer_progress transfer_id=${event.transfer.transferId} bytes=${event.transfer.bytesTransferred}/${event.transfer.totalBytes}"
+    is ArmadaEvent.TransferCompleted ->
+        "event transfer_completed transfer_id=${event.transfer.transferId} saved=${event.transfer.items.mapNotNull { it.localPath }}"
+    is ArmadaEvent.TransferCancelled ->
+        "event transfer_cancelled transfer_id=${event.transfer.transferId} reason=${event.transfer.error}"
+    is ArmadaEvent.TransferFailed ->
+        "event transfer_failed transfer_id=${event.transfer.transferId} error=${event.transfer.error}"
+}
+
+internal fun tokenizeCommand(line: String): List<String> {
+    val tokens = mutableListOf<String>()
+    val cur = StringBuilder()
+    var quote: Char? = null
+    var hasToken = false
+
+    for (ch in line) {
+        when {
+            quote != null -> {
+                if (ch == quote) {
+                    quote = null
+                } else {
+                    cur.append(ch)
+                }
+            }
+            ch == '"' || ch == '\'' -> {
+                quote = ch
+                hasToken = true
+            }
+            ch.isWhitespace() -> {
+                if (hasToken) {
+                    tokens.add(cur.toString())
+                    cur.setLength(0)
+                    hasToken = false
+                }
+            }
+            else -> {
+                cur.append(ch)
+                hasToken = true
+            }
+        }
+    }
+    if (quote != null) {
+        throw IllegalArgumentException("unterminated quote in command")
+    }
+    if (hasToken) {
+        tokens.add(cur.toString())
+    }
+    return tokens
+}
+
+internal suspend fun executeCommand(
+    line: String,
+    manager: ArmadaManager,
+    emitter: OutputEmitter,
+): Boolean {
+    val tokens = try {
+        tokenizeCommand(line)
+    } catch (e: IllegalArgumentException) {
+        val rawVerb = line.trim().split(Regex("\\s+"), limit = 2).firstOrNull().orEmpty()
+        emitter.emitCommandResult(rawVerb, ok = false, data = JsonNull, error = e.message)
+        return true
+    }
+    if (tokens.isEmpty()) return true
+
+    val cmd = tokens[0]
+    val args = tokens.drop(1)
+
+    if (cmd == "quit") {
+        if (args.isNotEmpty()) {
+            emitter.emitCommandResult(cmd, ok = false, data = JsonNull, error = "usage: quit")
+            return true
+        }
+        emitter.emitCommandResult(cmd, ok = true, data = JsonNull, error = null)
+        manager.shutdown()
+        return false
+    }
+
+    try {
+        val data: JsonElement = when (cmd) {
+            "info" -> {
+                require(args.isEmpty()) { "usage: info" }
+                val info = manager.localInfo()
+                buildJsonObject {
+                    put("device_id", info.deviceId)
+                    put("device_name", info.deviceName)
+                    put("device_type", ArmadaJson.encodeToJsonElement(info.deviceType))
+                    put("tcp_port", info.tcpPort)
+                    put("udp_port", info.udpPort)
+                    put("cert_fingerprint", info.certFingerprint)
+                }
+            }
+            "peers" -> {
+                require(args.isEmpty()) { "usage: peers" }
+                ArmadaJson.encodeToJsonElement(manager.listPeers())
+            }
+            "discover" -> {
+                require(args.isEmpty()) { "usage: discover" }
+                manager.triggerDiscovery()
+                JsonNull
+            }
+            "connect" -> {
+                require(args.size == 1) { "usage: connect <ip:port>" }
+                val id = manager.connectByAddress(HostPort.parse(args[0]))
+                buildJsonObject { put("device_id", id) }
+            }
+            "pair" -> {
+                require(args.size == 1) { "usage: pair <ip:port|device_id>" }
+                val target = args[0]
+                val (devId, code) = if (target.contains(':')) {
+                    manager.requestPairByAddress(HostPort.parse(target))
+                } else {
+                    target to manager.requestPair(target)
+                }
+                buildJsonObject {
+                    put("device_id", devId)
+                    put("verification_code", code)
+                }
+            }
+            "approve" -> {
+                require(args.size == 1) { "usage: approve <device_id>" }
+                val id = args[0]
+                manager.approvePair(id)
+                buildJsonObject { put("device_id", id) }
+            }
+            "reject" -> {
+                require(args.size == 1) { "usage: reject <device_id>" }
+                val id = args[0]
+                manager.rejectPair(id, null)
+                buildJsonObject { put("device_id", id) }
+            }
+            "unpair" -> {
+                require(args.size == 1) { "usage: unpair <device_id>" }
+                val id = args[0]
+                manager.unpairDevice(id)
+                buildJsonObject { put("device_id", id) }
+            }
+            "battery" -> {
+                require(args.size == 2) { "usage: battery <level|none> <true|false>" }
+                val level = if (args[0].equals("none", ignoreCase = true)) {
+                    null
+                } else {
+                    args[0].toIntOrNull() ?: throw IllegalArgumentException("invalid battery level: '${args[0]}'")
+                }
+                val charging = when (args[1].lowercase(Locale.ROOT)) {
+                    "true" -> true
+                    "false" -> false
+                    else -> throw IllegalArgumentException("invalid charging boolean: '${args[1]}'")
+                }
+                val state = BatteryState(level = level, isCharging = charging, isPresent = level != null)
+                manager.updateLocalBattery(state)
+                buildJsonObject {
+                    put("level", state.level)
+                    put("is_charging", state.isCharging)
+                }
+            }
+            "send" -> {
+                require(args.size >= 2) { "usage: send <device_id> <path1> [<path2> ...]" }
+                val deviceId = args[0]
+                val sources = args.drop(1).map { path ->
+                    val file = File(path)
+                    if (!file.exists() || !file.isFile) {
+                        throw IllegalArgumentException("file not found: $path")
+                    }
+                    LocalFileInputSource(file)
+                }
+                val snap = manager.sendFiles(deviceId, sources)
+                buildJsonObject {
+                    put("transfer_id", snap.transferId)
+                    put("total_bytes", snap.totalBytes)
+                }
+            }
+            "cancel" -> {
+                require(args.size == 1) { "usage: cancel <transfer_id>" }
+                val tid = args[0]
+                manager.cancelTransfer(tid)
+                buildJsonObject { put("transfer_id", tid) }
+            }
+            "network-changed" -> {
+                require(args.isEmpty()) { "usage: network-changed" }
+                manager.onNetworkChanged()
+                JsonNull
+            }
+            else -> throw IllegalArgumentException("unknown command: $cmd")
+        }
+        emitter.emitCommandResult(cmd, ok = true, data = data, error = null)
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (t: Throwable) {
+        emitter.emitCommandResult(
+            cmd = cmd,
+            ok = false,
+            data = JsonNull,
+            error = t.message ?: t::class.java.simpleName,
+        )
+    }
+    return true
+}
+
+private fun runCli(options: CliOptions) = runBlocking {
+    val dataDir = File(options.dataDir)
+    val downloadDir = options.resolvedDownloadDir()
+    val batProvider = StaticBatteryProvider(BatteryState())
+    val manager = ArmadaManager(
+        config = options.toArmadaConfig(),
+        identityStore = FileIdentityStore(dataDir),
+        pairedStore = AtomicFilePairedDeviceStore(dataDir),
+        outputSink = DirectoryFileOutputSink(downloadDir),
+        mdnsProvider = NoopMdnsProvider,
+        batteryProvider = batProvider,
+    )
+    val emitter = OutputEmitter(jsonMode = options.json)
+
+    val eventJob = launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
+        manager.events.collect { event ->
+            emitter.emitEvent(event)
+        }
+    }
+
+    try {
+        manager.start()
+        emitter.emitStarted(manager.localInfo())
+
+        val reader = BufferedReader(InputStreamReader(System.`in`))
+        while (true) {
+            val line = withContext(Dispatchers.IO) { reader.readLine() } ?: break
+            if (line.isBlank()) continue
+            val keepRunning = executeCommand(line, manager, emitter)
+            if (!keepRunning) break
+        }
+    } finally {
+        runCatching { manager.shutdown() }
+        eventJob.cancelAndJoin()
+    }
+}
+
+fun main(args: Array<String>) {
+    when (val parsed = parseArgs(args)) {
+        ParseResult.Help -> {
+            System.out.print(usageText())
+            System.out.flush()
+        }
+        is ParseResult.Error -> {
+            System.err.println("error: ${parsed.message}")
+            System.err.print(usageText())
+            System.err.flush()
+            exitProcess(2)
+        }
+        is ParseResult.Success -> {
+            try {
+                runCli(parsed.options)
+            } catch (t: Throwable) {
+                System.err.println("fatal: ${t.message ?: t::class.java.simpleName}")
+                t.printStackTrace(System.err)
+                exitProcess(1)
+            }
+        }
+    }
+}

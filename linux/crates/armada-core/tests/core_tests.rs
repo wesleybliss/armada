@@ -1,0 +1,548 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::broadcast;
+
+use armada_core::identity::{compute_sas, DeviceIdentity};
+use armada_core::protocol::{
+    read_control_message, read_frame, write_control_message, write_frame, BatteryState,
+    BatteryStatusPayload, ConnectionState, ControlMessage, DeviceType, FileOfferItem,
+    FileOfferPayload, HelloPayload, MAX_FRAME_LEN, PROTOCOL_VERSION, STREAM_CONTROL,
+};
+use armada_core::tls::{peer_cert_fingerprint, ArmadaTlsContext};
+use armada_core::{ArmadaConfig, ArmadaEvent, ArmadaNode, StaticBatteryProvider, TransferStatus};
+
+fn test_config(name: &str, dir: &Path) -> ArmadaConfig {
+    let mut cfg = ArmadaConfig::with_dirs(name, dir.join("data"), dir.join("downloads"));
+    cfg.tcp_port = 0;
+    cfg.udp_port = 0;
+    cfg.enable_udp = false;
+    cfg.enable_mdns = false;
+    cfg.enable_netlink = false;
+    cfg.heartbeat_interval = Duration::from_millis(250);
+    cfg.base_backoff = Duration::from_millis(80);
+    cfg.max_backoff = Duration::from_millis(400);
+    cfg
+}
+
+async fn wait_for_event<F>(
+    rx: &mut broadcast::Receiver<ArmadaEvent>,
+    timeout: Duration,
+    mut pred: F,
+) -> ArmadaEvent
+where
+    F: FnMut(&ArmadaEvent) -> bool,
+{
+    tokio::time::timeout(timeout, async {
+        loop {
+            match rx.recv().await {
+                Ok(evt) if pred(&evt) => return evt,
+                Ok(_) => continue,
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(e) => panic!("event channel closed: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for expected ArmadaEvent")
+}
+
+#[tokio::test]
+async fn protocol_framing_and_sas_determinism() {
+    let fp_a = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let fp_b = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    let sas1 = compute_sas(fp_a, fp_b);
+    let sas2 = compute_sas(fp_b, fp_a);
+    assert_eq!(sas1, sas2);
+    assert_eq!(sas1.len(), 9);
+    assert_eq!(&sas1[4..5], "-");
+    // Expected SHA256("<fp_a>:<fp_b>") first 4 bytes BE % 100_000_000:
+    // Let's assert exact format & compute directly to lock vector across Rust and Kotlin:
+    let digest = Sha256::digest(format!("{fp_a}:{fp_b}").as_bytes());
+    let n = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) % 100_000_000;
+    assert_eq!(sas1, format!("{:04}-{:04}", n / 10_000, n % 10_000));
+
+    let msg = ControlMessage::Hello(HelloPayload {
+        device_id: "id-1".into(),
+        device_name: "fedora".into(),
+        device_type: DeviceType::Linux,
+        protocol_version: PROTOCOL_VERSION,
+        tcp_port: 51716,
+        cert_fingerprint: fp_a.into(),
+    });
+    let mut buf = Vec::new();
+    write_control_message(&mut buf, &msg).await.unwrap();
+    let mut cursor = &buf[..];
+    let decoded = read_control_message(&mut cursor).await.unwrap();
+    assert_eq!(msg, decoded);
+
+    // Frame length limits
+    let too_big = vec![0u8; MAX_FRAME_LEN + 1];
+    let mut out = Vec::new();
+    assert!(write_frame(&mut out, &too_big).await.is_err());
+
+    let bad_len = ((MAX_FRAME_LEN as u32) + 1).to_be_bytes();
+    let mut bad_cur = &bad_len[..];
+    assert!(read_frame(&mut bad_cur).await.is_err());
+}
+
+#[tokio::test]
+async fn identity_persistence_and_mtls_loopback() {
+    let dir_a = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+
+    let id_a1 = DeviceIdentity::load_or_create(dir_a.path()).unwrap();
+    let id_a2 = DeviceIdentity::load_or_create(dir_a.path()).unwrap();
+    assert_eq!(id_a1.device_id, id_a2.device_id);
+    assert_eq!(id_a1.cert_fingerprint, id_a2.cert_fingerprint);
+    assert_eq!(id_a1.spki_fingerprint, id_a2.spki_fingerprint);
+
+    let id_b = DeviceIdentity::load_or_create(dir_b.path()).unwrap();
+    assert_ne!(id_a1.device_id, id_b.device_id);
+
+    let tls_a = ArmadaTlsContext::new(&id_a1).unwrap();
+    let tls_b = ArmadaTlsContext::new(&id_b).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let expected_b_fp = id_b.cert_fingerprint.clone();
+    let srv = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut s = tls_a.acceptor.accept(tcp).await.unwrap();
+        let peer_fp = peer_cert_fingerprint(s.get_ref().1.peer_certificates()).unwrap();
+        assert_eq!(peer_fp, expected_b_fp);
+        let mut b = [0u8; 4];
+        s.read_exact(&mut b).await.unwrap();
+        assert_eq!(&b, b"ping");
+        s.write_all(b"pong").await.unwrap();
+    });
+
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let mut c = tls_b
+        .connector
+        .connect(ArmadaTlsContext::dummy_server_name(), tcp)
+        .await
+        .unwrap();
+    let server_fp = peer_cert_fingerprint(c.get_ref().1.peer_certificates()).unwrap();
+    assert_eq!(server_fp, id_a1.cert_fingerprint);
+    c.write_all(b"ping").await.unwrap();
+    c.flush().await.unwrap();
+    let mut resp = [0u8; 4];
+    c.read_exact(&mut resp).await.unwrap();
+    assert_eq!(&resp, b"pong");
+    srv.await.unwrap();
+}
+
+#[tokio::test]
+async fn unpaired_auth_gate_rejects_privileged_messages() {
+    let dir_a = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+    let node_a = ArmadaNode::start(test_config("node-a", dir_a.path()), None)
+        .await
+        .unwrap();
+    let info_a = node_a.local_info().await;
+
+    let id_b = DeviceIdentity::load_or_create(&dir_b.path().join("data")).unwrap();
+    let tls_b = ArmadaTlsContext::new(&id_b).unwrap();
+
+    let tcp = TcpStream::connect(SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        info_a.tcp_port,
+    ))
+    .await
+    .unwrap();
+    let mut stream = tls_b
+        .connector
+        .connect(ArmadaTlsContext::dummy_server_name(), tcp)
+        .await
+        .unwrap();
+    stream.write_all(&[STREAM_CONTROL]).await.unwrap();
+
+    let hello_b = ControlMessage::Hello(HelloPayload {
+        device_id: id_b.device_id.clone(),
+        device_name: "raw-client".into(),
+        device_type: DeviceType::Android,
+        protocol_version: PROTOCOL_VERSION,
+        tcp_port: 55555,
+        cert_fingerprint: id_b.cert_fingerprint.clone(),
+    });
+    write_control_message(&mut stream, &hello_b).await.unwrap();
+    let first = read_control_message(&mut stream).await.unwrap();
+    assert!(matches!(first, ControlMessage::Hello(_)));
+
+    // Try BatteryStatus while unpaired
+    write_control_message(
+        &mut stream,
+        &ControlMessage::BatteryStatus(BatteryStatusPayload {
+            level: Some(50),
+            is_charging: false,
+            is_present: true,
+        }),
+    )
+    .await
+    .unwrap();
+    let err1 = read_control_message(&mut stream).await.unwrap();
+    match err1 {
+        ControlMessage::Error(e) => assert_eq!(e.code, "UNAUTHENTICATED"),
+        other => panic!("expected UNAUTHENTICATED error, got {other:?}"),
+    }
+
+    // Try FileOffer while unpaired
+    write_control_message(
+        &mut stream,
+        &ControlMessage::FileOffer(FileOfferPayload {
+            transfer_id: "t1".into(),
+            items: vec![FileOfferItem {
+                file_id: "f1".into(),
+                name: "x.txt".into(),
+                size: 5,
+                mime_type: None,
+            }],
+        }),
+    )
+    .await
+    .unwrap();
+    let err2 = read_control_message(&mut stream).await.unwrap();
+    match err2 {
+        ControlMessage::Error(e) => assert_eq!(e.code, "UNAUTHENTICATED"),
+        other => panic!("expected UNAUTHENTICATED error, got {other:?}"),
+    }
+
+    node_a.shutdown().await;
+}
+
+#[tokio::test]
+async fn pairing_reconnect_without_discovery_and_unpairing() {
+    let dir_a = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+
+    let bat_b = Arc::new(StaticBatteryProvider::new(BatteryState {
+        level: Some(82),
+        is_charging: true,
+        is_present: true,
+    }));
+
+    let node_a = ArmadaNode::start(test_config("node-a", dir_a.path()), None)
+        .await
+        .unwrap();
+    let node_b = ArmadaNode::start(test_config("node-b", dir_b.path()), Some(bat_b.clone()))
+        .await
+        .unwrap();
+
+    let mut rx_a = node_a.subscribe();
+    let mut rx_b = node_b.subscribe();
+
+    let info_a = node_a.local_info().await;
+    let info_b = node_b.local_info().await;
+    let b_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), info_b.tcp_port);
+
+    let (peer_b_id, sas_a) = node_a.request_pair_by_address(b_addr).await.unwrap();
+    assert_eq!(peer_b_id, info_b.device_id);
+
+    let evt = wait_for_event(&mut rx_b, Duration::from_secs(5), |e| {
+        matches!(e, ArmadaEvent::PairingRequested { .. })
+    })
+    .await;
+    match evt {
+        ArmadaEvent::PairingRequested {
+            device_id,
+            verification_code,
+            ..
+        } => {
+            assert_eq!(device_id, info_a.device_id);
+            assert_eq!(verification_code, sas_a);
+        }
+        _ => unreachable!(),
+    }
+
+    node_b.approve_pair(&info_a.device_id).await.unwrap();
+
+    wait_for_event(&mut rx_a, Duration::from_secs(5), |e| {
+        matches!(e, ArmadaEvent::Paired { .. })
+    })
+    .await;
+    wait_for_event(&mut rx_a, Duration::from_secs(5), |e| {
+        matches!(
+            e,
+            ArmadaEvent::BatteryUpdated {
+                battery: BatteryState {
+                    level: Some(82),
+                    is_charging: true,
+                    is_present: true
+                },
+                ..
+            }
+        )
+    })
+    .await;
+
+    // Shut down B and verify A goes to Reconnecting
+    let b_port = info_b.tcp_port;
+    node_b.shutdown().await;
+    drop(node_b);
+
+    wait_for_event(&mut rx_a, Duration::from_secs(5), |e| {
+        matches!(
+            e,
+            ArmadaEvent::PeerStateChanged {
+                state: ConnectionState::Reconnecting,
+                ..
+            }
+        )
+    })
+    .await;
+
+    // Restart B on SAME data_dir & SAME TCP port with UDP+mDNS disabled -> A reconnects via remembered address!
+    let mut cfg_b2 = test_config("node-b", dir_b.path());
+    cfg_b2.tcp_port = b_port;
+    let node_b2 = ArmadaNode::start(cfg_b2, Some(bat_b)).await.unwrap();
+
+    wait_for_event(&mut rx_a, Duration::from_secs(8), |e| {
+        matches!(
+            e,
+            ArmadaEvent::PeerStateChanged {
+                state: ConnectionState::ConnectedAuthenticated,
+                ..
+            }
+        )
+    })
+    .await;
+
+    let peers_a = node_a.list_peers().await;
+    assert_eq!(peers_a.len(), 1);
+    assert!(peers_a[0].paired);
+    assert_eq!(peers_a[0].state, ConnectionState::ConnectedAuthenticated);
+
+    // Test unpair
+    let mut rx_b2 = node_b2.subscribe();
+    node_a.unpair_device(&info_b.device_id).await.unwrap();
+    wait_for_event(&mut rx_b2, Duration::from_secs(5), |e| {
+        matches!(e, ArmadaEvent::Unpaired { .. })
+    })
+    .await;
+    assert!(node_a.list_peers().await.iter().all(|p| !p.paired));
+    assert!(node_b2.list_peers().await.iter().all(|p| !p.paired));
+
+    node_a.shutdown().await;
+    node_b2.shutdown().await;
+}
+
+#[tokio::test]
+async fn key_mismatch_rejects_spoofed_peer() {
+    let dir_a = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+
+    let node_a = ArmadaNode::start(test_config("node-a", dir_a.path()), None)
+        .await
+        .unwrap();
+    let node_b = ArmadaNode::start(test_config("node-b", dir_b.path()), None)
+        .await
+        .unwrap();
+    let mut rx_a = node_a.subscribe();
+    let mut rx_b = node_b.subscribe();
+
+    let info_a = node_a.local_info().await;
+    let info_b = node_b.local_info().await;
+    node_a
+        .request_pair_by_address(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            info_b.tcp_port,
+        ))
+        .await
+        .unwrap();
+    wait_for_event(&mut rx_b, Duration::from_secs(5), |e| {
+        matches!(e, ArmadaEvent::PairingRequested { .. })
+    })
+    .await;
+    node_b.approve_pair(&info_a.device_id).await.unwrap();
+    wait_for_event(&mut rx_a, Duration::from_secs(5), |e| {
+        matches!(e, ArmadaEvent::Paired { .. })
+    })
+    .await;
+
+    node_b.shutdown().await;
+    drop(node_b);
+
+    // Replace B's cert.pem & key.pem while preserving B's device_id in identity.json!
+    std::fs::remove_file(dir_b.path().join("data/cert.pem")).unwrap();
+    std::fs::remove_file(dir_b.path().join("data/key.pem")).unwrap();
+
+    let mut cfg_b2 = test_config("node-b-spoof", dir_b.path());
+    cfg_b2.tcp_port = 0;
+    let node_b_spoof = ArmadaNode::start(cfg_b2, None).await.unwrap();
+    let spoof_port = node_b_spoof.local_info().await.tcp_port;
+
+    let res = node_a
+        .connect_by_address(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), spoof_port))
+        .await;
+    assert!(res.is_err());
+
+    wait_for_event(&mut rx_a, Duration::from_secs(5), |e| {
+        matches!(e, ArmadaEvent::SecurityError { code, .. } if code == "KEY_MISMATCH")
+    })
+    .await;
+
+    node_a.shutdown().await;
+    node_b_spoof.shutdown().await;
+}
+
+#[tokio::test]
+async fn multifile_streaming_and_cancellation() {
+    let dir_a = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+    let src_dir = TempDir::new().unwrap();
+
+    let node_a = ArmadaNode::start(test_config("node-a", dir_a.path()), None)
+        .await
+        .unwrap();
+    let node_b = ArmadaNode::start(test_config("node-b", dir_b.path()), None)
+        .await
+        .unwrap();
+    let mut rx_a = node_a.subscribe();
+    let mut rx_b = node_b.subscribe();
+
+    let info_a = node_a.local_info().await;
+    let info_b = node_b.local_info().await;
+    node_a
+        .request_pair_by_address(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            info_b.tcp_port,
+        ))
+        .await
+        .unwrap();
+    wait_for_event(&mut rx_b, Duration::from_secs(5), |e| {
+        matches!(e, ArmadaEvent::PairingRequested { .. })
+    })
+    .await;
+    node_b.approve_pair(&info_a.device_id).await.unwrap();
+    wait_for_event(&mut rx_a, Duration::from_secs(5), |e| {
+        matches!(e, ArmadaEvent::Paired { .. })
+    })
+    .await;
+
+    // 1. Multi-file transfer (text + 2 MiB binary)
+    let file1 = src_dir.path().join("hello.txt");
+    let file2 = src_dir.path().join("blob.bin");
+    std::fs::write(&file1, b"Hello Armada cross-device!").unwrap();
+    let blob: Vec<u8> = (0..(2 * 1024 * 1024)).map(|i| ((i * 31) % 251) as u8).collect();
+    std::fs::write(&file2, &blob).unwrap();
+
+    let expected_sha1 = Sha256::digest(b"Hello Armada cross-device!");
+    let expected_sha2 = Sha256::digest(&blob);
+
+    let snap = node_a
+        .send_files(&info_b.device_id, vec![file1, file2])
+        .await
+        .unwrap();
+
+    let done_b = wait_for_event(&mut rx_b, Duration::from_secs(10), |e| {
+        matches!(e, ArmadaEvent::TransferCompleted { transfer } if transfer.transfer_id == snap.transfer_id)
+    })
+    .await;
+    wait_for_event(&mut rx_a, Duration::from_secs(10), |e| {
+        matches!(e, ArmadaEvent::TransferCompleted { transfer } if transfer.transfer_id == snap.transfer_id)
+    })
+    .await;
+
+    if let ArmadaEvent::TransferCompleted { transfer } = done_b {
+        assert_eq!(transfer.status, TransferStatus::Completed);
+        assert_eq!(transfer.items.len(), 2);
+        let recv1 = std::fs::read(dir_b.path().join("downloads/hello.txt")).unwrap();
+        let recv2 = std::fs::read(dir_b.path().join("downloads/blob.bin")).unwrap();
+        assert_eq!(Sha256::digest(&recv1), expected_sha1);
+        assert_eq!(Sha256::digest(&recv2), expected_sha2);
+    }
+
+    // 2. Mid-transfer cancellation (24 MiB file)
+    let big_file = src_dir.path().join("huge.bin");
+    let big_data = vec![0xABu8; 24 * 1024 * 1024];
+    std::fs::write(&big_file, &big_data).unwrap();
+
+    let cancel_snap = node_a
+        .send_files(&info_b.device_id, vec![big_file])
+        .await
+        .unwrap();
+
+    // Cancel as soon as progress begins or immediately after offer
+    let _ = wait_for_event(&mut rx_a, Duration::from_secs(5), |e| {
+        matches!(
+            e,
+            ArmadaEvent::TransferProgress { transfer }
+                | ArmadaEvent::TransferOffered { transfer }
+                if transfer.transfer_id == cancel_snap.transfer_id
+        )
+    })
+    .await;
+    node_a.cancel_transfer(&cancel_snap.transfer_id).await.unwrap();
+
+    wait_for_event(&mut rx_b, Duration::from_secs(5), |e| {
+        matches!(e, ArmadaEvent::TransferCancelled { transfer } if transfer.transfer_id == cancel_snap.transfer_id)
+    })
+    .await;
+
+    // Brief yield for cleanup then ensure no .armada.part left behind
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    for entry in std::fs::read_dir(dir_b.path().join("downloads")).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().to_string();
+        assert!(
+            !name.ends_with(".armada.part"),
+            "found leftover temp file: {name}"
+        );
+    }
+
+    // Control connection must still be healthy after cancel!
+    let peers_a = node_a.list_peers().await;
+    assert_eq!(peers_a[0].state, ConnectionState::ConnectedAuthenticated);
+
+    node_a.shutdown().await;
+    node_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn udp_discovery_loopback_and_network_change() {
+    let dir_a = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+
+    let mut cfg_a = test_config("node-a", dir_a.path());
+    cfg_a.enable_udp = true;
+    cfg_a.udp_port = 0;
+
+    let node_a = ArmadaNode::start(cfg_a, None).await.unwrap();
+    let mut rx_a = node_a.subscribe();
+    let info_a = node_a.local_info().await;
+    let udp_a = info_a.udp_port.unwrap();
+
+    let mut cfg_b = test_config("node-b", dir_b.path());
+    cfg_b.enable_udp = true;
+    cfg_b.udp_port = 0;
+    cfg_b.udp_unicast_targets = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), udp_a)];
+
+    let node_b = ArmadaNode::start(cfg_b, None).await.unwrap();
+    let mut rx_b = node_b.subscribe();
+    let info_b = node_b.local_info().await;
+
+    let evt_a = wait_for_event(&mut rx_a, Duration::from_secs(5), |e| {
+        matches!(e, ArmadaEvent::DiscoveryFound { device_id, .. } if device_id == &info_b.device_id)
+    })
+    .await;
+    assert!(matches!(evt_a, ArmadaEvent::DiscoveryFound { .. }));
+
+    let evt_b = wait_for_event(&mut rx_b, Duration::from_secs(5), |e| {
+        matches!(e, ArmadaEvent::DiscoveryFound { device_id, .. } if device_id == &info_a.device_id)
+    })
+    .await;
+    assert!(matches!(evt_b, ArmadaEvent::DiscoveryFound { .. }));
+
+    node_a.on_network_changed().await;
+    node_b.on_network_changed().await;
+
+    node_a.shutdown().await;
+    node_b.shutdown().await;
+}

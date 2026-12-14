@@ -1,0 +1,33 @@
+package com.gammagamma.armada.service
+
+import android.net.Uri
+import com.gammagamma.armada.manager.LocalInfo
+import com.gammagamma.armada.manager.PeerSnapshot
+import com.gammagamma.armada.manager.PendingPairInfo
+import com.gammagamma.armada.protocol.BatteryState
+import com.gammagamma.armada.transfer.TransferSnapshot
+import kotlinx.coroutines.flow.StateFlow
+
+data class ArmadaUiState(
+    val serviceRunning: Boolean = false,
+    val localInfo: LocalInfo? = null,
+    val localBattery: BatteryState = BatteryState(),
+    val peers: List<PeerSnapshot> = emptyList(),
+    val pendingPairRequests: List<PendingPairInfo> = emptyList(),
+    val transfers: List<TransferSnapshot> = emptyList(),
+    val lastError: String? = null,
+)
+
+interface ArmadaController {
+    val uiState: StateFlow<ArmadaUiState>
+    fun triggerDiscovery()
+    fun connectByAddress(address: String)
+    fun requestPair(deviceId: String)
+    fun requestPairByAddress(address: String)
+    fun approvePair(deviceId: String)
+    fun rejectPair(deviceId: String)
+    fun unpairDevice(deviceId: String)
+    fun sendFiles(deviceId: String, uris: List<Uri>)
+    fun cancelTransfer(transferId: String)
+    fun clearError()
+}

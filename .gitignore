@@ -1,0 +1,20 @@
+# Rust
+linux/target/
+linux/**/target/
+Cargo.lock
+
+# Android / Gradle
+android/.gradle/
+android/**/build/
+android/local.properties
+android/.idea/
+*.iml
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# Tests / Scratch
+tests/**/__pycache__/
+*.pyc
+.DS_Store

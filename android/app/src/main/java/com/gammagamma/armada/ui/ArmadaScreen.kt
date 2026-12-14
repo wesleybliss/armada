@@ -1,0 +1,841 @@
+package com.gammagamma.armada.ui
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.BatteryChargingFull
+import androidx.compose.material.icons.filled.BatteryFull
+import androidx.compose.material.icons.filled.Cancel
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Computer
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Smartphone
+import androidx.compose.material.icons.filled.Upload
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AssistChipDefaults
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.gammagamma.armada.manager.LocalInfo
+import com.gammagamma.armada.manager.PeerSnapshot
+import com.gammagamma.armada.manager.PendingPairInfo
+import com.gammagamma.armada.protocol.BatteryState
+import com.gammagamma.armada.protocol.ConnectionState
+import com.gammagamma.armada.protocol.DeviceType
+import com.gammagamma.armada.service.ArmadaUiState
+import com.gammagamma.armada.transfer.TransferDirection
+import com.gammagamma.armada.transfer.TransferSnapshot
+import com.gammagamma.armada.transfer.TransferStatus
+import java.util.Locale
+import kotlin.math.max
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ArmadaScreen(
+    state: ArmadaUiState,
+    notificationsGranted: Boolean,
+    batteryOptIgnored: Boolean,
+    onRefresh: () -> Unit,
+    onConnectByAddress: (String) -> Unit,
+    onApprovePair: (String) -> Unit,
+    onRejectPair: (String) -> Unit,
+    onRequestPair: (String) -> Unit,
+    onUnpair: (String) -> Unit,
+    onSendFiles: (String) -> Unit,
+    onCancelTransfer: (String) -> Unit,
+    onClearError: () -> Unit,
+    onRequestNotifications: () -> Unit,
+    onRequestBatteryOpt: () -> Unit,
+    sharedFileCount: Int = 0,
+    onlinePairedPeers: List<PeerSnapshot> = emptyList(),
+    onShareToDevice: (String) -> Unit = {},
+    onDismissShare: () -> Unit = {},
+) {
+    var showConnectDialog by remember { mutableStateOf(false) }
+    var showInfoDialog by remember { mutableStateOf(false) }
+    var unpairTarget by remember { mutableStateOf<PeerSnapshot?>(null) }
+    var hideNotifBanner by remember { mutableStateOf(false) }
+    var hideBatteryBanner by remember { mutableStateOf(false) }
+
+    val snackbarHostState = remember { SnackbarHostState() }
+    val showShareSheet = sharedFileCount > 0
+
+    LaunchedEffect(state.lastError) {
+        val error = state.lastError ?: return@LaunchedEffect
+        val result = snackbarHostState.showSnackbar(
+            message = error,
+            actionLabel = "Dismiss",
+            withDismissAction = true,
+        )
+        if (result == SnackbarResult.ActionPerformed || result == SnackbarResult.Dismissed) {
+            onClearError()
+        }
+    }
+
+    val paired = remember(state.peers) { state.peers.filter { it.paired } }
+    val nearby = remember(state.peers) { state.peers.filter { !it.paired } }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Armada") },
+                actions = {
+                    IconButton(onClick = onRefresh) {
+                        Icon(Icons.Default.Refresh, contentDescription = "Discover devices")
+                    }
+                    IconButton(onClick = { showConnectDialog = true }) {
+                        Icon(Icons.Default.Link, contentDescription = "Connect by IP")
+                    }
+                    IconButton(onClick = { showInfoDialog = true }) {
+                        Icon(Icons.Default.Info, contentDescription = "Device info")
+                    }
+                },
+            )
+        },
+        snackbarHost = {
+            SnackbarHost(snackbarHostState) { data ->
+                Snackbar(
+                    snackbarData = data,
+                    actionOnNewLine = false,
+                )
+            }
+        },
+    ) { padding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            if (!notificationsGranted && !hideNotifBanner) {
+                item(key = "notif_banner") {
+                    BannerCard(
+                        title = "Notifications disabled",
+                        body = "Pairing and transfer alerts need notification permission.",
+                        actionLabel = "Grant Permission",
+                        onAction = onRequestNotifications,
+                        onDismiss = { hideNotifBanner = true },
+                    )
+                }
+            }
+            if (!batteryOptIgnored && !hideBatteryBanner) {
+                item(key = "battery_banner") {
+                    BannerCard(
+                        title = "Battery optimization",
+                        body = "Allow unrestricted background work so Armada stays connected.",
+                        actionLabel = "Allow",
+                        onAction = onRequestBatteryOpt,
+                        onDismiss = { hideBatteryBanner = true },
+                        subtle = true,
+                    )
+                }
+            }
+
+            if (state.pendingPairRequests.isNotEmpty()) {
+                item(key = "pending_header") {
+                    SectionHeader("Pending Pairing")
+                }
+                items(state.pendingPairRequests, key = { "pending-${it.deviceId}" }) { pending ->
+                    PendingPairCard(
+                        pending = pending,
+                        onApprove = { onApprovePair(pending.deviceId) },
+                        onReject = { onRejectPair(pending.deviceId) },
+                    )
+                }
+            }
+
+            item(key = "paired_header") {
+                SectionHeader("Paired Devices")
+            }
+            if (paired.isEmpty()) {
+                item(key = "paired_empty") {
+                    EmptyHint("No paired devices yet")
+                }
+            } else {
+                items(paired, key = { "paired-${it.deviceId}" }) { peer ->
+                    PairedDeviceCard(
+                        peer = peer,
+                        onSendFiles = { onSendFiles(peer.deviceId) },
+                        onUnpair = { unpairTarget = peer },
+                    )
+                }
+            }
+
+            item(key = "nearby_header") {
+                SectionHeader("Nearby Devices")
+            }
+            if (nearby.isEmpty()) {
+                item(key = "nearby_empty") {
+                    EmptyHint("No nearby unpaired devices")
+                }
+            } else {
+                items(nearby, key = { "nearby-${it.deviceId}" }) { peer ->
+                    NearbyDeviceCard(
+                        peer = peer,
+                        onPair = { onRequestPair(peer.deviceId) },
+                    )
+                }
+            }
+
+            item(key = "transfers_header") {
+                SectionHeader("Transfers")
+            }
+            if (state.transfers.isEmpty()) {
+                item(key = "transfers_empty") {
+                    EmptyHint("No transfers yet")
+                }
+            } else {
+                items(state.transfers, key = { "xfer-${it.transferId}" }) { transfer ->
+                    TransferCard(
+                        transfer = transfer,
+                        onCancel = { onCancelTransfer(transfer.transferId) },
+                    )
+                }
+            }
+        }
+    }
+
+    if (showConnectDialog) {
+        ConnectByIpDialog(
+            onDismiss = { showConnectDialog = false },
+            onConnect = { addr ->
+                showConnectDialog = false
+                onConnectByAddress(addr)
+            },
+        )
+    }
+
+    if (showInfoDialog) {
+        DeviceInfoDialog(
+            localInfo = state.localInfo,
+            battery = state.localBattery,
+            onDismiss = { showInfoDialog = false },
+        )
+    }
+
+    unpairTarget?.let { peer ->
+        AlertDialog(
+            onDismissRequest = { unpairTarget = null },
+            title = { Text("Unpair device?") },
+            text = {
+                Text("Remove pairing with ${peer.deviceName}? You can pair again later.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onUnpair(peer.deviceId)
+                        unpairTarget = null
+                    },
+                ) { Text("Unpair") }
+            },
+            dismissButton = {
+                TextButton(onClick = { unpairTarget = null }) { Text("Cancel") }
+            },
+        )
+    }
+
+    if (showShareSheet) {
+        ShareToDeviceSheet(
+            fileCount = sharedFileCount,
+            peers = onlinePairedPeers,
+            onSelect = onShareToDevice,
+            onDismiss = onDismissShare,
+        )
+    }
+}
+
+@Composable
+private fun SectionHeader(title: String) {
+    Text(
+        text = title,
+        style = MaterialTheme.typography.titleMedium,
+        fontWeight = FontWeight.SemiBold,
+        modifier = Modifier.padding(top = 4.dp),
+    )
+}
+
+@Composable
+private fun EmptyHint(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(vertical = 4.dp),
+    )
+}
+
+@Composable
+private fun BannerCard(
+    title: String,
+    body: String,
+    actionLabel: String,
+    onAction: () -> Unit,
+    onDismiss: () -> Unit,
+    subtle: Boolean = false,
+) {
+    val colors = if (subtle) {
+        CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+        )
+    } else {
+        CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+        )
+    }
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = colors,
+        shape = RoundedCornerShape(12.dp),
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(32.dp),
+                ) {
+                    Icon(
+                        Icons.Default.Close,
+                        contentDescription = "Dismiss",
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+            Text(
+                text = body,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(8.dp))
+            Button(onClick = onAction) { Text(actionLabel) }
+        }
+    }
+}
+
+@Composable
+private fun PendingPairCard(
+    pending: PendingPairInfo,
+    onApprove: () -> Unit,
+    onReject: () -> Unit,
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+        ),
+        shape = RoundedCornerShape(12.dp),
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                DeviceTypeIcon(pending.deviceType)
+                Spacer(Modifier.width(8.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = pending.deviceName,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "Incoming pairing request",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.8f),
+                    )
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            Text(
+                text = "Verification code",
+                style = MaterialTheme.typography.labelMedium,
+            )
+            Text(
+                text = pending.verificationCode,
+                style = MaterialTheme.typography.headlineMedium,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(vertical = 4.dp),
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = onApprove, modifier = Modifier.weight(1f)) {
+                    Text("Approve")
+                }
+                OutlinedButton(onClick = onReject, modifier = Modifier.weight(1f)) {
+                    Text("Reject")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PairedDeviceCard(
+    peer: PeerSnapshot,
+    onSendFiles: () -> Unit,
+    onUnpair: () -> Unit,
+) {
+    val online = peer.state == ConnectionState.CONNECTED_AUTHENTICATED
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                DeviceTypeIcon(peer.deviceType)
+                Spacer(Modifier.width(8.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = peer.deviceName,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    peer.battery?.takeIf { it.isPresent }?.let { bat ->
+                        BatteryRow(bat)
+                    }
+                }
+                StatusPill(peer.state)
+            }
+            Spacer(Modifier.height(12.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = onSendFiles,
+                    enabled = online,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.Send,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("Send Files")
+                }
+                OutlinedButton(onClick = onUnpair) {
+                    Text("Unpair")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NearbyDeviceCard(
+    peer: PeerSnapshot,
+    onPair: () -> Unit,
+) {
+    val outgoingPending = peer.pendingPairing?.takeIf { !it.incoming }
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                DeviceTypeIcon(peer.deviceType)
+                Spacer(Modifier.width(8.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = peer.deviceName,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    val addr = peer.discoveredAddrs.firstOrNull()?.toString()
+                        ?: peer.knownAddresses.firstOrNull()?.toString()
+                    if (addr != null) {
+                        Text(
+                            text = addr,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            if (outgoingPending != null) {
+                Text(
+                    text = "Waiting for approval",
+                    style = MaterialTheme.typography.labelMedium,
+                )
+                Text(
+                    text = outgoingPending.verificationCode,
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                )
+            } else {
+                Button(onClick = onPair) { Text("Pair") }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TransferCard(
+    transfer: TransferSnapshot,
+    onCancel: () -> Unit,
+) {
+    val cancellable = transfer.status == TransferStatus.OFFERED ||
+        transfer.status == TransferStatus.IN_PROGRESS
+    val progress = if (transfer.totalBytes > 0L) {
+        (transfer.bytesTransferred.toFloat() / transfer.totalBytes.toFloat()).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+    val summary = when {
+        transfer.items.size == 1 -> transfer.items.first().name
+        else -> "${transfer.items.size} files"
+    }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = if (transfer.direction == TransferDirection.OUTGOING) {
+                        Icons.Default.Upload
+                    } else {
+                        Icons.Default.Download
+                    },
+                    contentDescription = transfer.direction.name,
+                )
+                Spacer(Modifier.width(8.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = summary,
+                        style = MaterialTheme.typography.titleSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = transferStatusLabel(transfer.status),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (cancellable) {
+                    IconButton(onClick = onCancel) {
+                        Icon(Icons.Default.Cancel, contentDescription = "Cancel transfer")
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            LinearProgressIndicator(
+                progress = { progress },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "${formatBytes(transfer.bytesTransferred)} / ${formatBytes(transfer.totalBytes)}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            transfer.error?.let { err ->
+                Text(
+                    text = err,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun StatusPill(state: ConnectionState) {
+    val (label, container, content) = when (state) {
+        ConnectionState.CONNECTED_AUTHENTICATED -> Triple(
+            "Online",
+            MaterialTheme.colorScheme.primaryContainer,
+            MaterialTheme.colorScheme.onPrimaryContainer,
+        )
+        ConnectionState.CONNECTING -> Triple(
+            "Connecting",
+            MaterialTheme.colorScheme.secondaryContainer,
+            MaterialTheme.colorScheme.onSecondaryContainer,
+        )
+        ConnectionState.RECONNECTING -> Triple(
+            "Reconnecting",
+            MaterialTheme.colorScheme.tertiaryContainer,
+            MaterialTheme.colorScheme.onTertiaryContainer,
+        )
+        ConnectionState.DISCONNECTED,
+        ConnectionState.CONNECTED_UNPAIRED,
+        -> Triple(
+            "Offline",
+            MaterialTheme.colorScheme.surfaceVariant,
+            MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+    AssistChip(
+        onClick = {},
+        enabled = false,
+        label = { Text(label, style = MaterialTheme.typography.labelSmall) },
+        colors = AssistChipDefaults.assistChipColors(
+            disabledContainerColor = container,
+            disabledLabelColor = content,
+        ),
+    )
+}
+
+@Composable
+private fun BatteryRow(battery: BatteryState) {
+    val level = battery.level
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Icon(
+            imageVector = if (battery.isCharging) {
+                Icons.Default.BatteryChargingFull
+            } else {
+                Icons.Default.BatteryFull
+            },
+            contentDescription = null,
+            modifier = Modifier.size(16.dp),
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.width(4.dp))
+        Text(
+            text = if (level != null) "$level%" else "Battery",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun DeviceTypeIcon(type: DeviceType) {
+    Icon(
+        imageVector = deviceTypeIcon(type),
+        contentDescription = type.name,
+        modifier = Modifier.size(28.dp),
+    )
+}
+
+private fun deviceTypeIcon(type: DeviceType): ImageVector = when (type) {
+    DeviceType.LINUX -> Icons.Default.Computer
+    DeviceType.ANDROID -> Icons.Default.Smartphone
+}
+
+@Composable
+private fun ConnectByIpDialog(
+    onDismiss: () -> Unit,
+    onConnect: (String) -> Unit,
+) {
+    var address by remember { mutableStateOf("") }
+    val submit = {
+        val trimmed = address.trim()
+        if (trimmed.isNotEmpty()) onConnect(trimmed)
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Connect by IP") },
+        text = {
+            OutlinedTextField(
+                value = address,
+                onValueChange = { address = it },
+                label = { Text("ip:port") },
+                placeholder = { Text("192.168.1.10:51716") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { submit() }),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        },
+        confirmButton = {
+            TextButton(
+                onClick = submit,
+                enabled = address.trim().isNotEmpty(),
+            ) { Text("Connect") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
+}
+
+@Composable
+private fun DeviceInfoDialog(
+    localInfo: LocalInfo?,
+    battery: BatteryState,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("This device") },
+        text = {
+            SelectionContainer {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    InfoRow("Name", localInfo?.deviceName ?: "—")
+                    InfoRow("Device ID", localInfo?.deviceId ?: "—")
+                    InfoRow("TCP port", localInfo?.tcpPort?.toString() ?: "—")
+                    InfoRow("Certificate", localInfo?.certFingerprint ?: "—")
+                    val batText = buildString {
+                        if (battery.isPresent && battery.level != null) {
+                            append("${battery.level}%")
+                            if (battery.isCharging) append(" (charging)")
+                        } else {
+                            append("Unavailable")
+                        }
+                    }
+                    InfoRow("Battery", batText)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Close") }
+        },
+    )
+}
+
+@Composable
+private fun ColumnScope.InfoRow(label: String, value: String) {
+    Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    Text(
+        text = value,
+        style = MaterialTheme.typography.bodyMedium,
+        fontFamily = if (label == "Device ID" || label == "Certificate") FontFamily.Monospace else FontFamily.Default,
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ShareToDeviceSheet(
+    fileCount: Int,
+    peers: List<PeerSnapshot>,
+    onSelect: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 24.dp),
+        ) {
+            Text(
+                text = "Send Shared Files To…",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                text = if (fileCount == 1) "1 file ready to send" else "$fileCount files ready to send",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 4.dp, bottom = 12.dp),
+            )
+            HorizontalDivider()
+            if (peers.isEmpty()) {
+                Text(
+                    text = "No paired online devices available.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.padding(vertical = 20.dp),
+                )
+            } else {
+                peers.forEach { peer ->
+                    TextButton(
+                        onClick = { onSelect(peer.deviceId) },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            DeviceTypeIcon(peer.deviceType)
+                            Spacer(Modifier.width(12.dp))
+                            Text(
+                                text = peer.deviceName,
+                                style = MaterialTheme.typography.titleMedium,
+                                modifier = Modifier.weight(1f),
+                            )
+                            StatusPill(peer.state)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun transferStatusLabel(status: TransferStatus): String = when (status) {
+    TransferStatus.OFFERED -> "Offered"
+    TransferStatus.IN_PROGRESS -> "In progress"
+    TransferStatus.COMPLETED -> "Completed"
+    TransferStatus.CANCELLED -> "Cancelled"
+    TransferStatus.FAILED -> "Failed"
+}
+
+private fun formatBytes(bytes: Long): String {
+    val value = max(0L, bytes).toDouble()
+    if (value < 1024.0) return "${value.toLong()} B"
+    val units = arrayOf("KB", "MB", "GB", "TB")
+    var size = value / 1024.0
+    var unit = 0
+    while (size >= 1024.0 && unit < units.lastIndex) {
+        size /= 1024.0
+        unit++
+    }
+    return String.format(Locale.US, "%.1f %s", size, units[unit])
+}
