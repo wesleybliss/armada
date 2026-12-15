@@ -108,6 +108,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let battery_provider: Arc<dyn BatteryProvider> = upower.clone();
 
     let node = Arc::new(ArmadaNode::start(config, Some(battery_provider.clone())).await?);
+    let event_rx = node.subscribe();
     let local_info = node.local_info().await;
     info!(
         "armada-daemon started: id={} name={} tcp={} udp={:?}",
@@ -135,23 +136,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = conn_cell.set(conn.clone());
     info!("registered session D-Bus service {DBUS_BUS_NAME} at {DBUS_OBJECT_PATH}");
 
-    let notifier = match crate::notify::Notifier::start(
+    spawn_dbus_event_bridge(
         conn.clone(),
         node.clone(),
+        event_rx,
+        notifier_cell.clone(),
+        settings_store,
         sms_state.clone(),
-    )
-    .await
-    {
+    );
+
+    match crate::notify::Notifier::start(conn, node.clone(), sms_state).await {
         Ok(n) => {
-            let _ = notifier_cell.set(n.clone());
-            Some(n)
+            let _ = notifier_cell.set(n);
         }
         Err(e) => {
             warn!("desktop notifications unavailable: {e}");
-            None
         }
-    };
-    spawn_dbus_event_bridge(conn, node.clone(), notifier, settings_store, sms_state);
+    }
 
     #[cfg(unix)]
     {

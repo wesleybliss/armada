@@ -574,11 +574,11 @@ async fn emit_sms_thread_and_convs(
 pub fn spawn_dbus_event_bridge(
     conn: Connection,
     node: Arc<ArmadaNode>,
-    notifier: Option<Notifier>,
+    mut rx: tokio::sync::broadcast::Receiver<ArmadaEvent>,
+    notifier_cell: Arc<OnceCell<Notifier>>,
     settings: Arc<SettingsStore>,
     sms_state: Arc<SmsDaemonState>,
 ) {
-    let mut rx = node.subscribe();
     tokio::spawn(async move {
         let iface_ref = match conn
             .object_server()
@@ -673,7 +673,7 @@ pub fn spawn_dbus_event_bridge(
                             if !settings.get().notify_file_received {
                                 continue;
                             }
-                            if let Some(n) = notifier.as_ref() {
+                            if let Some(n) = notifier_cell.get() {
                                 let files: Vec<PathBuf> = transfer
                                     .items
                                     .iter()
@@ -722,7 +722,7 @@ pub fn spawn_dbus_event_bridge(
                         .find(|p| p.device_id == message.device_id)
                         .map(|p| p.device_name)
                         .unwrap_or_else(|| message.device_id.clone());
-                    if let Some(n) = notifier.as_ref() {
+                    if let Some(n) = notifier_cell.get() {
                         n.message_received(&sender_name, &message.text).await;
                     } else {
                         let preview = message_preview(&message.text);
@@ -759,7 +759,7 @@ pub fn spawn_dbus_event_bridge(
                     }
 
                     if should_notify && settings.get().notify_sms_received {
-                        if let Some(n) = notifier.as_ref() {
+                        if let Some(n) = notifier_cell.get() {
                             n.sms_received(&device_id, &notification, avatar_path.as_deref())
                                 .await;
                         }
@@ -768,7 +768,7 @@ pub fn spawn_dbus_event_bridge(
                 ArmadaEvent::SmsNotificationDismissed {
                     dismissed, ..
                 } => {
-                    if let Some(n) = notifier.as_ref() {
+                    if let Some(n) = notifier_cell.get() {
                         n.close_sms_notification(&dismissed.notification_key).await;
                     }
                 }
