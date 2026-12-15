@@ -33,6 +33,8 @@ import com.gammagamma.armada.protocol.ProtocolConstants
 import com.gammagamma.armada.protocol.TextMessagePayload
 import com.gammagamma.armada.protocol.UnpairPayload
 import com.gammagamma.armada.protocol.isValidMessageText
+import com.gammagamma.armada.store.InMemoryMessageStore
+import com.gammagamma.armada.store.MessageStore
 import com.gammagamma.armada.store.PairedDeviceRecord
 import com.gammagamma.armada.store.PairedDeviceStore
 import com.gammagamma.armada.transfer.DataStreamIo
@@ -267,6 +269,7 @@ class ArmadaManager(
     private val outputSink: FileOutputSink,
     private val mdnsProvider: MdnsDiscoveryProvider = NoopMdnsProvider,
     private val batteryProvider: BatteryProvider = StaticBatteryProvider(),
+    messageStore: MessageStore = InMemoryMessageStore(),
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var identity: DeviceIdentity
@@ -284,8 +287,11 @@ class ArmadaManager(
     private val started = AtomicBoolean(false)
     private val stopped = AtomicBoolean(false)
 
-    private val messagesLock = Any()
-    private val messageHistory = ArrayDeque<MessageRecord>()
+    @Volatile
+    private var currentDeviceName: String = config.deviceName
+
+    private val messagesMutex = Mutex()
+    private var currentMessageStore: MessageStore = messageStore
 
     private val _events = MutableSharedFlow<ArmadaEvent>(extraBufferCapacity = 512)
     val events: SharedFlow<ArmadaEvent> = _events.asSharedFlow()
@@ -318,7 +324,7 @@ class ArmadaManager(
         if (config.enableUdp) {
             val engine = UdpDiscoveryEngine(
                 deviceId = identity.deviceId,
-                deviceName = config.deviceName,
+                deviceName = currentDeviceName,
                 deviceType = config.deviceType,
                 tcpPort = actualTcpPort,
                 udpPort = config.udpPort,
@@ -335,7 +341,7 @@ class ArmadaManager(
 
         mdnsProvider.start(
             deviceId = identity.deviceId,
-            deviceName = config.deviceName,
+            deviceName = currentDeviceName,
             deviceType = config.deviceType,
             tcpPort = actualTcpPort,
             fpPrefix = identity.fpPrefix(),
@@ -379,13 +385,20 @@ class ArmadaManager(
 
     fun localInfo(): LocalInfo = LocalInfo(
         deviceId = identity.deviceId,
-        deviceName = config.deviceName,
+        deviceName = currentDeviceName,
         deviceType = config.deviceType,
         tcpPort = actualTcpPort,
         udpPort = actualUdpPort,
         certFingerprint = identity.certFingerprint,
         spkiFingerprint = identity.spkiFingerprint,
     )
+
+    suspend fun setDeviceName(name: String) {
+        val trimmed = name.trim()
+        require(trimmed.isNotEmpty()) { "device name cannot be empty" }
+        currentDeviceName = trimmed
+        refreshSnapshot()
+    }
 
     suspend fun listPeers(): List<PeerSnapshot> {
         val pairedMap = pairedStore.list().associateBy { it.deviceId }
@@ -412,15 +425,23 @@ class ArmadaManager(
 
     /** Recent text messages (oldest first), optionally filtered by peer device id. */
     suspend fun listMessages(deviceId: String? = null): List<MessageRecord> =
-        messagesSnapshot().let { all -> if (deviceId == null) all else all.filter { it.deviceId == deviceId } }
+        messagesMutex.withLock { currentMessageStore.list(deviceId) }
 
-    private fun messagesSnapshot(): List<MessageRecord> = synchronized(messagesLock) { messageHistory.toList() }
+    private suspend fun messagesSnapshot(): List<MessageRecord> =
+        messagesMutex.withLock { currentMessageStore.list(null) }
 
-    private fun recordMessage(rec: MessageRecord) {
-        synchronized(messagesLock) {
-            messageHistory.addLast(rec)
-            while (messageHistory.size > MAX_MESSAGE_HISTORY) messageHistory.removeFirst()
-        }
+    private suspend fun recordMessage(rec: MessageRecord) {
+        messagesMutex.withLock { currentMessageStore.append(rec) }
+    }
+
+    suspend fun setMessageStore(store: MessageStore) {
+        messagesMutex.withLock { currentMessageStore = store }
+        refreshSnapshot()
+    }
+
+    suspend fun clearMessages() {
+        messagesMutex.withLock { currentMessageStore.clear() }
+        refreshSnapshot()
     }
 
     suspend fun listPendingPairRequests(): List<PendingPairInfo> = peersMutex.withLock {
@@ -507,7 +528,7 @@ class ArmadaManager(
             ControlMessage.PairRequest(
                 PairRequestPayload(
                     deviceId = identity.deviceId,
-                    deviceName = config.deviceName,
+                    deviceName = currentDeviceName,
                     deviceType = config.deviceType,
                     certFingerprint = identity.certFingerprint,
                     verificationCode = sas,
@@ -839,7 +860,7 @@ class ArmadaManager(
             val hello = ControlMessage.Hello(
                 HelloPayload(
                     deviceId = identity.deviceId,
-                    deviceName = config.deviceName,
+                    deviceName = currentDeviceName,
                     deviceType = config.deviceType,
                     protocolVersion = ProtocolConstants.PROTOCOL_VERSION,
                     tcpPort = actualTcpPort,
@@ -1468,8 +1489,6 @@ class ArmadaManager(
         }
     }
 }
-
-private const val MAX_MESSAGE_HISTORY = 200
 
 private data class Tuple4<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 private data class Tuple5<A, B, C, D, E>(val first: A, val second: B, val third: C, val fourth: D, val fifth: E)

@@ -1,11 +1,13 @@
 package com.gammagamma.armada.service
 
 import android.net.Uri
+import com.gammagamma.armada.data.AndroidSettings
 import com.gammagamma.armada.manager.LocalInfo
 import com.gammagamma.armada.manager.MessageRecord
 import com.gammagamma.armada.manager.PeerSnapshot
 import com.gammagamma.armada.manager.PendingPairInfo
 import com.gammagamma.armada.protocol.BatteryState
+import com.gammagamma.armada.store.MessageStorageMode
 import com.gammagamma.armada.transfer.TransferSnapshot
 import kotlinx.coroutines.flow.StateFlow
 
@@ -17,6 +19,7 @@ data class ArmadaUiState(
     val pendingPairRequests: List<PendingPairInfo> = emptyList(),
     val transfers: List<TransferSnapshot> = emptyList(),
     val messages: List<MessageRecord> = emptyList(),
+    val settings: AndroidSettings = AndroidSettings(),
     val lastError: String? = null,
 )
 
@@ -32,6 +35,12 @@ interface ArmadaController {
     fun sendFiles(deviceId: String, uris: List<Uri>)
     fun sendMessage(deviceId: String, text: String)
     fun cancelTransfer(transferId: String)
+    fun updateDeviceName(name: String)
+    fun setMessageStorageMode(mode: MessageStorageMode)
+    fun setNotifyMessages(enabled: Boolean)
+    fun setShowMessagePreview(enabled: Boolean)
+    fun setNotifyTransfers(enabled: Boolean)
+    fun clearMessages()
     fun setUiVisible(visible: Boolean)
     fun clearError()
 }

@@ -9,6 +9,7 @@ import com.gammagamma.armada.manager.ArmadaConfig
 import com.gammagamma.armada.manager.ArmadaEvent
 import com.gammagamma.armada.manager.ArmadaManager
 import com.gammagamma.armada.manager.MessageDirection
+import com.gammagamma.armada.manager.MessageRecord
 import com.gammagamma.armada.protocol.BatteryState
 import com.gammagamma.armada.protocol.BatteryStatusPayload
 import com.gammagamma.armada.protocol.ConnectionState
@@ -29,6 +30,9 @@ import com.gammagamma.armada.protocol.ProtocolException
 import com.gammagamma.armada.protocol.TextMessagePayload
 import com.gammagamma.armada.protocol.isValidMessageText
 import com.gammagamma.armada.store.AtomicFilePairedDeviceStore
+import com.gammagamma.armada.store.InMemoryMessageStore
+import com.gammagamma.armada.store.MessageStore
+import com.gammagamma.armada.store.PERSISTENT_MAX_MESSAGES
 import com.gammagamma.armada.transfer.DirectoryFileOutputSink
 import com.gammagamma.armada.transfer.LocalFileInputSource
 import com.gammagamma.armada.transfer.TransferStatus
@@ -486,6 +490,65 @@ class CoreTests {
 
         sock.close()
         mgrA.shutdown()
+    }
+
+    @Test
+    fun messageStoreBoundsRuntimeSwitchingAndDeviceRename() = runBlocking {
+        val mem1000 = InMemoryMessageStore(PERSISTENT_MAX_MESSAGES)
+        for (i in 0..1004) {
+            mem1000.append(
+                MessageRecord(
+                    id = "m-$i",
+                    deviceId = if (i % 2 == 0) "a" else "b",
+                    direction = MessageDirection.INCOMING,
+                    text = "snippet $i",
+                    timestampMs = 1_700_000_000_000L + i,
+                ),
+            )
+        }
+        val all = mem1000.list()
+        assertEquals(PERSISTENT_MAX_MESSAGES, all.size)
+        assertEquals("m-5", all.first().id)
+        assertEquals("m-1004", all.last().id)
+        assertEquals(500, mem1000.list("a").size)
+
+        // Custom persistent MessageStore backing ArmadaManager
+        val backing = mutableListOf<MessageRecord>()
+        val customStore = object : MessageStore {
+            override suspend fun append(record: MessageRecord) {
+                backing.add(record)
+            }
+            override suspend fun list(deviceId: String?): List<MessageRecord> =
+                if (deviceId == null) backing.toList() else backing.filter { it.deviceId == deviceId }
+            override suspend fun clear() {
+                backing.clear()
+            }
+        }
+        backing.add(MessageRecord("pre-1", "peer-x", MessageDirection.INCOMING, "saved", 100L))
+
+        val mgrA = createManager(tmp.newFolder("cfg_a"), "node-a")
+        val mgrB = createManager(tmp.newFolder("cfg_b"), "node-b")
+        mgrA.start()
+        mgrB.start()
+        val infoB = mgrB.localInfo()
+
+        mgrA.setDeviceName("renamed-a")
+        assertEquals("renamed-a", mgrA.localInfo().deviceName)
+
+        mgrA.setMessageStore(customStore)
+        assertEquals(listOf("pre-1"), mgrA.snapshot.value.messages.map { it.id })
+
+        pairManagers(mgrA, mgrB)
+        val sent = mgrA.sendMessage(infoB.deviceId, "stored in custom store")
+        assertEquals(listOf("pre-1", sent.id), backing.map { it.id })
+        assertEquals(2, mgrA.listMessages().size)
+
+        mgrA.clearMessages()
+        assertTrue(backing.isEmpty())
+        assertTrue(mgrA.snapshot.value.messages.isEmpty())
+
+        mgrA.shutdown()
+        mgrB.shutdown()
     }
 
     @Test

@@ -21,7 +21,11 @@ use crate::discovery::udp::{start_udp_discovery, UdpDiscoveryConfig, UdpDiscover
 use crate::discovery::{DiscoveryEvent, DiscoverySource};
 use crate::error::{ArmadaError, Result};
 use crate::identity::{compute_sas, DeviceIdentity};
-use crate::messages::{validate_message_text, MessageDirection, MessageHistory, MessageRecord};
+use crate::messages::{
+    validate_message_text, MarkdownMessageStore, MessageDirection, MessageHistory, MessageRecord,
+    MessageStorageMode, MessageStore, SqliteMessageStore, EPHEMERAL_MAX_MESSAGES,
+    PERSISTENT_MAX_MESSAGES,
+};
 use crate::network::{start_network_monitor, NetworkMonitorHandle};
 use crate::protocol::{
     now_ms, read_control_message, write_control_message, BatteryState, BatteryStatusPayload,
@@ -68,10 +72,13 @@ pub struct ArmadaConfig {
     pub base_backoff: Duration,
     pub max_backoff: Duration,
     pub transfer_idle_timeout: Duration,
+    pub message_storage: MessageStorageMode,
+    pub markdown_dir: PathBuf,
 }
 
 impl ArmadaConfig {
     pub fn with_dirs(device_name: impl Into<String>, data_dir: PathBuf, download_dir: PathBuf) -> Self {
+        let markdown_dir = data_dir.join("messages");
         Self {
             device_name: device_name.into(),
             device_type: DeviceType::Linux,
@@ -88,6 +95,8 @@ impl ArmadaConfig {
             base_backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(30),
             transfer_idle_timeout: Duration::from_secs(20),
+            message_storage: MessageStorageMode::Ephemeral,
+            markdown_dir,
         }
     }
 }
@@ -192,6 +201,7 @@ pub enum ArmadaEvent {
     MessageSent {
         message: MessageRecord,
     },
+    MessagesChanged,
     SecurityError {
         device_id: Option<String>,
         addr: Option<SocketAddr>,
@@ -265,7 +275,7 @@ struct NodeInner {
     store: Arc<dyn PairedDeviceStore>,
     battery_provider: Arc<dyn BatteryProvider>,
     transfers: Arc<TransferRegistry>,
-    messages: Mutex<MessageHistory>,
+    messages: Mutex<Box<dyn MessageStore>>,
     peers: RwLock<HashMap<String, PeerRuntime>>,
     reconnect_active: Mutex<HashSet<String>>,
     next_conn_id: AtomicU64,
@@ -346,6 +356,9 @@ impl ArmadaNode {
             None
         };
 
+        let initial_messages =
+            open_message_store(config.message_storage, &config.data_dir, &config.markdown_dir, Vec::new())?;
+
         let inner = Arc::new(NodeInner {
             config: RwLock::new(config.clone()),
             tcp_port,
@@ -355,7 +368,7 @@ impl ArmadaNode {
             store,
             battery_provider: battery_provider.clone(),
             transfers: Arc::new(TransferRegistry::new()),
-            messages: Mutex::new(MessageHistory::default()),
+            messages: Mutex::new(initial_messages),
             peers: RwLock::new(initial_peers),
             reconnect_active: Mutex::new(HashSet::new()),
             next_conn_id: AtomicU64::new(1),
@@ -484,6 +497,49 @@ impl ArmadaNode {
     pub async fn set_download_dir(&self, dir: PathBuf) -> Result<()> {
         std::fs::create_dir_all(&dir)?;
         self.inner.config.write().await.download_dir = dir;
+        Ok(())
+    }
+
+    pub async fn set_device_name(&self, name: String) -> Result<()> {
+        let trimmed = name.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(ArmadaError::InvalidState(
+                "device name cannot be empty".into(),
+            ));
+        }
+        self.inner.config.write().await.device_name = trimmed;
+        Ok(())
+    }
+
+    pub async fn set_message_storage(
+        &self,
+        mode: MessageStorageMode,
+        markdown_dir: Option<PathBuf>,
+    ) -> Result<()> {
+        let (data_dir, resolved_md_dir) = {
+            let mut cfg = self.inner.config.write().await;
+            cfg.message_storage = mode;
+            if let Some(dir) = markdown_dir {
+                cfg.markdown_dir = dir;
+            }
+            (cfg.data_dir.clone(), cfg.markdown_dir.clone())
+        };
+        {
+            let mut guard = self.inner.messages.lock().await;
+            let carry = if mode == MessageStorageMode::Ephemeral {
+                guard.list(None)
+            } else {
+                Vec::new()
+            };
+            *guard = open_message_store(mode, &data_dir, &resolved_md_dir, carry)?;
+        }
+        self.inner.emit(ArmadaEvent::MessagesChanged);
+        Ok(())
+    }
+
+    pub async fn clear_messages(&self) -> Result<()> {
+        self.inner.messages.lock().await.clear()?;
+        self.inner.emit(ArmadaEvent::MessagesChanged);
         Ok(())
     }
 
@@ -1353,6 +1409,12 @@ impl NodeInner {
                     warn!("dropping invalid text_message from {peer_id}: {e}");
                     return true;
                 }
+                let peer_name = self
+                    .peers
+                    .read()
+                    .await
+                    .get(peer_id)
+                    .map(|p| p.device_name.clone());
                 let record = MessageRecord {
                     id: m.message_id,
                     device_id: peer_id.to_string(),
@@ -1360,7 +1422,14 @@ impl NodeInner {
                     text: m.text,
                     timestamp_ms: now_ms(),
                 };
-                self.messages.lock().await.push(record.clone());
+                if let Err(e) = self
+                    .messages
+                    .lock()
+                    .await
+                    .append(record.clone(), peer_name.as_deref())
+                {
+                    warn!("failed to persist incoming message: {e}");
+                }
                 self.emit(ArmadaEvent::MessageReceived { message: record });
             }
             ControlMessage::FileOffer(offer) => {
@@ -2025,7 +2094,7 @@ impl NodeInner {
         if !self.store.is_paired(device_id) {
             return Err(ArmadaError::NotPaired(device_id.into()));
         }
-        let outbound_tx = {
+        let (outbound_tx, peer_name) = {
             let peers = self.peers.read().await;
             let p = peers
                 .get(device_id)
@@ -2033,11 +2102,13 @@ impl NodeInner {
             if p.state != ConnectionState::ConnectedAuthenticated {
                 return Err(ArmadaError::NotConnected(device_id.into()));
             }
-            p.active_conn
+            let tx = p
+                .active_conn
                 .as_ref()
                 .ok_or_else(|| ArmadaError::NotConnected(device_id.into()))?
                 .outbound_tx
-                .clone()
+                .clone();
+            (tx, p.device_name.clone())
         };
         let record = MessageRecord {
             id: Uuid::new_v4().to_string(),
@@ -2053,7 +2124,14 @@ impl NodeInner {
             }))
             .await
             .map_err(|_| ArmadaError::NotConnected(device_id.into()))?;
-        self.messages.lock().await.push(record.clone());
+        if let Err(e) = self
+            .messages
+            .lock()
+            .await
+            .append(record.clone(), Some(peer_name.as_str()))
+        {
+            warn!("failed to persist outgoing message: {e}");
+        }
         self.emit(ArmadaEvent::MessageSent {
             message: record.clone(),
         });
@@ -2169,5 +2247,27 @@ impl NodeInner {
 
             this.reconnect_active.lock().await.remove(&device_id);
         });
+    }
+}
+
+fn open_message_store(
+    mode: MessageStorageMode,
+    data_dir: &std::path::Path,
+    markdown_dir: &std::path::Path,
+    ephemeral_carry: Vec<MessageRecord>,
+) -> Result<Box<dyn MessageStore>> {
+    match mode {
+        MessageStorageMode::Ephemeral => Ok(Box::new(MessageHistory::with_initial(
+            EPHEMERAL_MAX_MESSAGES,
+            ephemeral_carry,
+        ))),
+        MessageStorageMode::Database => Ok(Box::new(SqliteMessageStore::open(
+            &data_dir.join("messages.db"),
+            PERSISTENT_MAX_MESSAGES,
+        )?)),
+        MessageStorageMode::Markdown => Ok(Box::new(MarkdownMessageStore::open(
+            markdown_dir,
+            PERSISTENT_MAX_MESSAGES,
+        )?)),
     }
 }

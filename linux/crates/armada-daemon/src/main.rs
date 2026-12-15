@@ -1,5 +1,6 @@
 mod dbus_api;
 mod notify;
+mod settings;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -12,6 +13,7 @@ use tracing_subscriber::EnvFilter;
 use zbus::connection::Builder as ConnectionBuilder;
 
 use crate::dbus_api::{spawn_dbus_event_bridge, DaemonDbus, DBUS_BUS_NAME, DBUS_OBJECT_PATH};
+use crate::settings::SettingsStore;
 
 #[derive(Debug, Parser)]
 #[command(name = "armada-daemon", about = "Armada Linux background connectivity daemon")]
@@ -77,12 +79,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .unwrap_or_else(|| PathBuf::from("."))
             .join("armada")
     });
-    let download_dir = args.download_dir.unwrap_or_else(|| {
-        dirs::download_dir()
-            .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
-            .unwrap_or_else(|| data_dir.join("downloads"))
-    });
-    let device_name = args.name.unwrap_or_else(default_device_name);
+    let default_dl = dirs::download_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
+        .unwrap_or_else(|| data_dir.join("downloads"));
+    let settings_store = Arc::new(SettingsStore::load_or_default(
+        &data_dir,
+        default_device_name(),
+        default_dl,
+    )?);
+    let saved_settings = settings_store.get();
+
+    let download_dir = args.download_dir.unwrap_or(saved_settings.download_dir);
+    let device_name = args.name.unwrap_or(saved_settings.device_name);
 
     let mut config = ArmadaConfig::with_dirs(device_name, data_dir, download_dir);
     config.tcp_port = args.port;
@@ -90,6 +98,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     config.enable_mdns = !args.no_mdns;
     config.enable_udp = !args.no_udp;
     config.enable_netlink = true;
+    config.message_storage = saved_settings.message_storage;
+    config.markdown_dir = saved_settings.markdown_dir;
 
     let upower = Arc::new(UPowerBatteryProvider::start());
     let battery_provider: Arc<dyn BatteryProvider> = upower.clone();
@@ -101,7 +111,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         local_info.device_id, local_info.device_name, local_info.tcp_port, local_info.udp_port
     );
 
-    let dbus_service = DaemonDbus::new(node.clone(), battery_provider);
+    let dbus_service = DaemonDbus::new(node.clone(), battery_provider, settings_store.clone());
     let conn = ConnectionBuilder::session()?
         .name(DBUS_BUS_NAME)?
         .serve_at(DBUS_OBJECT_PATH, dbus_service)?
@@ -116,7 +126,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             None
         }
     };
-    spawn_dbus_event_bridge(conn, node.clone(), notifier);
+    spawn_dbus_event_bridge(conn, node.clone(), notifier, settings_store);
 
     #[cfg(unix)]
     {

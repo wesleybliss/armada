@@ -20,7 +20,8 @@ use armada_core::protocol::{
 };
 use armada_core::tls::{peer_cert_fingerprint, ArmadaTlsContext};
 use armada_core::{
-    ArmadaConfig, ArmadaEvent, ArmadaNode, MessageDirection, StaticBatteryProvider, TransferStatus,
+    ArmadaConfig, ArmadaEvent, ArmadaNode, MessageDirection, MessageStorageMode,
+    StaticBatteryProvider, TransferStatus,
 };
 
 fn test_config(name: &str, dir: &Path) -> ArmadaConfig {
@@ -1203,4 +1204,74 @@ async fn invalid_incoming_text_message_is_dropped_without_closing_connection() {
 
     drop(ctrl);
     node_a.shutdown().await;
+}
+
+#[tokio::test]
+async fn message_storage_modes_persist_across_restart_and_clear() {
+    let dir_a = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+    let md_dir = dir_a.path().join("custom_md");
+
+    let mut cfg_a = test_config("node-a", dir_a.path());
+    cfg_a.message_storage = MessageStorageMode::Database;
+    cfg_a.markdown_dir = md_dir.clone();
+
+    let node_a = ArmadaNode::start(cfg_a.clone(), None).await.unwrap();
+    let node_b = ArmadaNode::start(test_config("node-b", dir_b.path()), None)
+        .await
+        .unwrap();
+    let info_b = node_b.local_info().await;
+
+    pair_nodes(&node_a, &node_b).await;
+
+    let sent_db = node_a
+        .send_message(&info_b.device_id, "persisted in sqlite")
+        .await
+        .unwrap();
+    node_a.shutdown().await;
+
+    // Restart node_a with Database mode and confirm history survived
+    let node_a2 = ArmadaNode::start(cfg_a.clone(), None).await.unwrap();
+    let loaded_db = node_a2.list_messages(None).await;
+    assert_eq!(loaded_db.len(), 1);
+    assert_eq!(loaded_db[0].id, sent_db.id);
+    assert_eq!(loaded_db[0].text, "persisted in sqlite");
+
+    // Reconnect node_b so node_a2 can send under Markdown mode
+    let mut rx_a2 = node_a2.subscribe();
+    wait_for_event(&mut rx_a2, Duration::from_secs(5), |e| {
+        matches!(
+            e,
+            ArmadaEvent::PeerStateChanged { device_id, state: ConnectionState::ConnectedAuthenticated }
+            if device_id == &info_b.device_id
+        )
+    })
+    .await;
+
+    // Switch at runtime to Markdown and confirm .md file created & survives restart
+    node_a2
+        .set_message_storage(MessageStorageMode::Markdown, Some(md_dir.clone()))
+        .await
+        .unwrap();
+    assert!(node_a2.list_messages(None).await.is_empty());
+
+    let sent_md = node_a2
+        .send_message(&info_b.device_id, "persisted in markdown")
+        .await
+        .unwrap();
+    node_a2.shutdown().await;
+
+    let mut cfg_a_md = cfg_a;
+    cfg_a_md.message_storage = MessageStorageMode::Markdown;
+    let node_a3 = ArmadaNode::start(cfg_a_md, None).await.unwrap();
+    let loaded_md = node_a3.list_messages(None).await;
+    assert_eq!(loaded_md.len(), 1);
+    assert_eq!(loaded_md[0].id, sent_md.id);
+    assert_eq!(loaded_md[0].text, "persisted in markdown");
+
+    node_a3.clear_messages().await.unwrap();
+    assert!(node_a3.list_messages(None).await.is_empty());
+
+    node_a3.shutdown().await;
+    node_b.shutdown().await;
 }

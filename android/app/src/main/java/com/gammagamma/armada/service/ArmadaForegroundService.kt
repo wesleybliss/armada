@@ -22,8 +22,13 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.gammagamma.armada.MainActivity
 import com.gammagamma.armada.R
+import com.gammagamma.armada.data.AndroidSettings
+import com.gammagamma.armada.data.ArmadaMessageDatabase
 import com.gammagamma.armada.data.DataStoreIdentityStore
 import com.gammagamma.armada.data.DataStorePairedDeviceStore
+import com.gammagamma.armada.data.RoomMessageStore
+import com.gammagamma.armada.data.SettingsRepository
+import com.gammagamma.armada.data.defaultAndroidDeviceName
 import com.gammagamma.armada.manager.ArmadaConfig
 import com.gammagamma.armada.manager.ArmadaEvent
 import com.gammagamma.armada.manager.ArmadaManager
@@ -33,6 +38,9 @@ import com.gammagamma.armada.platform.NsdMdnsProvider
 import com.gammagamma.armada.protocol.ConnectionState
 import com.gammagamma.armada.protocol.DeviceType
 import com.gammagamma.armada.protocol.HostPort
+import com.gammagamma.armada.store.EPHEMERAL_MAX_MESSAGES
+import com.gammagamma.armada.store.InMemoryMessageStore
+import com.gammagamma.armada.store.MessageStorageMode
 import com.gammagamma.armada.transfer.DirectoryFileOutputSink
 import com.gammagamma.armada.transfer.FileInputSource
 import com.gammagamma.armada.transfer.FileOutputSink
@@ -60,6 +68,8 @@ class ArmadaForegroundService : Service(), ArmadaController {
     private lateinit var batteryProvider: AndroidBatteryProvider
     private lateinit var networkMonitor: AndroidNetworkMonitor
     private lateinit var nm: NotificationManager
+    private lateinit var settingsRepo: SettingsRepository
+    private var messageDb: ArmadaMessageDatabase? = null
 
     private val _uiState = MutableStateFlow(ArmadaUiState())
     override val uiState: StateFlow<ArmadaUiState> = _uiState.asStateFlow()
@@ -69,6 +79,13 @@ class ArmadaForegroundService : Service(), ArmadaController {
 
     @Volatile
     private var uiVisible = false
+
+    @Volatile
+    private var latestSettings = AndroidSettings()
+
+    @Synchronized
+    private fun getOrCreateDb(): ArmadaMessageDatabase =
+        messageDb ?: ArmadaMessageDatabase.open(applicationContext).also { messageDb = it }
 
     inner class LocalBinder : Binder() {
         fun controller(): ArmadaController = this@ArmadaForegroundService
@@ -88,7 +105,9 @@ class ArmadaForegroundService : Service(), ArmadaController {
         val nsdProvider = NsdMdnsProvider(applicationContext)
         val outputSink = AndroidDownloadsOutputSink(applicationContext)
 
-        val deviceName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android Device"
+        val deviceName = defaultAndroidDeviceName()
+        settingsRepo = SettingsRepository(applicationContext, deviceName)
+        latestSettings = AndroidSettings(deviceName = deviceName)
         manager = ArmadaManager(
             config = ArmadaConfig(
                 deviceName = deviceName,
@@ -109,6 +128,14 @@ class ArmadaForegroundService : Service(), ArmadaController {
 
         scope.launch {
             runCatching {
+                val initial = settingsRepo.current()
+                latestSettings = initial
+                if (initial.deviceName != deviceName) {
+                    manager.setDeviceName(initial.deviceName)
+                }
+                if (initial.messageStorage == MessageStorageMode.DATABASE) {
+                    manager.setMessageStore(RoomMessageStore(getOrCreateDb().messageDao()))
+                }
                 manager.start()
                 managerStarted = true
                 networkMonitor.start()
@@ -122,7 +149,8 @@ class ArmadaForegroundService : Service(), ArmadaController {
         }
 
         scope.launch {
-            combine(manager.snapshot, batteryProvider.state) { snap, bat ->
+            combine(manager.snapshot, batteryProvider.state, settingsRepo.settingsFlow) { snap, bat, settings ->
+                latestSettings = settings
                 val prevErr = _uiState.value.lastError
                 ArmadaUiState(
                     serviceRunning = managerStarted,
@@ -132,6 +160,7 @@ class ArmadaForegroundService : Service(), ArmadaController {
                     pendingPairRequests = snap.pendingPairRequests,
                     transfers = snap.transfers,
                     messages = snap.messages,
+                    settings = settings,
                     lastError = prevErr,
                 )
             }.collect { updated ->
@@ -173,6 +202,7 @@ class ArmadaForegroundService : Service(), ArmadaController {
             if (managerStarted) {
                 runCatching { manager.shutdown() }
             }
+            runCatching { messageDb?.close() }
             scope.cancel()
         }
         super.onDestroy()
@@ -259,6 +289,71 @@ class ArmadaForegroundService : Service(), ArmadaController {
         }
     }
 
+    override fun updateDeviceName(name: String) {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) {
+            setError("Device name cannot be empty")
+            return
+        }
+        scope.launch {
+            runCatching {
+                manager.setDeviceName(trimmed)
+                settingsRepo.update { it.copy(deviceName = trimmed) }
+            }.onFailure { setError(it.message ?: "Failed to update device name") }
+        }
+    }
+
+    override fun setMessageStorageMode(mode: MessageStorageMode) {
+        scope.launch {
+            runCatching {
+                val curMode = latestSettings.messageStorage
+                if (curMode != mode) {
+                    val newStore = when (mode) {
+                        MessageStorageMode.DATABASE -> RoomMessageStore(getOrCreateDb().messageDao())
+                        MessageStorageMode.EPHEMERAL -> {
+                            val carry = manager.listMessages().takeLast(EPHEMERAL_MAX_MESSAGES)
+                            InMemoryMessageStore(EPHEMERAL_MAX_MESSAGES, initial = carry)
+                        }
+                    }
+                    manager.setMessageStore(newStore)
+                }
+                settingsRepo.update { it.copy(messageStorage = mode) }
+            }.onFailure { setError(it.message ?: "Failed to update message storage") }
+        }
+    }
+
+    override fun setNotifyMessages(enabled: Boolean) {
+        scope.launch {
+            runCatching {
+                settingsRepo.update { it.copy(notifyMessages = enabled) }
+            }.onFailure { setError(it.message ?: "Failed to update settings") }
+        }
+    }
+
+    override fun setShowMessagePreview(enabled: Boolean) {
+        scope.launch {
+            runCatching {
+                settingsRepo.update { it.copy(showMessagePreview = enabled) }
+            }.onFailure { setError(it.message ?: "Failed to update settings") }
+        }
+    }
+
+    override fun setNotifyTransfers(enabled: Boolean) {
+        scope.launch {
+            runCatching {
+                settingsRepo.update { it.copy(notifyTransfers = enabled) }
+            }.onFailure { setError(it.message ?: "Failed to update settings") }
+        }
+    }
+
+    override fun clearMessages() {
+        scope.launch {
+            runCatching {
+                manager.clearMessages()
+            }.onFailure { setError(it.message ?: "Failed to clear messages") }
+        }
+    }
+
     override fun setUiVisible(visible: Boolean) {
         uiVisible = visible
     }
@@ -295,7 +390,7 @@ class ArmadaForegroundService : Service(), ArmadaController {
                 nm.cancel(transferNotifId(evt.transfer.transferId))
             }
             is ArmadaEvent.MessageReceived -> {
-                if (!uiVisible) {
+                if (!uiVisible && latestSettings.notifyMessages) {
                     showMessageNotification(evt)
                 }
             }
@@ -416,7 +511,7 @@ class ArmadaForegroundService : Service(), ArmadaController {
     }
 
     private fun showTransferProgressNotification(evt: ArmadaEvent.TransferProgress) {
-        if (!canPostNotifications()) return
+        if (!canPostNotifications() || !latestSettings.notifyTransfers) return
         val t = evt.transfer
         val max = t.totalBytes.coerceAtLeast(1L)
         val pct = ((t.bytesTransferred * 100L) / max).toInt().coerceIn(0, 100)
@@ -431,7 +526,7 @@ class ArmadaForegroundService : Service(), ArmadaController {
     }
 
     private fun showTransferDoneNotification(transferId: String, msg: String) {
-        if (!canPostNotifications()) return
+        if (!canPostNotifications() || !latestSettings.notifyTransfers) return
         val notif = NotificationCompat.Builder(this, CHANNEL_TRANSFERS)
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
             .setContentTitle("Armada")
@@ -442,7 +537,7 @@ class ArmadaForegroundService : Service(), ArmadaController {
     }
 
     private fun showMessageNotification(evt: ArmadaEvent.MessageReceived) {
-        if (!canPostNotifications()) return
+        if (!canPostNotifications() || !latestSettings.notifyMessages) return
         val msg = evt.message
         val senderName = _uiState.value.peers
             .firstOrNull { it.deviceId == msg.deviceId }
@@ -457,15 +552,18 @@ class ArmadaForegroundService : Service(), ArmadaController {
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val notif = NotificationCompat.Builder(this, CHANNEL_MESSAGES)
+        val previewAllowed = latestSettings.showMessagePreview
+        val bodyText = if (previewAllowed) msg.text else "New message received"
+        val builder = NotificationCompat.Builder(this, CHANNEL_MESSAGES)
             .setSmallIcon(R.drawable.ic_stat_armada)
             .setContentTitle(senderName)
-            .setContentText(msg.text)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(msg.text))
+            .setContentText(bodyText)
             .setAutoCancel(true)
             .setContentIntent(openIntent)
-            .build()
-        runCatching { nm.notify(messageNotifId(msg.id), notif) }
+        if (previewAllowed) {
+            builder.setStyle(NotificationCompat.BigTextStyle().bigText(msg.text))
+        }
+        runCatching { nm.notify(messageNotifId(msg.id), builder.build()) }
     }
 
     private fun canPostNotifications(): Boolean {

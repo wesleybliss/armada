@@ -3,6 +3,7 @@ package com.gammagamma.armada.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -38,6 +39,7 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material.icons.filled.Sms
 import androidx.compose.material.icons.filled.Upload
@@ -93,6 +95,7 @@ import com.gammagamma.armada.protocol.ConnectionState
 import com.gammagamma.armada.protocol.DeviceType
 import com.gammagamma.armada.protocol.ProtocolConstants
 import com.gammagamma.armada.service.ArmadaUiState
+import com.gammagamma.armada.store.MessageStorageMode
 import com.gammagamma.armada.transfer.TransferDirection
 import com.gammagamma.armada.transfer.TransferSnapshot
 import com.gammagamma.armada.transfer.TransferStatus
@@ -101,6 +104,12 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.max
+
+private enum class ScreenRoute {
+    HOME,
+    SETTINGS,
+    SETTINGS_MESSAGES,
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -129,13 +138,28 @@ fun ArmadaScreen(
     onDismissShare: () -> Unit = {},
     onShareTextToDevice: (String) -> Unit = {},
     onDismissSharedText: () -> Unit = {},
+    onUpdateDeviceName: (String) -> Unit = {},
+    onSetMessageStorageMode: (MessageStorageMode) -> Unit = {},
+    onSetNotifyMessages: (Boolean) -> Unit = {},
+    onSetShowMessagePreview: (Boolean) -> Unit = {},
+    onSetNotifyTransfers: (Boolean) -> Unit = {},
+    onClearMessages: () -> Unit = {},
 ) {
+    var route by remember { mutableStateOf(ScreenRoute.HOME) }
     var showConnectDialog by remember { mutableStateOf(false) }
     var showInfoDialog by remember { mutableStateOf(false) }
     var unpairTarget by remember { mutableStateOf<PeerSnapshot?>(null) }
     var messagesDeviceId by remember { mutableStateOf<String?>(null) }
     var hideNotifBanner by remember { mutableStateOf(false) }
     var hideBatteryBanner by remember { mutableStateOf(false) }
+
+    BackHandler(enabled = route != ScreenRoute.HOME) {
+        route = when (route) {
+            ScreenRoute.SETTINGS_MESSAGES -> ScreenRoute.SETTINGS
+            ScreenRoute.SETTINGS -> ScreenRoute.HOME
+            ScreenRoute.HOME -> ScreenRoute.HOME
+        }
+    }
 
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
@@ -156,6 +180,7 @@ fun ArmadaScreen(
 
     LaunchedEffect(initialMessagesDeviceId) {
         if (initialMessagesDeviceId != null) {
+            route = ScreenRoute.HOME
             messagesDeviceId = initialMessagesDeviceId
             onConsumeInitialMessagesDeviceId()
         }
@@ -171,6 +196,37 @@ fun ArmadaScreen(
         if (result == SnackbarResult.ActionPerformed || result == SnackbarResult.Dismissed) {
             onClearError()
         }
+    }
+
+    when (route) {
+        ScreenRoute.SETTINGS -> {
+            SettingsScreen(
+                state = state,
+                notificationsGranted = notificationsGranted,
+                batteryOptIgnored = batteryOptIgnored,
+                snackbarHostState = snackbarHostState,
+                onBack = { route = ScreenRoute.HOME },
+                onOpenMessagesSettings = { route = ScreenRoute.SETTINGS_MESSAGES },
+                onUpdateDeviceName = onUpdateDeviceName,
+                onSetNotifyTransfers = onSetNotifyTransfers,
+                onRequestNotifications = onRequestNotifications,
+                onRequestBatteryOpt = onRequestBatteryOpt,
+            )
+            return
+        }
+        ScreenRoute.SETTINGS_MESSAGES -> {
+            MessagesSettingsScreen(
+                state = state,
+                snackbarHostState = snackbarHostState,
+                onBack = { route = ScreenRoute.SETTINGS },
+                onSelectStorageMode = onSetMessageStorageMode,
+                onClearMessages = onClearMessages,
+                onSetNotifyMessages = onSetNotifyMessages,
+                onSetShowMessagePreview = onSetShowMessagePreview,
+            )
+            return
+        }
+        ScreenRoute.HOME -> Unit
     }
 
     val paired = remember(state.peers) { state.peers.filter { it.paired } }
@@ -190,6 +246,9 @@ fun ArmadaScreen(
                     }
                     IconButton(onClick = { showInfoDialog = true }) {
                         Icon(Icons.Default.Info, contentDescription = "Device info")
+                    }
+                    IconButton(onClick = { route = ScreenRoute.SETTINGS }) {
+                        Icon(Icons.Default.Settings, contentDescription = "Settings")
                     }
                 },
             )

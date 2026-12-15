@@ -129,6 +129,12 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     onDismissSharedText = { pendingShareText = null },
+                    onUpdateDeviceName = { name -> controller?.updateDeviceName(name) },
+                    onSetMessageStorageMode = { mode -> controller?.setMessageStorageMode(mode) },
+                    onSetNotifyMessages = { enabled -> controller?.setNotifyMessages(enabled) },
+                    onSetShowMessagePreview = { enabled -> controller?.setShowMessagePreview(enabled) },
+                    onSetNotifyTransfers = { enabled -> controller?.setNotifyTransfers(enabled) },
+                    onClearMessages = { controller?.clearMessages() },
                 )
             }
         }

@@ -35,6 +35,9 @@ pub enum ArmadaError {
     #[error("Transfer error: {0}")]
     Transfer(String),
 
+    #[error("Storage error: {0}")]
+    Storage(String),
+
     #[error("Transfer cancelled")]
     Cancelled,
 }

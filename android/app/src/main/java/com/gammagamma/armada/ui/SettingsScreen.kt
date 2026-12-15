@@ -1,0 +1,445 @@
+package com.gammagamma.armada.ui
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.BatterySaver
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.Smartphone
+import androidx.compose.material.icons.filled.Sms
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.unit.dp
+import com.gammagamma.armada.service.ArmadaUiState
+import com.gammagamma.armada.store.EPHEMERAL_MAX_MESSAGES
+import com.gammagamma.armada.store.MessageStorageMode
+import com.gammagamma.armada.store.PERSISTENT_MAX_MESSAGES
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SettingsScreen(
+    state: ArmadaUiState,
+    notificationsGranted: Boolean,
+    batteryOptIgnored: Boolean,
+    snackbarHostState: SnackbarHostState,
+    onBack: () -> Unit,
+    onOpenMessagesSettings: () -> Unit,
+    onUpdateDeviceName: (String) -> Unit,
+    onSetNotifyTransfers: (Boolean) -> Unit,
+    onRequestNotifications: () -> Unit,
+    onRequestBatteryOpt: () -> Unit,
+) {
+    var showRenameDialog by remember { mutableStateOf(false) }
+
+    val storageSummary = when (state.settings.messageStorage) {
+        MessageStorageMode.EPHEMERAL -> "Storage: Ephemeral"
+        MessageStorageMode.DATABASE -> "Storage: Database"
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Settings") },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                },
+            )
+        },
+        snackbarHost = { SnackbarHost(snackbarHostState) },
+    ) { padding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding),
+            contentPadding = PaddingValues(vertical = 8.dp),
+        ) {
+            item(key = "sec_device") {
+                SettingsSectionHeader("Device")
+            }
+            item(key = "device_name") {
+                ListItem(
+                    leadingContent = {
+                        Icon(Icons.Default.Smartphone, contentDescription = null)
+                    },
+                    headlineContent = { Text("Device Name") },
+                    supportingContent = { Text(state.settings.deviceName) },
+                    modifier = Modifier.clickable { showRenameDialog = true },
+                )
+            }
+
+            item(key = "div_1") { HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp)) }
+
+            item(key = "sec_categories") {
+                SettingsSectionHeader("Features")
+            }
+            item(key = "messages_subpage") {
+                ListItem(
+                    leadingContent = {
+                        Icon(Icons.Default.Sms, contentDescription = null)
+                    },
+                    headlineContent = { Text("Messages") },
+                    supportingContent = { Text(storageSummary) },
+                    trailingContent = {
+                        Icon(
+                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = null,
+                        )
+                    },
+                    modifier = Modifier.clickable(onClick = onOpenMessagesSettings),
+                )
+            }
+
+            item(key = "div_2") { HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp)) }
+
+            item(key = "sec_transfers") {
+                SettingsSectionHeader("Transfers & Notifications")
+            }
+            item(key = "transfer_notifs") {
+                ListItem(
+                    leadingContent = {
+                        Icon(Icons.Default.Notifications, contentDescription = null)
+                    },
+                    headlineContent = { Text("Transfer Notifications") },
+                    supportingContent = { Text("Show progress and completion alerts") },
+                    trailingContent = {
+                        Switch(
+                            checked = state.settings.notifyTransfers,
+                            onCheckedChange = onSetNotifyTransfers,
+                        )
+                    },
+                )
+            }
+            item(key = "download_location") {
+                ListItem(
+                    leadingContent = {
+                        Icon(Icons.Default.Folder, contentDescription = null)
+                    },
+                    headlineContent = { Text("Download Location") },
+                    supportingContent = { Text("Downloads/Armada") },
+                )
+            }
+
+            item(key = "div_3") { HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp)) }
+
+            item(key = "sec_system") {
+                SettingsSectionHeader("System")
+            }
+            item(key = "sys_notif_perm") {
+                ListItem(
+                    leadingContent = {
+                        Icon(Icons.Default.Notifications, contentDescription = null)
+                    },
+                    headlineContent = { Text("Notification Permission") },
+                    supportingContent = {
+                        Text(if (notificationsGranted) "Granted" else "Tap to grant notification access")
+                    },
+                    modifier = if (!notificationsGranted) {
+                        Modifier.clickable(onClick = onRequestNotifications)
+                    } else {
+                        Modifier
+                    },
+                )
+            }
+            item(key = "sys_battery_opt") {
+                ListItem(
+                    leadingContent = {
+                        Icon(Icons.Default.BatterySaver, contentDescription = null)
+                    },
+                    headlineContent = { Text("Battery Optimization") },
+                    supportingContent = {
+                        Text(
+                            if (batteryOptIgnored) {
+                                "Unrestricted background activity allowed"
+                            } else {
+                                "Optimized (tap to allow unrestricted)"
+                            },
+                        )
+                    },
+                    modifier = if (!batteryOptIgnored) {
+                        Modifier.clickable(onClick = onRequestBatteryOpt)
+                    } else {
+                        Modifier
+                    },
+                )
+            }
+        }
+    }
+
+    if (showRenameDialog) {
+        DeviceNameDialog(
+            currentName = state.settings.deviceName,
+            onDismiss = { showRenameDialog = false },
+            onSave = { name ->
+                showRenameDialog = false
+                onUpdateDeviceName(name)
+            },
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun MessagesSettingsScreen(
+    state: ArmadaUiState,
+    snackbarHostState: SnackbarHostState,
+    onBack: () -> Unit,
+    onSelectStorageMode: (MessageStorageMode) -> Unit,
+    onClearMessages: () -> Unit,
+    onSetNotifyMessages: (Boolean) -> Unit,
+    onSetShowMessagePreview: (Boolean) -> Unit,
+) {
+    var showClearConfirm by remember { mutableStateOf(false) }
+    val mode = state.settings.messageStorage
+    val limit = if (mode == MessageStorageMode.DATABASE) {
+        PERSISTENT_MAX_MESSAGES
+    } else {
+        EPHEMERAL_MAX_MESSAGES
+    }
+    val countLabel = if (mode == MessageStorageMode.DATABASE) {
+        "${state.messages.size} / $limit stored"
+    } else {
+        "${state.messages.size} / $limit in memory"
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Messages") },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                },
+            )
+        },
+        snackbarHost = { SnackbarHost(snackbarHostState) },
+    ) { padding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding),
+            contentPadding = PaddingValues(vertical = 8.dp),
+        ) {
+            item(key = "sec_storage") {
+                SettingsSectionHeader("Storage")
+            }
+            item(key = "storage_ephemeral") {
+                StorageRadioRow(
+                    title = "Ephemeral",
+                    description = "In-memory only, up to 200 messages, cleared on restart",
+                    selected = mode == MessageStorageMode.EPHEMERAL,
+                    onClick = { onSelectStorageMode(MessageStorageMode.EPHEMERAL) },
+                )
+            }
+            item(key = "storage_database") {
+                StorageRadioRow(
+                    title = "Database",
+                    description = "Local database, keeps up to 1,000 messages",
+                    selected = mode == MessageStorageMode.DATABASE,
+                    onClick = { onSelectStorageMode(MessageStorageMode.DATABASE) },
+                )
+            }
+            item(key = "stored_count") {
+                ListItem(
+                    headlineContent = { Text("Stored Messages") },
+                    supportingContent = { Text(countLabel) },
+                )
+            }
+            item(key = "clear_history") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = { showClearConfirm = true },
+                        enabled = state.messages.isNotEmpty(),
+                    ) {
+                        Icon(
+                            Icons.Default.DeleteOutline,
+                            contentDescription = null,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("Clear Message History")
+                    }
+                }
+            }
+
+            item(key = "div_msg_notif") { HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp)) }
+
+            item(key = "sec_msg_notif") {
+                SettingsSectionHeader("Notifications")
+            }
+            item(key = "msg_notif_enabled") {
+                ListItem(
+                    headlineContent = { Text("Message Notifications") },
+                    supportingContent = { Text("Notify when a text snippet arrives in the background") },
+                    trailingContent = {
+                        Switch(
+                            checked = state.settings.notifyMessages,
+                            onCheckedChange = onSetNotifyMessages,
+                        )
+                    },
+                )
+            }
+            item(key = "msg_notif_preview") {
+                ListItem(
+                    headlineContent = { Text("Show Message Preview") },
+                    supportingContent = { Text("Include snippet text in notifications") },
+                    trailingContent = {
+                        Switch(
+                            checked = state.settings.showMessagePreview,
+                            enabled = state.settings.notifyMessages,
+                            onCheckedChange = onSetShowMessagePreview,
+                        )
+                    },
+                )
+            }
+        }
+    }
+
+    if (showClearConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearConfirm = false },
+            title = { Text("Clear message history?") },
+            text = {
+                Text("This removes all saved snippets from the active message store.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showClearConfirm = false
+                        onClearMessages()
+                    },
+                ) { Text("Clear") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearConfirm = false }) { Text("Cancel") }
+            },
+        )
+    }
+}
+
+@Composable
+private fun SettingsSectionHeader(title: String) {
+    Text(
+        text = title,
+        style = MaterialTheme.typography.labelLarge,
+        fontWeight = FontWeight.SemiBold,
+        color = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+    )
+}
+
+@Composable
+private fun StorageRadioRow(
+    title: String,
+    description: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        RadioButton(
+            selected = selected,
+            onClick = onClick,
+        )
+        Spacer(Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyLarge,
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = description,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+private fun DeviceNameDialog(
+    currentName: String,
+    onDismiss: () -> Unit,
+    onSave: (String) -> Unit,
+) {
+    var draft by remember(currentName) { mutableStateOf(currentName) }
+    val submit = {
+        val trimmed = draft.trim()
+        if (trimmed.isNotEmpty()) onSave(trimmed)
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Device Name") },
+        text = {
+            OutlinedTextField(
+                value = draft,
+                onValueChange = { draft = it },
+                label = { Text("Name") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { submit() }),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        },
+        confirmButton = {
+            TextButton(
+                onClick = submit,
+                enabled = draft.trim().isNotEmpty(),
+            ) { Text("Save") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
+}

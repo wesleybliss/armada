@@ -7,7 +7,8 @@ use zbus::fdo::DBusProxy;
 use zbus::Connection;
 
 use crate::models::{
-    LocalInfo, MessageRecord, PairByAddressResult, PeerSnapshot, PendingPairInfo, TransferSnapshot,
+    DaemonSettings, LocalInfo, MessageRecord, PairByAddressResult, PeerSnapshot, PendingPairInfo,
+    TransferSnapshot,
 };
 
 pub const DBUS_BUS_NAME: &str = "com.gammagamma.armada.Daemon";
@@ -35,6 +36,9 @@ pub trait ArmadaDaemon {
     fn get_download_dir(&self) -> zbus::Result<String>;
     fn list_messages(&self, device_id: &str) -> zbus::Result<String>;
     fn send_message(&self, device_id: &str, text: &str) -> zbus::Result<String>;
+    fn get_settings(&self) -> zbus::Result<String>;
+    fn update_settings(&self, settings_json: &str) -> zbus::Result<String>;
+    fn clear_messages(&self) -> zbus::Result<()>;
 
     #[zbus(signal)]
     fn devices_changed(&self, devices_json: &str) -> zbus::Result<()>;
@@ -47,6 +51,9 @@ pub trait ArmadaDaemon {
 
     #[zbus(signal)]
     fn messages_changed(&self, messages_json: &str) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    fn settings_changed(&self, settings_json: &str) -> zbus::Result<()>;
 
     #[zbus(signal)]
     fn notification(&self, title: &str, body: &str) -> zbus::Result<()>;
@@ -91,6 +98,8 @@ pub enum DaemonCommand {
         device_name: String,
         text: String,
     },
+    UpdateSettings(DaemonSettings),
+    ClearMessages,
 }
 
 #[derive(Debug, Clone)]
@@ -101,6 +110,7 @@ pub enum UiEvent {
         transfers: Vec<TransferSnapshot>,
         pending_pairs: Vec<PendingPairInfo>,
         messages: Vec<MessageRecord>,
+        settings: DaemonSettings,
     },
     DaemonOffline {
         reason: String,
@@ -109,6 +119,7 @@ pub enum UiEvent {
     DevicesUpdated(Vec<PeerSnapshot>),
     TransfersUpdated(Vec<TransferSnapshot>),
     MessagesUpdated(Vec<MessageRecord>),
+    SettingsUpdated(DaemonSettings),
     PairingRequested(PendingPairInfo),
     Notification {
         title: String,
@@ -168,7 +179,7 @@ async fn run_worker_loop(
         };
 
         match fetch_full_snapshot(&proxy).await {
-            Ok((local_info, devices, transfers, pending_pairs, messages)) => {
+            Ok((local_info, devices, transfers, pending_pairs, messages, settings)) => {
                 info!("Connected to {DBUS_BUS_NAME} at {DBUS_OBJECT_PATH}");
                 let _ = ui_tx.send(UiEvent::DaemonOnline {
                     local_info,
@@ -176,6 +187,7 @@ async fn run_worker_loop(
                     transfers,
                     pending_pairs,
                     messages,
+                    settings,
                 });
             }
             Err(e) => {
@@ -242,6 +254,12 @@ async fn run_online_session(
         return true;
     };
     let Ok(mut messages_stream) = proxy.receive_messages_changed().await else {
+        let _ = ui_tx.send(UiEvent::DaemonOffline {
+            reason: "Lost D-Bus signal subscription".into(),
+        });
+        return true;
+    };
+    let Ok(mut settings_stream) = proxy.receive_settings_changed().await else {
         let _ = ui_tx.send(UiEvent::DaemonOffline {
             reason: "Lost D-Bus signal subscription".into(),
         });
@@ -329,6 +347,26 @@ async fn run_online_session(
                     }
                 }
             }
+            maybe_msg = settings_stream.next() => {
+                match maybe_msg {
+                    Some(msg) => {
+                        if let Ok(args) = msg.args() {
+                            match serde_json::from_str::<DaemonSettings>(args.settings_json) {
+                                Ok(settings) => {
+                                    let _ = ui_tx.send(UiEvent::SettingsUpdated(settings));
+                                }
+                                Err(e) => warn!("Failed to parse SettingsChanged JSON: {e}"),
+                            }
+                        }
+                    }
+                    None => {
+                        let _ = ui_tx.send(UiEvent::DaemonOffline {
+                            reason: "D-Bus stream closed".into(),
+                        });
+                        return true;
+                    }
+                }
+            }
             maybe_msg = pairing_stream.next() => {
                 if let Some(msg) = maybe_msg {
                     if let Ok(args) = msg.args() {
@@ -375,13 +413,14 @@ async fn run_online_session(
                     return false;
                 };
                 if matches!(cmd, DaemonCommand::Reconnect) {
-                    if let Ok((local_info, devices, transfers, pending_pairs, messages)) = fetch_full_snapshot(proxy).await {
+                    if let Ok((local_info, devices, transfers, pending_pairs, messages, settings)) = fetch_full_snapshot(proxy).await {
                         let _ = ui_tx.send(UiEvent::DaemonOnline {
                             local_info,
                             devices,
                             transfers,
                             pending_pairs,
                             messages,
+                            settings,
                         });
                         continue;
                     } else {
@@ -414,7 +453,17 @@ async fn next_owner_change(
 
 async fn fetch_full_snapshot(
     proxy: &ArmadaDaemonProxy<'_>,
-) -> Result<(LocalInfo, Vec<PeerSnapshot>, Vec<TransferSnapshot>, Vec<PendingPairInfo>, Vec<MessageRecord>), String> {
+) -> Result<
+    (
+        LocalInfo,
+        Vec<PeerSnapshot>,
+        Vec<TransferSnapshot>,
+        Vec<PendingPairInfo>,
+        Vec<MessageRecord>,
+        DaemonSettings,
+    ),
+    String,
+> {
     let local_json = proxy.get_local_info().await.map_err(|e| e.to_string())?;
     let devices_json = proxy.list_devices().await.map_err(|e| e.to_string())?;
     let transfers_json = proxy.list_transfers().await.map_err(|e| e.to_string())?;
@@ -423,6 +472,7 @@ async fn fetch_full_snapshot(
         .await
         .map_err(|e| e.to_string())?;
     let messages_json = proxy.list_messages("").await.map_err(|e| e.to_string())?;
+    let settings_json = proxy.get_settings().await.map_err(|e| e.to_string())?;
 
     let local_info: LocalInfo = serde_json::from_str(&local_json).map_err(|e| e.to_string())?;
     let devices: Vec<PeerSnapshot> =
@@ -433,8 +483,17 @@ async fn fetch_full_snapshot(
         serde_json::from_str(&pending_json).map_err(|e| e.to_string())?;
     let messages: Vec<MessageRecord> =
         serde_json::from_str(&messages_json).map_err(|e| e.to_string())?;
+    let settings: DaemonSettings =
+        serde_json::from_str(&settings_json).map_err(|e| e.to_string())?;
 
-    Ok((local_info, devices, transfers, pending_pairs, messages))
+    Ok((
+        local_info,
+        devices,
+        transfers,
+        pending_pairs,
+        messages,
+        settings,
+    ))
 }
 
 fn is_service_gone(err: &zbus::Error) -> bool {
@@ -628,6 +687,50 @@ async fn handle_command(
                 } else {
                     let _ = ui_tx.send(UiEvent::Toast(format!(
                         "Failed to send message to {device_name}: {e}"
+                    )));
+                }
+            }
+        },
+        DaemonCommand::UpdateSettings(settings) => {
+            match serde_json::to_string(&settings) {
+                Ok(json_str) => match proxy.update_settings(&json_str).await {
+                    Ok(updated_json) => {
+                        if let Ok(updated) = serde_json::from_str::<DaemonSettings>(&updated_json) {
+                            let _ = ui_tx.send(UiEvent::SettingsUpdated(updated));
+                        }
+                        if let Ok(local_json) = proxy.get_local_info().await {
+                            if let Ok(info) = serde_json::from_str::<LocalInfo>(&local_json) {
+                                let _ = ui_tx.send(UiEvent::LocalInfoUpdated(info));
+                            }
+                        }
+                        refresh_messages(proxy, ui_tx).await;
+                    }
+                    Err(e) => {
+                        if is_service_gone(&e) {
+                            let _ = lost_tx.send(e.to_string());
+                        } else {
+                            let _ = ui_tx.send(UiEvent::Toast(format!(
+                                "Failed to update settings: {e}"
+                            )));
+                        }
+                    }
+                },
+                Err(e) => {
+                    let _ = ui_tx.send(UiEvent::Toast(format!("Invalid settings: {e}")));
+                }
+            }
+        }
+        DaemonCommand::ClearMessages => match proxy.clear_messages().await {
+            Ok(()) => {
+                refresh_messages(proxy, ui_tx).await;
+                let _ = ui_tx.send(UiEvent::Toast("Message history cleared".into()));
+            }
+            Err(e) => {
+                if is_service_gone(&e) {
+                    let _ = lost_tx.send(e.to_string());
+                } else {
+                    let _ = ui_tx.send(UiEvent::Toast(format!(
+                        "Failed to clear messages: {e}"
                     )));
                 }
             }

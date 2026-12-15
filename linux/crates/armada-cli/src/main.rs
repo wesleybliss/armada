@@ -294,6 +294,9 @@ fn event_to_json(event: &ArmadaEvent) -> Value {
             "event": "message_sent",
             "message": message,
         }),
+        ArmadaEvent::MessagesChanged => json!({
+            "event": "messages_changed",
+        }),
     }
 }
 
@@ -687,6 +690,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let data_dir = args.data_dir;
+    let markdown_dir = data_dir.join("messages");
     let download_dir = args
         .download_dir
         .unwrap_or_else(|| data_dir.join("downloads"));
@@ -709,6 +713,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         base_backoff: Duration::from_millis(args.backoff_ms),
         max_backoff: Duration::from_millis(max_backoff_ms),
         transfer_idle_timeout: Duration::from_secs(20),
+        message_storage: armada_core::MessageStorageMode::Ephemeral,
+        markdown_dir,
     };
 
     let bat_provider = Arc::new(StaticBatteryProvider::new(BatteryState::default()));

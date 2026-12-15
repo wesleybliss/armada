@@ -10,8 +10,9 @@ use tokio::sync::mpsc;
 
 use crate::dbus_client::{DaemonCommand, UiEvent};
 use crate::models::{
-    format_bytes, ConnectionState, LocalInfo, MessageDirection, MessageRecord, PeerSnapshot,
-    PendingPairInfo, TransferDirection, TransferSnapshot, TransferStatus, MAX_TEXT_MESSAGE_BYTES,
+    format_bytes, ConnectionState, DaemonSettings, LocalInfo, MessageDirection, MessageRecord,
+    MessageStorageMode, PeerSnapshot, PendingPairInfo, TransferDirection, TransferSnapshot,
+    TransferStatus, MAX_TEXT_MESSAGE_BYTES,
 };
 
 #[derive(Clone)]
@@ -26,14 +27,24 @@ struct OpenMessagesDialog {
     last_count: usize,
 }
 
+#[derive(Clone)]
+struct OpenSettingsDialog {
+    dialog: adw::PreferencesDialog,
+    dl_row: adw::ActionRow,
+    md_dir_row: adw::ActionRow,
+    stored_row: adw::ActionRow,
+}
+
 struct AppState {
     online: bool,
     local_info: Option<LocalInfo>,
+    settings: Option<DaemonSettings>,
     devices: Vec<PeerSnapshot>,
     transfers: Vec<TransferSnapshot>,
     messages: Vec<MessageRecord>,
     incoming_pairs: Vec<PendingPairInfo>,
     open_messages: Option<OpenMessagesDialog>,
+    open_settings: Option<OpenSettingsDialog>,
 
     incoming_rows: Vec<gtk::Widget>,
     paired_rows: Vec<gtk::Widget>,
@@ -47,11 +58,13 @@ impl AppState {
         Self {
             online: false,
             local_info: None,
+            settings: None,
             devices: Vec::new(),
             transfers: Vec::new(),
             messages: Vec::new(),
             incoming_pairs: Vec::new(),
             open_messages: None,
+            open_settings: None,
             incoming_rows: Vec::new(),
             paired_rows: Vec::new(),
             recent_message_rows: Vec::new(),
@@ -85,6 +98,7 @@ struct UiHandles {
     discover_btn: gtk::Button,
     connect_ip_btn: gtk::Button,
     info_btn: gtk::Button,
+    settings_btn: gtk::Button,
     incoming_group: adw::PreferencesGroup,
     paired_group: adw::PreferencesGroup,
     recent_messages_group: adw::PreferencesGroup,
@@ -119,10 +133,17 @@ pub fn build_ui(
         .sensitive(false)
         .build();
 
+    let settings_btn = gtk::Button::builder()
+        .icon_name("emblem-system-symbolic")
+        .tooltip_text("Settings")
+        .sensitive(false)
+        .build();
+
     let header = adw::HeaderBar::builder()
         .title_widget(&window_title)
         .build();
     header.pack_start(&discover_btn);
+    header.pack_end(&settings_btn);
     header.pack_end(&info_btn);
     header.pack_end(&connect_ip_btn);
 
@@ -204,6 +225,7 @@ pub fn build_ui(
         discover_btn: discover_btn.clone(),
         connect_ip_btn: connect_ip_btn.clone(),
         info_btn: info_btn.clone(),
+        settings_btn: settings_btn.clone(),
         incoming_group,
         paired_group,
         recent_messages_group,
@@ -241,6 +263,12 @@ pub fn build_ui(
             show_local_info_dialog(&h);
         });
     }
+    {
+        let h = handles.clone();
+        settings_btn.connect_clicked(move |_| {
+            show_settings_dialog(&h);
+        });
+    }
 
     // Consume D-Bus events on the GTK main loop
     let handles_loop = handles.clone();
@@ -261,11 +289,13 @@ fn handle_ui_event(h: &UiHandles, event: UiEvent) {
             transfers,
             pending_pairs,
             messages,
+            settings,
         } => {
             {
                 let mut st = h.state.borrow_mut();
                 st.online = true;
                 st.local_info = Some(local_info.clone());
+                st.settings = Some(settings);
                 st.devices = devices;
                 st.transfers = transfers;
                 st.messages = messages;
@@ -276,22 +306,28 @@ fn handle_ui_event(h: &UiHandles, event: UiEvent) {
             h.discover_btn.set_sensitive(true);
             h.connect_ip_btn.set_sensitive(true);
             h.info_btn.set_sensitive(true);
+            h.settings_btn.set_sensitive(true);
             render_all(h);
             sync_open_messages_dialog(h);
+            sync_open_settings_dialog(h);
         }
         UiEvent::DaemonOffline { reason } => {
             tracing::debug!("Daemon offline: {reason}");
-            let open_dialog = {
+            let (open_dialog, open_settings) = {
                 let mut st = h.state.borrow_mut();
                 st.online = false;
                 st.local_info = None;
+                st.settings = None;
                 st.devices.clear();
                 st.transfers.clear();
                 st.messages.clear();
                 st.incoming_pairs.clear();
-                st.open_messages.take()
+                (st.open_messages.take(), st.open_settings.take())
             };
             if let Some(open) = open_dialog {
+                open.dialog.force_close();
+            }
+            if let Some(open) = open_settings {
                 open.dialog.force_close();
             }
             h.banner.set_revealed(true);
@@ -299,6 +335,7 @@ fn handle_ui_event(h: &UiHandles, event: UiEvent) {
             h.discover_btn.set_sensitive(false);
             h.connect_ip_btn.set_sensitive(false);
             h.info_btn.set_sensitive(false);
+            h.settings_btn.set_sensitive(false);
             render_all(h);
         }
         UiEvent::LocalInfoUpdated(info) => {
@@ -326,6 +363,11 @@ fn handle_ui_event(h: &UiHandles, event: UiEvent) {
             h.state.borrow_mut().messages = messages;
             render_recent_messages(h);
             sync_open_messages_dialog(h);
+            sync_open_settings_dialog(h);
+        }
+        UiEvent::SettingsUpdated(settings) => {
+            h.state.borrow_mut().settings = Some(settings);
+            sync_open_settings_dialog(h);
         }
         UiEvent::PairingRequested(req) => {
             if req.incoming {
@@ -855,12 +897,23 @@ fn open_messages_dialog(h: &UiHandles, device_id: &str) {
     }
 
     {
+        let h_clone = h.clone();
         let send_fn = send_action.clone();
         let key_ctrl = gtk::EventControllerKey::new();
         key_ctrl.connect_key_pressed(move |_, key, _, mods| {
-            if matches!(key, gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter)
-                && !mods.contains(gtk::gdk::ModifierType::SHIFT_MASK)
-            {
+            let enter_to_send = h_clone
+                .state
+                .borrow()
+                .settings
+                .as_ref()
+                .map_or(true, |s| s.enter_to_send);
+            let is_return = matches!(key, gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter);
+            let should_send = if enter_to_send {
+                is_return && !mods.contains(gtk::gdk::ModifierType::SHIFT_MASK)
+            } else {
+                is_return && mods.contains(gtk::gdk::ModifierType::CONTROL_MASK)
+            };
+            if should_send {
                 send_fn();
                 glib::Propagation::Stop
             } else {
@@ -1480,4 +1533,448 @@ fn open_download_dir_dialog(h: &UiHandles) {
             }
         }
     });
+}
+
+fn storage_mode_description(mode: MessageStorageMode) -> &'static str {
+    match mode {
+        MessageStorageMode::Ephemeral => {
+            "In-memory only (up to 200 messages, cleared when daemon stops)"
+        }
+        MessageStorageMode::Database => {
+            "Local database (up to 1,000 messages, older messages rotated out)"
+        }
+        MessageStorageMode::Markdown => {
+            "One .md file per message (up to 1,000 files, older files deleted)"
+        }
+    }
+}
+
+fn storage_mode_index(mode: MessageStorageMode) -> u32 {
+    match mode {
+        MessageStorageMode::Ephemeral => 0,
+        MessageStorageMode::Database => 1,
+        MessageStorageMode::Markdown => 2,
+    }
+}
+
+fn storage_mode_from_index(idx: u32) -> MessageStorageMode {
+    match idx {
+        1 => MessageStorageMode::Database,
+        2 => MessageStorageMode::Markdown,
+        _ => MessageStorageMode::Ephemeral,
+    }
+}
+
+fn sync_open_settings_dialog(h: &UiHandles) {
+    let Some(open) = h.state.borrow().open_settings.clone() else {
+        return;
+    };
+    let (settings_opt, count) = {
+        let st = h.state.borrow();
+        (st.settings.clone(), st.messages.len())
+    };
+    if let Some(s) = settings_opt {
+        open.dl_row.set_subtitle(&glib::markup_escape_text(&s.download_dir));
+        open.md_dir_row
+            .set_subtitle(&glib::markup_escape_text(&s.markdown_dir));
+        open.md_dir_row
+            .set_visible(s.message_storage == MessageStorageMode::Markdown);
+        open.stored_row
+            .set_subtitle(&format!("{count} / {}", s.message_storage.max_messages()));
+    }
+}
+
+fn show_settings_dialog(h: &UiHandles) {
+    if let Some(existing) = h.state.borrow().open_settings.clone() {
+        existing.dialog.present(Some(&h.window));
+        return;
+    }
+    let Some(initial) = h.state.borrow().settings.clone() else {
+        show_toast(h, "Settings are unavailable while daemon is offline");
+        return;
+    };
+
+    let dialog = adw::PreferencesDialog::builder()
+        .title("Settings")
+        .search_enabled(false)
+        .build();
+
+    // --- General page ---
+    let general_page = adw::PreferencesPage::builder()
+        .title("General")
+        .icon_name("preferences-system-symbolic")
+        .build();
+
+    let device_group = adw::PreferencesGroup::builder()
+        .title("Device")
+        .build();
+    let device_name_row = adw::EntryRow::builder()
+        .title("Device Name")
+        .show_apply_button(true)
+        .build();
+    device_name_row.set_text(&initial.device_name);
+    device_group.add(&device_name_row);
+    general_page.add(&device_group);
+
+    let files_group = adw::PreferencesGroup::builder()
+        .title("Files & Transfers")
+        .build();
+    let dl_row = adw::ActionRow::builder()
+        .title("Download Directory")
+        .subtitle(glib::markup_escape_text(&initial.download_dir))
+        .subtitle_selectable(true)
+        .build();
+    let dl_choose_btn = gtk::Button::builder()
+        .label("Choose…")
+        .valign(gtk::Align::Center)
+        .build();
+    dl_row.add_suffix(&dl_choose_btn);
+    files_group.add(&dl_row);
+    general_page.add(&files_group);
+
+    let general_notif_group = adw::PreferencesGroup::builder()
+        .title("Notifications")
+        .build();
+    let file_notif_row = adw::SwitchRow::builder()
+        .title("Incoming File Notifications")
+        .build();
+    file_notif_row.set_active(initial.notify_file_received);
+    general_notif_group.add(&file_notif_row);
+    general_page.add(&general_notif_group);
+
+    // --- Messages page ---
+    let messages_page = adw::PreferencesPage::builder()
+        .title("Messages")
+        .icon_name("mail-unread-symbolic")
+        .build();
+
+    let storage_group = adw::PreferencesGroup::builder()
+        .title("Storage")
+        .build();
+
+    let storage_model = gtk::StringList::new(&[
+        "Ephemeral (In-Memory)",
+        "Database",
+        "Markdown Files",
+    ]);
+    let storage_row = adw::ComboRow::builder()
+        .title("Storage Mode")
+        .subtitle(storage_mode_description(initial.message_storage))
+        .model(&storage_model)
+        .selected(storage_mode_index(initial.message_storage))
+        .build();
+
+    let md_dir_row = adw::ActionRow::builder()
+        .title("Markdown Directory")
+        .subtitle(glib::markup_escape_text(&initial.markdown_dir))
+        .subtitle_selectable(true)
+        .visible(initial.message_storage == MessageStorageMode::Markdown)
+        .build();
+    let md_open_btn = gtk::Button::builder()
+        .icon_name("folder-open-symbolic")
+        .valign(gtk::Align::Center)
+        .tooltip_text("Open folder")
+        .build();
+    md_open_btn.add_css_class("flat");
+    let md_choose_btn = gtk::Button::builder()
+        .label("Choose…")
+        .valign(gtk::Align::Center)
+        .build();
+    md_dir_row.add_suffix(&md_open_btn);
+    md_dir_row.add_suffix(&md_choose_btn);
+
+    let initial_count = h.state.borrow().messages.len();
+    let stored_row = adw::ActionRow::builder()
+        .title("Stored Messages")
+        .subtitle(format!(
+            "{initial_count} / {}",
+            initial.message_storage.max_messages()
+        ))
+        .build();
+    let clear_btn = gtk::Button::builder()
+        .label("Clear History")
+        .valign(gtk::Align::Center)
+        .build();
+    clear_btn.add_css_class("destructive-action");
+    stored_row.add_suffix(&clear_btn);
+
+    storage_group.add(&storage_row);
+    storage_group.add(&md_dir_row);
+    storage_group.add(&stored_row);
+    messages_page.add(&storage_group);
+
+    let msg_behavior_group = adw::PreferencesGroup::builder()
+        .title("Behavior & Notifications")
+        .build();
+    let msg_notif_row = adw::SwitchRow::builder()
+        .title("Incoming Message Notifications")
+        .build();
+    msg_notif_row.set_active(initial.notify_message_received);
+
+    let enter_send_row = adw::SwitchRow::builder()
+        .title("Press Enter to Send")
+        .subtitle("When off, press Ctrl+Enter to send")
+        .build();
+    enter_send_row.set_active(initial.enter_to_send);
+
+    msg_behavior_group.add(&msg_notif_row);
+    msg_behavior_group.add(&enter_send_row);
+    messages_page.add(&msg_behavior_group);
+
+    dialog.add(&general_page);
+    dialog.add(&messages_page);
+
+    // Connect signals after initial values are populated
+    {
+        let h_clone = h.clone();
+        device_name_row.connect_apply(move |row| {
+            let trimmed = row.text().trim().to_string();
+            if trimmed.is_empty() {
+                show_toast(&h_clone, "Device name cannot be empty");
+                if let Some(cur) = h_clone.state.borrow().settings.as_ref() {
+                    row.set_text(&cur.device_name);
+                }
+                return;
+            }
+            let maybe_next = {
+                let mut st = h_clone.state.borrow_mut();
+                if let Some(s) = st.settings.as_mut() {
+                    s.device_name = trimmed;
+                    Some(s.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(next) = maybe_next {
+                let _ = h_clone.cmd_tx.send(DaemonCommand::UpdateSettings(next));
+            }
+        });
+    }
+
+    {
+        let h_clone = h.clone();
+        let dl_row_clone = dl_row.clone();
+        dl_choose_btn.connect_clicked(move |_| {
+            let picker = gtk::FileDialog::builder()
+                .title("Select Download Directory")
+                .modal(true)
+                .build();
+            let h_cb = h_clone.clone();
+            let row_cb = dl_row_clone.clone();
+            picker.select_folder(Some(&h_clone.window), gio::Cancellable::NONE, move |res| {
+                if let Ok(folder) = res {
+                    if let Some(path) = folder.path() {
+                        let path_str = path.display().to_string();
+                        row_cb.set_subtitle(&glib::markup_escape_text(&path_str));
+                        let maybe_next = {
+                            let mut st = h_cb.state.borrow_mut();
+                            if let Some(s) = st.settings.as_mut() {
+                                s.download_dir = path_str;
+                                Some(s.clone())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(next) = maybe_next {
+                            let _ = h_cb.cmd_tx.send(DaemonCommand::UpdateSettings(next));
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    {
+        let h_clone = h.clone();
+        file_notif_row.connect_active_notify(move |row| {
+            let active = row.is_active();
+            let maybe_next = {
+                let mut st = h_clone.state.borrow_mut();
+                if let Some(s) = st.settings.as_mut() {
+                    s.notify_file_received = active;
+                    Some(s.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(next) = maybe_next {
+                let _ = h_clone.cmd_tx.send(DaemonCommand::UpdateSettings(next));
+            }
+        });
+    }
+
+    {
+        let h_clone = h.clone();
+        let md_row_clone = md_dir_row.clone();
+        let stored_row_clone = stored_row.clone();
+        storage_row.connect_selected_notify(move |row| {
+            let mode = storage_mode_from_index(row.selected());
+            row.set_subtitle(storage_mode_description(mode));
+            md_row_clone.set_visible(mode == MessageStorageMode::Markdown);
+            let (maybe_next, msg_count) = {
+                let mut st = h_clone.state.borrow_mut();
+                let count = st.messages.len();
+                let next = if let Some(s) = st.settings.as_mut() {
+                    s.message_storage = mode;
+                    Some(s.clone())
+                } else {
+                    None
+                };
+                (next, count)
+            };
+            stored_row_clone.set_subtitle(&format!("{msg_count} / {}", mode.max_messages()));
+            if let Some(next) = maybe_next {
+                let _ = h_clone.cmd_tx.send(DaemonCommand::UpdateSettings(next));
+            }
+        });
+    }
+
+    {
+        let h_clone = h.clone();
+        let md_row_clone = md_dir_row.clone();
+        md_choose_btn.connect_clicked(move |_| {
+            let picker = gtk::FileDialog::builder()
+                .title("Select Markdown Messages Folder")
+                .modal(true)
+                .build();
+            let h_cb = h_clone.clone();
+            let row_cb = md_row_clone.clone();
+            picker.select_folder(Some(&h_clone.window), gio::Cancellable::NONE, move |res| {
+                if let Ok(folder) = res {
+                    if let Some(path) = folder.path() {
+                        let path_str = path.display().to_string();
+                        row_cb.set_subtitle(&glib::markup_escape_text(&path_str));
+                        let maybe_next = {
+                            let mut st = h_cb.state.borrow_mut();
+                            if let Some(s) = st.settings.as_mut() {
+                                s.markdown_dir = path_str;
+                                Some(s.clone())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(next) = maybe_next {
+                            let _ = h_cb.cmd_tx.send(DaemonCommand::UpdateSettings(next));
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    {
+        let h_clone = h.clone();
+        md_open_btn.connect_clicked(move |_| {
+            let path_opt = h_clone
+                .state
+                .borrow()
+                .settings
+                .as_ref()
+                .map(|s| s.markdown_dir.clone());
+            if let Some(path_str) = path_opt {
+                if let Err(e) = std::fs::create_dir_all(&path_str) {
+                    show_toast(&h_clone, &format!("Could not create folder: {e}"));
+                    return;
+                }
+                match std::process::Command::new("xdg-open")
+                    .arg(&path_str)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                {
+                    Ok(mut child) => {
+                        std::thread::spawn(move || {
+                            let _ = child.wait();
+                        });
+                    }
+                    Err(e) => {
+                        show_toast(&h_clone, &format!("Could not open folder: {e}"));
+                    }
+                }
+            }
+        });
+    }
+
+    {
+        let h_clone = h.clone();
+        clear_btn.connect_clicked(move |_| {
+            let confirm = adw::AlertDialog::builder()
+                .heading("Clear Message History?")
+                .body("This removes stored messages from the currently active storage backend.")
+                .build();
+            confirm.add_responses(&[("cancel", "Cancel"), ("clear", "Clear")]);
+            confirm.set_response_appearance("clear", adw::ResponseAppearance::Destructive);
+            confirm.set_default_response(Some("cancel"));
+            confirm.set_close_response("cancel");
+            let tx = h_clone.cmd_tx.clone();
+            confirm.choose(Some(&h_clone.window), gio::Cancellable::NONE, move |resp| {
+                if resp == "clear" {
+                    let _ = tx.send(DaemonCommand::ClearMessages);
+                }
+            });
+        });
+    }
+
+    {
+        let h_clone = h.clone();
+        msg_notif_row.connect_active_notify(move |row| {
+            let active = row.is_active();
+            let maybe_next = {
+                let mut st = h_clone.state.borrow_mut();
+                if let Some(s) = st.settings.as_mut() {
+                    s.notify_message_received = active;
+                    Some(s.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(next) = maybe_next {
+                let _ = h_clone.cmd_tx.send(DaemonCommand::UpdateSettings(next));
+            }
+        });
+    }
+
+    {
+        let h_clone = h.clone();
+        enter_send_row.connect_active_notify(move |row| {
+            let active = row.is_active();
+            let maybe_next = {
+                let mut st = h_clone.state.borrow_mut();
+                if let Some(s) = st.settings.as_mut() {
+                    s.enter_to_send = active;
+                    Some(s.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(next) = maybe_next {
+                let _ = h_clone.cmd_tx.send(DaemonCommand::UpdateSettings(next));
+            }
+        });
+    }
+
+    {
+        let h_clone = h.clone();
+        let dlg_ref = dialog.clone();
+        dialog.connect_closed(move |_| {
+            let mut st = h_clone.state.borrow_mut();
+            if st
+                .open_settings
+                .as_ref()
+                .is_some_and(|o| o.dialog == dlg_ref)
+            {
+                st.open_settings = None;
+            }
+        });
+    }
+
+    h.state.borrow_mut().open_settings = Some(OpenSettingsDialog {
+        dialog: dialog.clone(),
+        dl_row,
+        md_dir_row,
+        stored_row,
+    });
+
+    dialog.present(Some(&h.window));
 }

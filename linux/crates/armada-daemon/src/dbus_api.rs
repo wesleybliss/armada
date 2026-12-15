@@ -5,6 +5,7 @@ use std::sync::Arc;
 use armada_core::{ArmadaEvent, ArmadaNode, BatteryProvider, TransferDirection};
 
 use crate::notify::{message_preview, Notifier};
+use crate::settings::{DaemonSettings, SettingsStore};
 use serde_json::json;
 use tracing::{debug, warn};
 use zbus::object_server::SignalEmitter;
@@ -16,11 +17,20 @@ pub const DBUS_OBJECT_PATH: &str = "/com/gammagamma/armada/Daemon";
 pub struct DaemonDbus {
     node: Arc<ArmadaNode>,
     battery: Arc<dyn BatteryProvider>,
+    settings: Arc<SettingsStore>,
 }
 
 impl DaemonDbus {
-    pub fn new(node: Arc<ArmadaNode>, battery: Arc<dyn BatteryProvider>) -> Self {
-        Self { node, battery }
+    pub fn new(
+        node: Arc<ArmadaNode>,
+        battery: Arc<dyn BatteryProvider>,
+        settings: Arc<SettingsStore>,
+    ) -> Self {
+        Self {
+            node,
+            battery,
+            settings,
+        }
     }
 }
 
@@ -120,16 +130,85 @@ impl DaemonDbus {
             .map_err(to_fdo_err)
     }
 
-    async fn set_download_dir(&self, path: String) -> fdo::Result<()> {
+    async fn set_download_dir(
+        &self,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+        path: String,
+    ) -> fdo::Result<()> {
+        let pb = PathBuf::from(path);
         self.node
-            .set_download_dir(PathBuf::from(path))
+            .set_download_dir(pb.clone())
             .await
-            .map_err(to_fdo_err)
+            .map_err(to_fdo_err)?;
+        let mut updated = self.settings.get();
+        updated.download_dir = pb;
+        self.settings.save(updated.clone()).map_err(to_fdo_err)?;
+        if let Ok(json_str) = serde_json::to_string(&updated) {
+            let _ = DaemonDbus::settings_changed(&emitter, &json_str).await;
+        }
+        Ok(())
     }
 
     async fn get_download_dir(&self) -> fdo::Result<String> {
         let info = self.node.local_info().await;
         Ok(info.download_dir.display().to_string())
+    }
+
+    async fn get_settings(&self) -> fdo::Result<String> {
+        serde_json::to_string(&self.settings.get()).map_err(to_fdo_err)
+    }
+
+    async fn update_settings(
+        &self,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+        settings_json: String,
+    ) -> fdo::Result<String> {
+        let mut next: DaemonSettings = serde_json::from_str(&settings_json).map_err(to_fdo_err)?;
+        next.device_name = next.device_name.trim().to_string();
+        if next.device_name.is_empty() {
+            return Err(fdo::Error::InvalidArgs(
+                "device_name cannot be empty".into(),
+            ));
+        }
+        if next.download_dir.as_os_str().is_empty() {
+            return Err(fdo::Error::InvalidArgs(
+                "download_dir cannot be empty".into(),
+            ));
+        }
+        if next.markdown_dir.as_os_str().is_empty() {
+            return Err(fdo::Error::InvalidArgs(
+                "markdown_dir cannot be empty".into(),
+            ));
+        }
+
+        let prev = self.settings.get();
+        if next.download_dir != prev.download_dir {
+            self.node
+                .set_download_dir(next.download_dir.clone())
+                .await
+                .map_err(to_fdo_err)?;
+        }
+        if next.device_name != prev.device_name {
+            self.node
+                .set_device_name(next.device_name.clone())
+                .await
+                .map_err(to_fdo_err)?;
+        }
+        if next.message_storage != prev.message_storage || next.markdown_dir != prev.markdown_dir {
+            self.node
+                .set_message_storage(next.message_storage, Some(next.markdown_dir.clone()))
+                .await
+                .map_err(to_fdo_err)?;
+        }
+
+        self.settings.save(next.clone()).map_err(to_fdo_err)?;
+        let json_str = serde_json::to_string(&next).map_err(to_fdo_err)?;
+        let _ = DaemonDbus::settings_changed(&emitter, &json_str).await;
+        Ok(json_str)
+    }
+
+    async fn clear_messages(&self) -> fdo::Result<()> {
+        self.node.clear_messages().await.map_err(to_fdo_err)
     }
 
     async fn list_messages(&self, device_id: String) -> fdo::Result<String> {
@@ -176,6 +255,12 @@ impl DaemonDbus {
     ) -> zbus::Result<()>;
 
     #[zbus(signal)]
+    pub async fn settings_changed(
+        emitter: &SignalEmitter<'_>,
+        settings_json: &str,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
     pub async fn notification(
         emitter: &SignalEmitter<'_>,
         title: &str,
@@ -187,6 +272,7 @@ pub fn spawn_dbus_event_bridge(
     conn: Connection,
     node: Arc<ArmadaNode>,
     notifier: Option<Notifier>,
+    settings: Arc<SettingsStore>,
 ) {
     let mut rx = node.subscribe();
     tokio::spawn(async move {
@@ -280,6 +366,9 @@ pub fn spawn_dbus_event_bridge(
                     }
                     if let ArmadaEvent::TransferCompleted { transfer } = evt {
                         if transfer.direction == TransferDirection::Incoming {
+                            if !settings.get().notify_file_received {
+                                continue;
+                            }
                             if let Some(n) = notifier.as_ref() {
                                 let files: Vec<PathBuf> = transfer
                                     .items
@@ -308,7 +397,7 @@ pub fn spawn_dbus_event_bridge(
                             .await;
                     }
                 }
-                ArmadaEvent::MessageSent { .. } => {
+                ArmadaEvent::MessageSent { .. } | ArmadaEvent::MessagesChanged => {
                     let messages = node.list_messages(None).await;
                     if let Ok(json_str) = serde_json::to_string(&messages) {
                         let _ = DaemonDbus::messages_changed(emitter, &json_str).await;
@@ -318,6 +407,9 @@ pub fn spawn_dbus_event_bridge(
                     let messages = node.list_messages(None).await;
                     if let Ok(json_str) = serde_json::to_string(&messages) {
                         let _ = DaemonDbus::messages_changed(emitter, &json_str).await;
+                    }
+                    if !settings.get().notify_message_received {
+                        continue;
                     }
                     let sender_name = node
                         .list_peers()

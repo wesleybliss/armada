@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -176,6 +176,35 @@ pub struct TransferSnapshot {
     pub bytes_transferred: u64,
     pub total_bytes: u64,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageStorageMode {
+    #[default]
+    Ephemeral,
+    Database,
+    Markdown,
+}
+
+impl MessageStorageMode {
+    pub fn max_messages(self) -> usize {
+        match self {
+            Self::Ephemeral => 200,
+            Self::Database | Self::Markdown => 1000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonSettings {
+    pub device_name: String,
+    pub download_dir: String,
+    pub message_storage: MessageStorageMode,
+    pub markdown_dir: String,
+    pub notify_file_received: bool,
+    pub notify_message_received: bool,
+    pub enter_to_send: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
