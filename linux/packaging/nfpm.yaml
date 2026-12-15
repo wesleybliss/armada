@@ -67,6 +67,7 @@ contents:
       mode: 0644
 scripts:
   postinstall: linux/packaging/scripts/postinstall.sh
+  preremove: linux/packaging/scripts/preremove.sh
   postremove: linux/packaging/scripts/postremove.sh
 overrides:
   rpm:

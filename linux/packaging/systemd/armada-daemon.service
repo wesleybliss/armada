@@ -1,7 +1,8 @@
 [Unit]
 Description=Armada Cross-Device Connectivity Daemon
-After=network-online.target avahi-daemon.service
-Wants=network-online.target
+ConditionUser=!@system
+ConditionGroup=!gdm
+After=dbus.service
 
 [Service]
 Type=dbus

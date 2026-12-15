@@ -232,10 +232,15 @@ async fn run_worker_loop(
     cmd_rx: &mut mpsc::UnboundedReceiver<DaemonCommand>,
     ui_tx: &mpsc::UnboundedSender<UiEvent>,
 ) {
+    let mut was_offline = false;
     loop {
         let conn = match Connection::session().await {
             Ok(c) => c,
             Err(e) => {
+                if !was_offline {
+                    warn!("Session D-Bus unavailable: {e}");
+                }
+                was_offline = true;
                 let _ = ui_tx.send(UiEvent::DaemonOffline {
                     reason: format!("Session D-Bus unavailable: {e}"),
                 });
@@ -249,6 +254,10 @@ async fn run_worker_loop(
         let proxy = match ArmadaDaemonProxy::new(&conn).await {
             Ok(p) => p,
             Err(e) => {
+                if !was_offline {
+                    warn!("Failed to create D-Bus proxy: {e}");
+                }
+                was_offline = true;
                 let _ = ui_tx.send(UiEvent::DaemonOffline {
                     reason: format!("Failed to create D-Bus proxy: {e}"),
                 });
@@ -259,31 +268,25 @@ async fn run_worker_loop(
             }
         };
 
-        match fetch_full_snapshot(&proxy).await {
-            Ok((local_info, devices, transfers, pending_pairs, messages, settings)) => {
-                info!("Connected to {DBUS_BUS_NAME} at {DBUS_OBJECT_PATH}");
-                let _ = ui_tx.send(UiEvent::DaemonOnline {
-                    local_info,
-                    devices,
-                    transfers,
-                    pending_pairs,
-                    messages,
-                    settings,
-                });
-            }
-            Err(e) => {
+        if let Err(e) = proxy.get_local_info().await {
+            if !was_offline {
+                warn!("Daemon not ready yet: {e}");
+            } else {
                 debug!("Daemon not ready yet: {e}");
-                let _ = ui_tx.send(UiEvent::DaemonOffline {
-                    reason: e,
-                });
-                if !wait_for_retry_or_exit(cmd_rx, ui_tx).await {
-                    return;
-                }
-                continue;
             }
+            was_offline = true;
+            let _ = ui_tx.send(UiEvent::DaemonOffline {
+                reason: e.to_string(),
+            });
+            if !wait_for_retry_or_exit(cmd_rx, ui_tx).await {
+                return;
+            }
+            continue;
         }
 
-        // Daemon is online: subscribe to signals and service name-owner changes.
+        was_offline = false;
+        // Daemon is online: subscribe to signals before fetching the snapshot so no
+        // early discovery/state updates are missed.
         let keep_running = run_online_session(&conn, &proxy, cmd_rx, ui_tx).await;
         if !keep_running {
             return;
@@ -322,65 +325,124 @@ async fn run_online_session(
     cmd_rx: &mut mpsc::UnboundedReceiver<DaemonCommand>,
     ui_tx: &mpsc::UnboundedSender<UiEvent>,
 ) -> bool {
-    let Ok(mut devices_stream) = proxy.receive_devices_changed().await else {
-        let _ = ui_tx.send(UiEvent::DaemonOffline {
-            reason: "Lost D-Bus signal subscription".into(),
-        });
-        return true;
+    let mut devices_stream = match proxy.receive_devices_changed().await {
+        Ok(s) => s,
+        Err(e) => {
+            warn!("Failed to subscribe to DevicesChanged: {e}");
+            let _ = ui_tx.send(UiEvent::DaemonOffline {
+                reason: "Lost D-Bus signal subscription".into(),
+            });
+            return true;
+        }
     };
-    let Ok(mut transfers_stream) = proxy.receive_transfers_changed().await else {
-        let _ = ui_tx.send(UiEvent::DaemonOffline {
-            reason: "Lost D-Bus signal subscription".into(),
-        });
-        return true;
+    let mut transfers_stream = match proxy.receive_transfers_changed().await {
+        Ok(s) => s,
+        Err(e) => {
+            warn!("Failed to subscribe to TransfersChanged: {e}");
+            let _ = ui_tx.send(UiEvent::DaemonOffline {
+                reason: "Lost D-Bus signal subscription".into(),
+            });
+            return true;
+        }
     };
-    let Ok(mut messages_stream) = proxy.receive_messages_changed().await else {
-        let _ = ui_tx.send(UiEvent::DaemonOffline {
-            reason: "Lost D-Bus signal subscription".into(),
-        });
-        return true;
+    let mut messages_stream = match proxy.receive_messages_changed().await {
+        Ok(s) => s,
+        Err(e) => {
+            warn!("Failed to subscribe to MessagesChanged: {e}");
+            let _ = ui_tx.send(UiEvent::DaemonOffline {
+                reason: "Lost D-Bus signal subscription".into(),
+            });
+            return true;
+        }
     };
-    let Ok(mut settings_stream) = proxy.receive_settings_changed().await else {
-        let _ = ui_tx.send(UiEvent::DaemonOffline {
-            reason: "Lost D-Bus signal subscription".into(),
-        });
-        return true;
+    let mut settings_stream = match proxy.receive_settings_changed().await {
+        Ok(s) => s,
+        Err(e) => {
+            warn!("Failed to subscribe to SettingsChanged: {e}");
+            let _ = ui_tx.send(UiEvent::DaemonOffline {
+                reason: "Lost D-Bus signal subscription".into(),
+            });
+            return true;
+        }
     };
-    let Ok(mut pairing_stream) = proxy.receive_pairing_requested().await else {
-        let _ = ui_tx.send(UiEvent::DaemonOffline {
-            reason: "Lost D-Bus signal subscription".into(),
-        });
-        return true;
+    let mut pairing_stream = match proxy.receive_pairing_requested().await {
+        Ok(s) => s,
+        Err(e) => {
+            warn!("Failed to subscribe to PairingRequested: {e}");
+            let _ = ui_tx.send(UiEvent::DaemonOffline {
+                reason: "Lost D-Bus signal subscription".into(),
+            });
+            return true;
+        }
     };
-    let Ok(mut notif_stream) = proxy.receive_notification().await else {
-        let _ = ui_tx.send(UiEvent::DaemonOffline {
-            reason: "Lost D-Bus signal subscription".into(),
-        });
-        return true;
+    let mut notif_stream = match proxy.receive_notification().await {
+        Ok(s) => s,
+        Err(e) => {
+            warn!("Failed to subscribe to Notification: {e}");
+            let _ = ui_tx.send(UiEvent::DaemonOffline {
+                reason: "Lost D-Bus signal subscription".into(),
+            });
+            return true;
+        }
     };
-    let Ok(mut sms_convs_stream) = proxy.receive_sms_conversations_changed().await else {
-        let _ = ui_tx.send(UiEvent::DaemonOffline {
-            reason: "Lost D-Bus signal subscription".into(),
-        });
-        return true;
+    let mut sms_convs_stream = match proxy.receive_sms_conversations_changed().await {
+        Ok(s) => s,
+        Err(e) => {
+            warn!("Failed to subscribe to SmsConversationsChanged: {e}");
+            let _ = ui_tx.send(UiEvent::DaemonOffline {
+                reason: "Lost D-Bus signal subscription".into(),
+            });
+            return true;
+        }
     };
-    let Ok(mut sms_msgs_stream) = proxy.receive_sms_messages_changed().await else {
-        let _ = ui_tx.send(UiEvent::DaemonOffline {
-            reason: "Lost D-Bus signal subscription".into(),
-        });
-        return true;
+    let mut sms_msgs_stream = match proxy.receive_sms_messages_changed().await {
+        Ok(s) => s,
+        Err(e) => {
+            warn!("Failed to subscribe to SmsMessagesChanged: {e}");
+            let _ = ui_tx.send(UiEvent::DaemonOffline {
+                reason: "Lost D-Bus signal subscription".into(),
+            });
+            return true;
+        }
     };
-    let Ok(mut sms_caps_stream) = proxy.receive_sms_capabilities_changed().await else {
-        let _ = ui_tx.send(UiEvent::DaemonOffline {
-            reason: "Lost D-Bus signal subscription".into(),
-        });
-        return true;
+    let mut sms_caps_stream = match proxy.receive_sms_capabilities_changed().await {
+        Ok(s) => s,
+        Err(e) => {
+            warn!("Failed to subscribe to SmsCapabilitiesChanged: {e}");
+            let _ = ui_tx.send(UiEvent::DaemonOffline {
+                reason: "Lost D-Bus signal subscription".into(),
+            });
+            return true;
+        }
     };
 
     let mut owner_stream = match DBusProxy::new(conn).await {
         Ok(dbus_proxy) => dbus_proxy.receive_name_owner_changed().await.ok(),
         Err(_) => None,
     };
+
+    match fetch_full_snapshot(proxy).await {
+        Ok((local_info, devices, transfers, pending_pairs, messages, settings)) => {
+            info!("Connected to {DBUS_BUS_NAME} at {DBUS_OBJECT_PATH}");
+            let _ = ui_tx.send(UiEvent::DaemonOnline {
+                local_info,
+                devices,
+                transfers,
+                pending_pairs,
+                messages,
+                settings,
+            });
+            let proxy_disc = proxy.clone();
+            tokio::spawn(async move {
+                let _ = proxy_disc.trigger_discovery().await;
+            });
+        }
+        Err(e) => {
+            warn!("Failed to fetch initial daemon snapshot: {e}");
+            let _ = ui_tx.send(UiEvent::DaemonOffline { reason: e });
+            return true;
+        }
+    }
 
     let (lost_tx, mut lost_rx) = mpsc::unbounded_channel::<String>();
 
