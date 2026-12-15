@@ -78,6 +78,7 @@ overrides:
       - avahi
       - upower
       - nautilus-python
+      - wl-clipboard
   deb:
     depends:
       - libgtk-4-1
@@ -87,6 +88,7 @@ overrides:
       - avahi-daemon
       - upower
       - python3-nautilus
+      - wl-clipboard
   archlinux:
     depends:
       - gtk4
@@ -96,3 +98,4 @@ overrides:
       - avahi
       - upower
       - python-nautilus
+      - wl-clipboard

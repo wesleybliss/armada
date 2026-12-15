@@ -306,6 +306,7 @@ data = json.loads(m.group(1).encode("utf-8").decode("unicode_escape") if "\\\\" 
 assert data.get("ok") is True, f"TriggerTestEvents failed: {data}"
 assert data.get("sms_handled_1") is True, f"ShowSmsNotification #1 failed: {data}"
 assert data.get("sms_handled_2") is True, f"ShowSmsNotification #2 failed: {data}"
+assert data.get("copy_ok") is True, f"CopyToClipboard failed: {data}"
 print("Live signals and GnomeNotifier assertions passed.")
 PYEOF
 sleep 0.5

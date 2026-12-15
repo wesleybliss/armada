@@ -23,6 +23,10 @@ const NOTIFIER_IFACE_XML = `
     <method name="CloseSmsNotification">
       <arg type="s" direction="in" name="notification_key"/>
     </method>
+    <method name="CopyToClipboard">
+      <arg type="s" direction="in" name="text"/>
+      <arg type="b" direction="out" name="ok"/>
+    </method>
   </interface>
 </node>`;
 
@@ -136,6 +140,17 @@ export class ArmadaNotificationManager {
                 useBodyMarkup: true,
                 acknowledged: false,
             });
+            this._syncNotificationActions(notification);
+            if (Main.messageTray._notification === notification && Main.messageTray._banner) {
+                Main.messageTray._armadaEntryFocused = false;
+                const actionBox = this._buildInlineReplyWidget(
+                    Main.messageTray,
+                    notification,
+                    payload,
+                );
+                Main.messageTray._banner.setActionArea(actionBox);
+                Main.messageTray._banner.expand(false);
+            }
             this._notificationsByKey.set(payload.notification_key, notification);
             return true;
         }
@@ -148,6 +163,7 @@ export class ArmadaNotificationManager {
             useBodyMarkup: true,
         });
         notification._armadaSms = payload;
+        this._syncNotificationActions(notification);
 
         notification.connect('activated', () => {
             const meta = notification._armadaSms;
@@ -189,6 +205,30 @@ export class ArmadaNotificationManager {
         const notification = this._notificationsByKey.get(notificationKey);
         if (notification && !notification._destroyed)
             notification.destroy(MessageTray.NotificationDestroyedReason.SOURCE_CLOSED);
+    }
+
+    CopyToClipboard(text) {
+        if (this._destroyed || typeof text !== 'string' || !text.length)
+            return false;
+        try {
+            St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, text);
+            return true;
+        } catch (e) {
+            logError(e, 'Armada: failed to copy text to clipboard');
+            return false;
+        }
+    }
+
+    _syncNotificationActions(notification) {
+        notification.clearActions();
+        const code = notification._armadaSms?.otp_code;
+        if (code) {
+            notification.addAction(`Copy ${code}`, () => {
+                const latest = notification._armadaSms?.otp_code || code;
+                if (latest)
+                    St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, String(latest));
+            });
+        }
     }
 
     _onPairingRequested(reqJson) {
@@ -452,7 +492,9 @@ export class ArmadaNotificationManager {
                 can_focus: true,
             });
             otpBtn.connect('clicked', () => {
-                St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, meta.otp_code);
+                const code = notification._armadaSms?.otp_code || meta.otp_code;
+                if (code)
+                    St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, String(code));
                 if (!notification._destroyed)
                     notification.destroy(MessageTray.NotificationDestroyedReason.SOURCE_CLOSED);
             });

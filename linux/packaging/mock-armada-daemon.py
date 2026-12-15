@@ -280,6 +280,20 @@ class MockArmadaDaemon:
             None,
         )
 
+    def _call_gnome_notifier_copy(self, text):
+        out = self.connection.call_sync(
+            NOTIFIER_BUS_NAME,
+            NOTIFIER_OBJECT_PATH,
+            NOTIFIER_IFACE_NAME,
+            "CopyToClipboard",
+            GLib.Variant("(s)", (text,)),
+            GLib.VariantType("(b)"),
+            Gio.DBusCallFlags.NO_AUTO_START,
+            5000,
+            None,
+        )
+        return bool(out.unpack()[0])
+
     def _send_demo_sms_pair(self):
         payload1 = {
             "device_id": "galaxy-s24-demo",
@@ -389,11 +403,13 @@ class MockArmadaDaemon:
                         ),
                     )
 
-                    # 5. Exercise GnomeNotifier ShowSmsNotification + CloseSmsNotification
+                    # 5. Exercise GnomeNotifier ShowSmsNotification + CopyToClipboard + CloseSmsNotification
                     handled1, handled2 = self._send_demo_sms_pair()
+                    copy_ok = self._call_gnome_notifier_copy("482910")
                     self._call_gnome_notifier_close("sms-notif-2")
                     report["sms_handled_1"] = handled1
                     report["sms_handled_2"] = handled2
+                    report["copy_ok"] = copy_ok
                     report["ok"] = True
                 except Exception as exc:
                     report["ok"] = False
