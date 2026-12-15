@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.armada" path="/org/gnome/shell/extensions/armada/">
+    <key name="show-panel-indicators" type="b">
+      <default>false</default>
+      <summary>Show devices in top panel</summary>
+      <description>Display individual connected device indicators in the top bar instead of listing devices inside the Quick Settings menu.</description>
+    </key>
+    <key name="show-top-bar-icon" type="b">
+      <default>true</default>
+      <summary>Show Armada status icon in top bar</summary>
+      <description>Display an Armada icon in the top bar when at least one paired device is connected in Quick Settings mode.</description>
+    </key>
+    <key name="show-battery-percentage" type="b">
+      <default>true</default>
+      <summary>Show battery percentage</summary>
+      <description>Show numeric battery percentage next to the battery icon for connected devices.</description>
+    </key>
+    <key name="show-offline-devices" type="b">
+      <default>false</default>
+      <summary>Show offline paired devices</summary>
+      <description>Include disconnected paired devices in the Armada Quick Settings menu.</description>
+    </key>
+    <key name="enable-sms-inline-reply" type="b">
+      <default>true</default>
+      <summary>Inline SMS/RCS quick-reply notifications</summary>
+      <description>Render an inline reply input box and OTP copy button inside GNOME Shell SMS/RCS notification banners.</description>
+    </key>
+    <key name="notify-pairing-requests" type="b">
+      <default>true</default>
+      <summary>Show interactive pairing notifications</summary>
+      <description>Show a desktop notification with Approve and Reject actions when a device requests pairing.</description>
+    </key>
+    <key name="low-battery-notification" type="b">
+      <default>true</default>
+      <summary>Low battery notifications</summary>
+      <description>Notify when a connected device battery drops below the configured threshold.</description>
+    </key>
+    <key name="low-battery-threshold" type="i">
+      <range min="5" max="50"/>
+      <default>15</default>
+      <summary>Low battery threshold</summary>
+      <description>Battery percentage below which a low-battery notification is displayed.</description>
+    </key>
+    <key name="shortcut-open-armada" type="as">
+      <default>[]</default>
+      <summary>Open Armada shortcut</summary>
+      <description>Global keyboard shortcut to open the Armada window.</description>
+    </key>
+    <key name="shortcut-open-sms" type="as">
+      <default>[]</default>
+      <summary>Open SMS shortcut</summary>
+      <description>Global keyboard shortcut to open the Armada SMS window.</description>
+    </key>
+    <key name="shortcut-send-clipboard" type="as">
+      <default>[]</default>
+      <summary>Send clipboard shortcut</summary>
+      <description>Global keyboard shortcut to send clipboard text to the first connected device.</description>
+    </key>
+  </schema>
+</schemalist>

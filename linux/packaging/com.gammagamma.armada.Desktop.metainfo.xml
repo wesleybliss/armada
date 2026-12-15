@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.gammagamma.armada.Desktop</id>
+  <name>Armada</name>
+  <summary>Cross-device connectivity and file sharing</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LicenseRef-None</project_license>
+  <developer_name>GAMMA GAMMA</developer_name>
+  <description>
+    <p>
+      Armada connects your Linux desktop and Android devices with redundant
+      discovery (mDNS and UDP), persistent ECDSA P-256 mutual-TLS pairing,
+      streaming file transfers, text snippets, battery reporting, and SMS/RCS
+      notification mirroring with inline replies.
+    </p>
+  </description>
+  <url type="homepage">https://github.com/wesleybliss/armada</url>
+  <launchable type="desktop-id">com.gammagamma.armada.Desktop.desktop</launchable>
+  <categories>
+    <category>Network</category>
+    <category>Utility</category>
+  </categories>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="@VERSION@" date="@DATE@"/>
+  </releases>
+</component>

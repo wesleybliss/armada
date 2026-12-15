@@ -1,0 +1,14 @@
+[Unit]
+Description=Armada Cross-Device Connectivity Daemon
+After=network-online.target avahi-daemon.service
+Wants=network-online.target
+
+[Service]
+Type=dbus
+BusName=com.gammagamma.armada.Daemon
+ExecStart=/usr/bin/armada-daemon
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

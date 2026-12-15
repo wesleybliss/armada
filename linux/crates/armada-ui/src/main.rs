@@ -18,8 +18,16 @@ use crate::ui::UiHandles;
 
 const APP_ID: &str = "com.gammagamma.armada.Desktop";
 
+#[derive(Debug, PartialEq, Eq)]
 enum LaunchAction {
     Main,
+    Settings,
+    Messages {
+        device_id: String,
+    },
+    SendFiles {
+        device_id: String,
+    },
     Sms {
         device_id: Option<String>,
         thread_key: Option<String>,
@@ -34,6 +42,21 @@ fn parse_launch_action(args: &[String]) -> LaunchAction {
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
+            "--settings" => return LaunchAction::Settings,
+            "--messages" => {
+                if let Some(did) = args.get(i + 1).filter(|s| !s.starts_with('-')) {
+                    return LaunchAction::Messages {
+                        device_id: did.clone(),
+                    };
+                }
+            }
+            "--send-files" => {
+                if let Some(did) = args.get(i + 1).filter(|s| !s.starts_with('-')) {
+                    return LaunchAction::SendFiles {
+                        device_id: did.clone(),
+                    };
+                }
+            }
             "--open-sms" => {
                 if let (Some(did), Some(tk)) = (args.get(i + 1), args.get(i + 2)) {
                     return LaunchAction::Sms {
@@ -133,6 +156,19 @@ fn main() -> glib::ExitCode {
 
         match parse_launch_action(&args) {
             LaunchAction::Main => ui::open_main_window(&h, startup_id),
+            LaunchAction::Settings => {
+                ui::open_main_window_with_action(&h, Some(ui::PendingUiAction::Settings), startup_id)
+            }
+            LaunchAction::Messages { device_id } => ui::open_main_window_with_action(
+                &h,
+                Some(ui::PendingUiAction::Messages(device_id)),
+                startup_id,
+            ),
+            LaunchAction::SendFiles { device_id } => ui::open_main_window_with_action(
+                &h,
+                Some(ui::PendingUiAction::SendFiles(device_id)),
+                startup_id,
+            ),
             LaunchAction::Sms {
                 device_id,
                 thread_key,
@@ -146,4 +182,55 @@ fn main() -> glib::ExitCode {
     });
 
     app.run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    #[test]
+    fn parses_launch_actions() {
+        assert_eq!(parse_launch_action(&s(&["armada-ui"])), LaunchAction::Main);
+        assert_eq!(
+            parse_launch_action(&s(&["armada-ui", "--settings"])),
+            LaunchAction::Settings
+        );
+        assert_eq!(
+            parse_launch_action(&s(&["armada-ui", "--messages", "dev-1"])),
+            LaunchAction::Messages {
+                device_id: "dev-1".into()
+            }
+        );
+        assert_eq!(
+            parse_launch_action(&s(&["armada-ui", "--send-files", "dev-2"])),
+            LaunchAction::SendFiles {
+                device_id: "dev-2".into()
+            }
+        );
+        assert_eq!(
+            parse_launch_action(&s(&["armada-ui", "--sms", "dev-3"])),
+            LaunchAction::Sms {
+                device_id: Some("dev-3".into()),
+                thread_key: None
+            }
+        );
+        assert_eq!(
+            parse_launch_action(&s(&["armada-ui", "--open-sms", "dev-3", "t-9"])),
+            LaunchAction::Sms {
+                device_id: Some("dev-3".into()),
+                thread_key: Some("t-9".into())
+            }
+        );
+        assert_eq!(
+            parse_launch_action(&s(&["armada-ui", "--quick-reply", "dev-3", "t-9"])),
+            LaunchAction::QuickReply {
+                device_id: "dev-3".into(),
+                thread_key: "t-9".into()
+            }
+        );
+    }
 }

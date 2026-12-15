@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=com.gammagamma.armada.Daemon
+Exec=/usr/bin/armada-daemon
+SystemdService=armada-daemon.service

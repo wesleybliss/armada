@@ -37,6 +37,44 @@ armada/
 
 ---
 
+## Installing a Release (Linux)
+
+Download the package for your distro and architecture (`x86_64`/`amd64` or `aarch64`/`arm64`) from [GitHub Releases](https://github.com/wesleybliss/armada/releases). Every package includes `armada-daemon`, `armada-ui`, `armada-cli`, the systemd user unit + preset, D-Bus activation, desktop entry + icons, the `armada@gammagamma.co` GNOME Shell extension, Nautilus right-click integration, and the `firewalld` service definition.
+
+- **Fedora / RHEL (`dnf`)**:
+  ```bash
+  sudo dnf install ./armada-*.rpm
+  sudo firewall-cmd --add-service=armada --permanent && sudo firewall-cmd --reload
+  # If you previously ran install-gnome-extension.sh locally, remove the ~/.local copy so it doesn't shadow the RPM:
+  rm -rf ~/.local/share/gnome-shell/extensions/armada@gammagamma.co
+  systemctl --user enable --now armada-daemon.service
+  # After logging out and back in on Wayland (if newly installed):
+  gnome-extensions enable armada@gammagamma.co
+  ```
+- **Debian / Ubuntu (`apt`)**:
+  ```bash
+  sudo apt install ./armada_*.deb
+  systemctl --user enable --now armada-daemon.service
+  ```
+- **Arch Linux (`pacman`)**:
+  ```bash
+  sudo pacman -U ./armada-*.pkg.tar.zst
+  systemctl --user enable --now armada-daemon.service
+  ```
+
+### Cutting a Release
+
+`bin/release.sh` bumps `[workspace.package].version` in `linux/Cargo.toml`, commits it, creates tag `vX.Y.Z`, and pushes both to trigger `.github/workflows/release.yml` (which builds `.rpm`, `.deb`, `.pkg.tar.zst`, `.tar.gz`, `.zip`, and `SHA256SUMS` for `x86_64` and `aarch64`):
+
+```bash
+./bin/release.sh            # 0.1.0 -> 0.1.1 (patch)
+./bin/release.sh --minor    # 0.1.0 -> 0.2.0
+./bin/release.sh --major    # 0.1.0 -> 1.0.0
+./bin/release.sh -n         # dry run
+```
+
+---
+
 ## Building & Running
 
 ### Linux (Fedora)
@@ -143,11 +181,26 @@ Armada can mirror incoming Android SMS, MMS, and RCS notifications to Linux with
 3. Tap **Notification Access** and enable Armada *(required to capture RCS, group chats, avatars, and RCS-preserving inline replies via Google Messages; on sideloaded APKs, tap App Info → ⋮ → Allow restricted settings first if blocked)*.
 4. Optionally tap **SMS & Contacts Access** to view full SMS/MMS thread history, contact photos, and enable `SmsManager` fallback when no notification is active.
 
-### Linux Desktop & Optional GNOME Shell Inline-Reply Extension
+### Linux Desktop & GNOME Shell Extension
 - **Out of the box**: `armada-daemon` posts `org.freedesktop.Notifications` alerts with sender avatars, rich markup, `"Copy <code>"` OTP actions, native `inline-reply` (KDE/SwayNC), or a `"Reply"` action opening a focused GTK4 quick-reply popup (GNOME). Clicking any notification opens the standalone **Armada SMS** split-view window.
-- **GNOME Shell Inline Reply Extension (optional, GNOME 47–50)**: adds a native text input directly inside GNOME Shell's notification banner:
+- **Armada GNOME Shell Extension (`armada@gammagamma.co`, GNOME 47–51)**:
+  - **Quick Settings "Armada" panel tile**: shows connected devices with live battery icons & percentage tooltips, unread SMS badge, active file transfers with cancel controls, inline pairing approval/rejection, `Messaging`, `Messages`, `Send Clipboard`, `Send Files`, `Scan for Devices`, `Open Downloads`, and `Open Armada`.
+  - **Optional Top-Bar Device Indicators**: switch in extension preferences (`gnome-extensions prefs armada@gammagamma.co`) to show per-device top-bar icons with compact action menus.
+  - **Native SMS/RCS Inline Reply, Pairing, & Low Battery Notifications**: puts a native text entry + OTP copy button right inside GNOME Shell notification banners, interactive Approve/Reject buttons on pairing notifications, and configurable low-battery alerts.
+  - **Global Keyboard Shortcuts & Nautilus Integration**: bind shortcuts in preferences and send files directly via right-click in GNOME Files (when `nautilus-python` is installed).
   ```bash
   ./linux/packaging/install-gnome-extension.sh
-  # Log out and back in on Wayland, then:
-  gnome-extensions enable armada-sms-reply@gammagamma.co
+  # Log out and back in on Wayland if newly installed, then:
+  gnome-extensions enable armada@gammagamma.co
+  ```
+- **Testing the extension without logging out**: run an isolated nested GNOME Shell session (`dbus-run-session` + temporary `XDG_DATA_HOME` / `XDG_CONFIG_HOME`, leaving your desktop session and `dconf` untouched):
+  ```bash
+  # Interactive windowed Wayland session (requires Fedora's `mutter-devkit` package)
+  ./linux/packaging/test-gnome-extension.sh --windowed --demo-sms
+
+  # Or use your real compiled `armada-daemon` instead of the mock daemon
+  ./linux/packaging/test-gnome-extension.sh --windowed --real-daemon
+
+  # Automated headless virtual-monitor test suite (no extra packages needed)
+  ./linux/packaging/test-gnome-extension.sh --headless
   ```

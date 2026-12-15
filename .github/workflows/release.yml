@@ -1,0 +1,143 @@
+# Cuts a GitHub release: tag `vX.Y.Z` via `./bin/release.sh [--minor|--major]`,
+# or run this workflow by hand (leave version empty for the next patch).
+# Builds Linux packages for x86_64 and aarch64 (rpm, deb, pkg.tar.zst, tar.gz, zip)
+# and publishes them with SHA256SUMS.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version, like 0.2.0 (empty: the next patch after the latest release)"
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      tag: ${{ steps.v.outputs.tag }}
+    steps:
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INPUT: ${{ inputs.version }}
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then
+              version="${GITHUB_REF_NAME#v}"
+          elif [ -n "$INPUT" ]; then
+              version="${INPUT#v}"
+          else
+              latest=$(gh release list --limit 1 --json tagName --jq '.[0].tagName // empty')
+              latest="${latest#v}"
+              if [ -z "$latest" ]; then
+                  version=0.1.0
+              else
+                  IFS=. read -r major minor patch <<<"${latest%%-*}"
+                  version="$major.$minor.$((patch + 1))"
+              fi
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          echo "Releasing v$version"
+
+  linux:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-latest }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "linux -> target"
+
+      - name: Sync workspace version into linux/Cargo.toml
+        run: |
+          tmp=$(mktemp)
+          awk -v next_ver="$VERSION" '
+            /^\[workspace\.package\]/ { in_sec=1; print; next }
+            /^\[/ { in_sec=0; print; next }
+            in_sec && !done && /^version[[:space:]]*=/ {
+              sub(/"[^"]*"/, "\"" next_ver "\"")
+              done=1
+            }
+            { print }
+          ' linux/Cargo.toml > "$tmp"
+          mv "$tmp" linux/Cargo.toml
+
+      - name: Install dependencies and nfpm
+        run: |
+          case "$(uname -m)" in
+            aarch64|arm64) nfpm_arch=arm64 ;;
+            *) nfpm_arch=x86_64 ;;
+          esac
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v2.49.0/nfpm_2.49.0_Linux_${nfpm_arch}.tar.gz" \
+            | sudo tar -xz -C /usr/local/bin nfpm
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev libglib2.0-bin pkg-config zip
+
+      - name: Test
+        run: cd linux && cargo test --workspace
+
+      - name: Build release
+        run: |
+          cd linux && cargo build --workspace --release
+          strip target/release/armada-daemon target/release/armada-ui target/release/armada-cli
+
+      - name: Package
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          ./linux/packaging/package.sh tar.gz zip deb rpm archlinux
+          ls -la dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: |
+            dist/Armada-*-linux-*.tar.gz
+            dist/Armada-*-linux-*.zip
+            dist/armada_*.deb
+            dist/armada-*.rpm
+            dist/armada-*.pkg.tar.zst
+
+  publish:
+    needs: [version, linux]
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          ls -la dist
+          cd dist && sha256sum * > SHA256SUMS
+
+      - name: Release
+        run: |
+          gh release create "${{ needs.version.outputs.tag }}" dist/* \
+            --target "${{ github.sha }}" \
+            --title "${{ needs.version.outputs.tag }}" \
+            --generate-notes

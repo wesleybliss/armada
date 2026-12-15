@@ -1,0 +1,170 @@
+/* Device Menu in Quick Settings & Panel Indicators */
+.armada-device-section {
+}
+
+.armada-device-name {
+    font-weight: bold;
+}
+
+.armada-device-menu .popup-separator-menu-item {
+    margin-left: 0;
+    margin-right: 0;
+}
+
+.armada-device-battery {
+    spacing: 4px;
+}
+
+.armada-device-battery StLabel {
+    font-size: 0.75em;
+}
+
+.armada-device-battery StIcon {
+    icon-size: 16px;
+}
+
+.armada-device-status {
+    font-size: 0.75em;
+    opacity: 0.65;
+}
+
+.armada-unread-badge {
+    background-color: -st-accent-color;
+    color: -st-accent-fg-color;
+    border-radius: 99px;
+    padding: 1px 7px;
+    font-size: 0.75em;
+    font-weight: bold;
+}
+
+.armada-empty-item {
+    opacity: 0.65;
+}
+
+/* Panel Device Indicator */
+.armada-device-indicator {
+    -st-icon-style: symbolic;
+}
+
+.armada-icon-box {
+    margin: 0 1.5em 0.5em;
+    spacing: 6px;
+}
+
+.armada-icon-button {
+    border-radius: 99px;
+    padding: 0.5em;
+}
+
+.armada-icon-button:hover,
+.armada-icon-button:focus {
+    background-color: rgba(255, 255, 255, 0.125);
+}
+
+.armada-icon-button StIcon {
+    icon-size: 1.1em;
+}
+
+/* Pairing Requests */
+.armada-pair-box {
+    spacing: 6px;
+    padding: 2px 0;
+}
+
+.armada-pair-header {
+    spacing: 8px;
+}
+
+.armada-pair-code {
+    font-family: monospace;
+    font-weight: bold;
+    font-size: 0.9em;
+}
+
+.armada-pair-actions {
+    spacing: 8px;
+}
+
+.armada-pair-approve,
+.armada-pair-reject {
+    padding: 4px 10px;
+    border-radius: 8px;
+    font-weight: bold;
+}
+
+/* Active File Transfers */
+.armada-transfer-row {
+    spacing: 8px;
+}
+
+.armada-transfer-label {
+    font-size: 0.85em;
+    opacity: 0.85;
+}
+
+.armada-transfer-cancel {
+    border-radius: 99px;
+    padding: 3px;
+}
+
+.armada-transfer-cancel:hover,
+.armada-transfer-cancel:focus {
+    background-color: rgba(255, 255, 255, 0.125);
+}
+
+/* Tooltips */
+.armada-tooltip {
+    border-radius: 6px;
+    min-width: 0;
+    min-height: 0;
+    padding: 6px 10px;
+}
+
+.armada-tooltip > StBoxLayout {
+    spacing: 6px;
+}
+
+.armada-tooltip StIcon {
+    icon-size: 16px;
+}
+
+.armada-tooltip StLabel {
+    font-weight: normal;
+    text-align: left;
+}
+
+.armada-tooltip StLabel:rtl {
+    text-align: right;
+}
+
+/* SMS/RCS Inline Quick-Reply Notifications */
+.armada-sms-reply-box {
+    spacing: 6px;
+    padding-top: 4px;
+}
+
+.armada-sms-reply-row {
+    spacing: 6px;
+}
+
+.armada-sms-reply-entry {
+    min-height: 28px;
+    padding: 4px 10px;
+    border-radius: 8px;
+}
+
+.armada-sms-reply-send {
+    padding: 4px 12px;
+    border-radius: 8px;
+    font-weight: bold;
+}
+
+.armada-sms-otp-btn {
+    padding: 4px 10px;
+    border-radius: 8px;
+}
+
+.armada-sms-reply-error {
+    color: #ff7b63;
+    font-size: 0.85em;
+}

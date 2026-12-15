@@ -1,0 +1,98 @@
+# deb, rpm, and archlinux: `linux/packaging/package.sh deb|rpm|archlinux`
+# Env: VERSION, GOARCH, BIN_DIR, EXT_STAGE, METAINFO
+name: armada
+arch: ${GOARCH}
+platform: linux
+version: ${VERSION}
+version_schema: semver
+section: net
+priority: optional
+maintainer: GAMMA GAMMA <gammagammaco@gmail.com>
+description: |
+  Cross-device connectivity and file sharing between Linux and Android.
+  Includes armada-daemon, GTK4/libadwaita desktop app, CLI, GNOME Shell extension, and Nautilus integration.
+homepage: https://github.com/wesleybliss/armada
+license: Proprietary
+contents:
+  - src: ${BIN_DIR}/armada-daemon
+    dst: /usr/bin/armada-daemon
+    expand: true
+    file_info:
+      mode: 0755
+  - src: ${BIN_DIR}/armada-ui
+    dst: /usr/bin/armada-ui
+    expand: true
+    file_info:
+      mode: 0755
+  - src: ${BIN_DIR}/armada-cli
+    dst: /usr/bin/armada-cli
+    expand: true
+    file_info:
+      mode: 0755
+  - src: linux/packaging/systemd/armada-daemon.service
+    dst: /usr/lib/systemd/user/armada-daemon.service
+    file_info:
+      mode: 0644
+  - src: linux/packaging/systemd/90-armada.preset
+    dst: /usr/lib/systemd/user-preset/90-armada.preset
+    file_info:
+      mode: 0644
+  - src: linux/packaging/dbus/com.gammagamma.armada.Daemon.service
+    dst: /usr/share/dbus-1/services/com.gammagamma.armada.Daemon.service
+    file_info:
+      mode: 0644
+  - src: linux/packaging/com.gammagamma.armada.Desktop.desktop
+    dst: /usr/share/applications/com.gammagamma.armada.Desktop.desktop
+    file_info:
+      mode: 0644
+  - src: ${METAINFO}
+    dst: /usr/share/metainfo/com.gammagamma.armada.Desktop.metainfo.xml
+    expand: true
+    file_info:
+      mode: 0644
+  - src: linux/packaging/icons/hicolor
+    dst: /usr/share/icons/hicolor
+    type: tree
+  - src: ${EXT_STAGE}
+    dst: /usr/share/gnome-shell/extensions/armada@gammagamma.co
+    type: tree
+    expand: true
+  - src: linux/nautilus-extension/nautilus-armada.py
+    dst: /usr/share/nautilus-python/extensions/nautilus-armada.py
+    file_info:
+      mode: 0644
+  - src: linux/packaging/firewalld/armada.xml
+    dst: /usr/lib/firewalld/services/armada.xml
+    file_info:
+      mode: 0644
+scripts:
+  postinstall: linux/packaging/scripts/postinstall.sh
+  postremove: linux/packaging/scripts/postremove.sh
+overrides:
+  rpm:
+    depends:
+      - gtk4
+      - libadwaita
+      - xdg-utils
+    recommends:
+      - avahi
+      - upower
+      - nautilus-python
+  deb:
+    depends:
+      - libgtk-4-1
+      - libadwaita-1-0
+      - xdg-utils
+    recommends:
+      - avahi-daemon
+      - upower
+      - python3-nautilus
+  archlinux:
+    depends:
+      - gtk4
+      - libadwaita
+      - xdg-utils
+    recommends:
+      - avahi
+      - upower
+      - python-nautilus

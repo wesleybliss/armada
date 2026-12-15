@@ -28,6 +28,13 @@ struct OpenMessagesDialog {
     last_count: usize,
 }
 
+#[derive(Debug, Clone)]
+pub enum PendingUiAction {
+    Settings,
+    Messages(String),
+    SendFiles(String),
+}
+
 #[derive(Clone)]
 struct OpenSettingsDialog {
     dialog: adw::PreferencesDialog,
@@ -46,6 +53,7 @@ pub struct AppState {
     pub incoming_pairs: Vec<PendingPairInfo>,
     open_messages: Option<OpenMessagesDialog>,
     open_settings: Option<OpenSettingsDialog>,
+    pending_action: Option<PendingUiAction>,
     pub sms: SmsUiStore,
 
     incoming_rows: Vec<gtk::Widget>,
@@ -67,6 +75,7 @@ impl AppState {
             incoming_pairs: Vec::new(),
             open_messages: None,
             open_settings: None,
+            pending_action: None,
             sms: SmsUiStore::default(),
             incoming_rows: Vec::new(),
             paired_rows: Vec::new(),
@@ -136,6 +145,42 @@ pub fn init_app(
     });
 
     handles
+}
+
+pub fn open_main_window_with_action(
+    h: &UiHandles,
+    action: Option<PendingUiAction>,
+    startup_id: Option<String>,
+) {
+    open_main_window(h, startup_id);
+    if let Some(act) = action {
+        if h.state.borrow().online {
+            dispatch_pending_action(h, act);
+        } else {
+            h.state.borrow_mut().pending_action = Some(act);
+        }
+    }
+}
+
+fn dispatch_pending_action(h: &UiHandles, action: PendingUiAction) {
+    match action {
+        PendingUiAction::Settings => show_settings_dialog(h),
+        PendingUiAction::Messages(device_id) => open_messages_dialog(h, &device_id),
+        PendingUiAction::SendFiles(device_id) => {
+            let (is_auth, peer_name) = {
+                let st = h.state.borrow();
+                (
+                    st.is_peer_authenticated(&device_id),
+                    st.peer_name(&device_id),
+                )
+            };
+            if is_auth {
+                open_send_files_dialog(h, &device_id, &peer_name);
+            } else {
+                show_toast(h, &format!("{peer_name} must be online to send files"));
+            }
+        }
+    }
 }
 
 pub fn open_main_window(h: &UiHandles, startup_id: Option<String>) {
@@ -370,6 +415,10 @@ fn handle_ui_event(h: &UiHandles, event: UiEvent) {
             sync_open_messages_dialog(h);
             sync_open_settings_dialog(h);
             sms_ui::on_daemon_online(h);
+            let pending = h.state.borrow_mut().pending_action.take();
+            if let Some(act) = pending {
+                dispatch_pending_action(h, act);
+            }
         }
         UiEvent::DaemonOffline { reason } => {
             tracing::debug!("Daemon offline: {reason}");

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<service>
+  <short>Armada</short>
+  <description>Cross-device connectivity and file sharing between Linux and Android</description>
+  <port port="51716" protocol="tcp"/>
+  <port port="51717" protocol="udp"/>
+</service>

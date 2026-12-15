@@ -18,3 +18,9 @@ android/.idea/
 tests/**/__pycache__/
 *.pyc
 .DS_Store
+
+# GNOME Extension compiled schemas
+gschemas.compiled
+
+# Release packaging output
+/dist/

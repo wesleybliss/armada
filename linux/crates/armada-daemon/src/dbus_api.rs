@@ -353,6 +353,48 @@ impl DaemonDbus {
         Ok(())
     }
 
+    async fn open_app(&self, page: String, activation_token: String) -> fdo::Result<()> {
+        let tok = if activation_token.trim().is_empty() {
+            None
+        } else {
+            Some(activation_token.as_str())
+        };
+        if page.trim() == "settings" {
+            spawn_armada_ui(&["--settings"], tok);
+        } else {
+            spawn_armada_ui(&[], tok);
+        }
+        Ok(())
+    }
+
+    async fn open_messages(&self, device_id: String, activation_token: String) -> fdo::Result<()> {
+        let tok = if activation_token.trim().is_empty() {
+            None
+        } else {
+            Some(activation_token.as_str())
+        };
+        if device_id.trim().is_empty() {
+            spawn_armada_ui(&[], tok);
+        } else {
+            spawn_armada_ui(&["--messages", &device_id], tok);
+        }
+        Ok(())
+    }
+
+    async fn open_send_files(&self, device_id: String, activation_token: String) -> fdo::Result<()> {
+        let tok = if activation_token.trim().is_empty() {
+            None
+        } else {
+            Some(activation_token.as_str())
+        };
+        if device_id.trim().is_empty() {
+            spawn_armada_ui(&[], tok);
+        } else {
+            spawn_armada_ui(&["--send-files", &device_id], tok);
+        }
+        Ok(())
+    }
+
     async fn dismiss_sms_notification(
         &self,
         device_id: String,

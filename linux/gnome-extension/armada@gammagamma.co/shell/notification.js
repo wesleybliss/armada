@@ -3,16 +3,15 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import St from 'gi://St';
 
-import { Extension, InjectionManager } from 'resource:///org/gnome/shell/extensions/extension.js';
+import { InjectionManager } from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as MessageTray from 'resource:///org/gnome/shell/ui/messageTray.js';
 
+import { evaluateLowBatteryTransition, isDeviceConnected } from './helpers.js';
+import { getActivationToken, getArmadaIcon, makeBoxLayout } from './utils.js';
+
 const NOTIFIER_BUS_NAME = 'com.gammagamma.armada.GnomeNotifier';
 const NOTIFIER_OBJECT_PATH = '/com/gammagamma/armada/GnomeNotifier';
-
-const DAEMON_BUS_NAME = 'com.gammagamma.armada.Daemon';
-const DAEMON_OBJECT_PATH = '/com/gammagamma/armada/Daemon';
-const DAEMON_INTERFACE = 'com.gammagamma.armada.Daemon';
 
 const NOTIFIER_IFACE_XML = `
 <node>
@@ -27,38 +26,47 @@ const NOTIFIER_IFACE_XML = `
   </interface>
 </node>`;
 
-export default class ArmadaSmsReplyExtension extends Extension {
-    enable() {
+export class ArmadaNotificationManager {
+    constructor({ extensionPath, daemon, settings }) {
+        this._extensionPath = extensionPath;
+        this._daemon = daemon;
+        this._settings = settings;
+
         this._injectionManager = new InjectionManager();
         this._source = null;
         this._notificationsByKey = new Map();
         this._notificationsByThread = new Map();
+        this._pairingNotifications = new Map();
+        this._batteryStates = new Map();
         this._dbusImpl = null;
         this._busOwnerId = 0;
+        this._destroyed = false;
+        this._daemonSignalIds = [];
 
         this._installMessageTrayOverrides();
         this._exportDbusService();
-    }
 
-    disable() {
-        if (this._busOwnerId) {
-            Gio.bus_unown_name(this._busOwnerId);
-            this._busOwnerId = 0;
-        }
-        if (this._dbusImpl) {
-            this._dbusImpl.unexport();
-            this._dbusImpl = null;
-        }
-        if (this._injectionManager) {
-            this._injectionManager.clear();
-            this._injectionManager = null;
-        }
-        if (this._source) {
-            this._source.destroy(MessageTray.NotificationDestroyedReason.SOURCE_CLOSED);
-            this._source = null;
-        }
-        this._notificationsByKey.clear();
-        this._notificationsByThread.clear();
+        this._daemonSignalIds.push(
+            this._daemon.connect('pairing-requested', (_d, reqJson) => {
+                this._onPairingRequested(reqJson);
+            }),
+            this._daemon.connect('pending-pairs-changed', () => {
+                this._reconcilePairingNotifications();
+            }),
+            this._daemon.connect('devices-changed', () => {
+                this._checkLowBattery();
+            }),
+            this._daemon.connect('online-changed', () => {
+                if (!this._daemon.online) {
+                    this._batteryStates.clear();
+                    for (const notif of this._pairingNotifications.values()) {
+                        if (!notif._destroyed)
+                            notif.destroy(MessageTray.NotificationDestroyedReason.SOURCE_CLOSED);
+                    }
+                    this._pairingNotifications.clear();
+                }
+            }),
+        );
     }
 
     _exportDbusService() {
@@ -80,7 +88,7 @@ export default class ArmadaSmsReplyExtension extends Extension {
 
         const source = new MessageTray.Source({
             title: 'Armada',
-            iconName: 'com.gammagamma.armada.Desktop',
+            icon: getArmadaIcon(this._extensionPath),
             policy: new MessageTray.NotificationApplicationPolicy('com.gammagamma.armada.Desktop'),
         });
         source.connect('destroy', () => {
@@ -93,11 +101,14 @@ export default class ArmadaSmsReplyExtension extends Extension {
     }
 
     ShowSmsNotification(payloadJson) {
+        if (!this._settings.get_boolean('enable-sms-inline-reply'))
+            return false;
+
         let payload;
         try {
             payload = JSON.parse(payloadJson);
         } catch (e) {
-            logError(e, 'ArmadaSmsReply: invalid notification JSON');
+            logError(e, 'Armada: invalid SMS notification JSON');
             return false;
         }
 
@@ -142,14 +153,15 @@ export default class ArmadaSmsReplyExtension extends Extension {
             const meta = notification._armadaSms;
             if (!meta)
                 return;
-            this._callDaemon('OpenSmsChat', new GLib.Variant('(sss)', [
+            this._daemon.openSmsChat(
                 meta.device_id || '',
                 meta.thread_key || '',
-                '',
-            ]));
+                getActivationToken(),
+            );
         });
 
         notification.connect('destroy', (_n, reason) => {
+            notification._destroyed = true;
             const meta = notification._armadaSms;
             if (!meta)
                 return;
@@ -159,11 +171,11 @@ export default class ArmadaSmsReplyExtension extends Extension {
                 this._notificationsByThread.delete(threadMapKey);
 
             if (reason === MessageTray.NotificationDestroyedReason.DISMISSED) {
-                this._callDaemon('DismissSmsNotification', new GLib.Variant('(sss)', [
+                this._daemon.dismissSmsNotification(
                     meta.device_id || '',
                     meta.notification_key || '',
                     meta.thread_key || '',
-                ]));
+                );
             }
         });
 
@@ -179,8 +191,103 @@ export default class ArmadaSmsReplyExtension extends Extension {
             notification.destroy(MessageTray.NotificationDestroyedReason.SOURCE_CLOSED);
     }
 
+    _onPairingRequested(reqJson) {
+        if (this._destroyed || !this._settings.get_boolean('notify-pairing-requests'))
+            return;
+
+        let req;
+        try {
+            req = JSON.parse(reqJson);
+        } catch (_e) {
+            return;
+        }
+        if (!req?.incoming || !req.device_id)
+            return;
+
+        const existing = this._pairingNotifications.get(req.device_id);
+        if (existing && !existing._destroyed)
+            return;
+
+        const source = this._ensureSource();
+        const notification = new MessageTray.Notification({
+            source,
+            title: 'Armada Pairing Request',
+            body: `${req.device_name || req.device_id} wants to pair (code ${req.verification_code || ''})`,
+            gicon: getArmadaIcon(this._extensionPath),
+            urgency: MessageTray.Urgency.HIGH,
+        });
+
+        notification.addAction('Approve', () => {
+            this._daemon.approvePair(req.device_id);
+        });
+        notification.addAction('Reject', () => {
+            this._daemon.rejectPair(req.device_id);
+        });
+        notification.connect('activated', () => {
+            this._daemon.openApp('', getActivationToken());
+        });
+        notification.connect('destroy', () => {
+            notification._destroyed = true;
+            if (this._pairingNotifications.get(req.device_id) === notification)
+                this._pairingNotifications.delete(req.device_id);
+        });
+
+        this._pairingNotifications.set(req.device_id, notification);
+        source.addNotification(notification);
+    }
+
+    _reconcilePairingNotifications() {
+        if (this._destroyed)
+            return;
+        const activeIds = new Set(this._daemon.pendingPairs.map(p => p.device_id));
+        for (const [id, notif] of this._pairingNotifications.entries()) {
+            if (!activeIds.has(id)) {
+                if (!notif._destroyed)
+                    notif.destroy(MessageTray.NotificationDestroyedReason.SOURCE_CLOSED);
+                this._pairingNotifications.delete(id);
+            }
+        }
+    }
+
+    _checkLowBattery() {
+        if (this._destroyed)
+            return;
+        const enabled = this._settings.get_boolean('low-battery-notification');
+        const threshold = this._settings.get_int('low-battery-threshold');
+        const currentIds = new Set();
+
+        for (const dev of this._daemon.devices) {
+            if (!dev?.device_id)
+                continue;
+            currentIds.add(dev.device_id);
+
+            if (!isDeviceConnected(dev))
+                continue;
+
+            const prev = this._batteryStates.get(dev.device_id);
+            const { notify, nextState } = evaluateLowBatteryTransition(prev, dev.battery, threshold);
+            this._batteryStates.set(dev.device_id, nextState);
+
+            if (enabled && notify) {
+                const source = this._ensureSource();
+                const notif = new MessageTray.Notification({
+                    source,
+                    title: `${dev.device_name || dev.device_id} Battery Low`,
+                    body: `Battery is at ${nextState.lastLevel}%`,
+                    iconName: 'battery-caution-symbolic',
+                });
+                source.addNotification(notif);
+            }
+        }
+
+        for (const id of Array.from(this._batteryStates.keys())) {
+            if (!currentIds.has(id))
+                this._batteryStates.delete(id);
+        }
+    }
+
     _installMessageTrayOverrides() {
-        const ext = this;
+        const manager = this;
 
         this._injectionManager.overrideMethod(
             MessageTray.MessageTray.prototype,
@@ -193,7 +300,7 @@ export default class ArmadaSmsReplyExtension extends Extension {
                     return;
 
                 this._armadaEntryFocused = false;
-                const actionBox = ext._buildInlineReplyWidget(this, this._notification, meta);
+                const actionBox = manager._buildInlineReplyWidget(this, this._notification, meta);
                 this._banner.setActionArea(actionBox);
                 this._banner.expand(false);
             },
@@ -229,8 +336,7 @@ export default class ArmadaSmsReplyExtension extends Extension {
     }
 
     _buildInlineReplyWidget(tray, notification, meta) {
-        const container = new St.BoxLayout({
-            vertical: true,
+        const container = makeBoxLayout(true, {
             x_expand: true,
             style_class: 'armada-sms-reply-box',
         });
@@ -239,7 +345,7 @@ export default class ArmadaSmsReplyExtension extends Extension {
         container.connect('button-press-event', () => Clutter.EVENT_STOP);
         container.connect('button-release-event', () => Clutter.EVENT_STOP);
 
-        const row = new St.BoxLayout({
+        const row = makeBoxLayout(false, {
             x_expand: true,
             style_class: 'armada-sms-reply-row',
         });
@@ -315,13 +421,13 @@ export default class ArmadaSmsReplyExtension extends Extension {
                 sendBtn.label = 'Sending…';
                 errorLabel.visible = false;
 
-                this._callDaemonReply(meta, text, (ok, errMsg) => {
+                this._daemon.replySms(meta, text, (ok, errMsg) => {
                     sending = false;
                     if (ok) {
                         tray._armadaEntryFocused = false;
                         if (!notification._destroyed)
                             notification.destroy(MessageTray.NotificationDestroyedReason.SOURCE_CLOSED);
-                    } else {
+                    } else if (!notification._destroyed) {
                         entry.reactive = true;
                         sendBtn.reactive = true;
                         sendBtn.label = 'Send';
@@ -367,56 +473,33 @@ export default class ArmadaSmsReplyExtension extends Extension {
         return container;
     }
 
-    _callDaemon(methodName, paramsVariant) {
-        Gio.DBus.session.call(
-            DAEMON_BUS_NAME,
-            DAEMON_OBJECT_PATH,
-            DAEMON_INTERFACE,
-            methodName,
-            paramsVariant,
-            null,
-            Gio.DBusCallFlags.NO_AUTO_START,
-            5000,
-            null,
-            (_conn, res) => {
-                try {
-                    Gio.DBus.session.call_finish(res);
-                } catch (_e) {
-                    // Best-effort call; ignore if daemon went away.
-                }
-            },
-        );
-    }
+    destroy() {
+        if (this._destroyed)
+            return;
+        this._destroyed = true;
 
-    _callDaemonReply(meta, body, callback) {
-        const params = new GLib.Variant('(sssass)', [
-            meta.device_id || '',
-            meta.thread_key || '',
-            meta.reply_key || '',
-            Array.isArray(meta.addresses) ? meta.addresses : [],
-            body,
-        ]);
+        for (const id of this._daemonSignalIds.splice(0))
+            this._daemon.disconnect(id);
 
-        Gio.DBus.session.call(
-            DAEMON_BUS_NAME,
-            DAEMON_OBJECT_PATH,
-            DAEMON_INTERFACE,
-            'ReplySms',
-            params,
-            new GLib.VariantType('(s)'),
-            Gio.DBusCallFlags.NO_AUTO_START,
-            12000,
-            null,
-            (_conn, res) => {
-                try {
-                    const out = Gio.DBus.session.call_finish(res);
-                    const [jsonStr] = out.deepUnpack();
-                    const parsed = JSON.parse(jsonStr);
-                    callback(!!parsed.ok, parsed.error || null);
-                } catch (e) {
-                    callback(false, e?.message || 'Daemon reply failed');
-                }
-            },
-        );
+        if (this._busOwnerId) {
+            Gio.bus_unown_name(this._busOwnerId);
+            this._busOwnerId = 0;
+        }
+        if (this._dbusImpl) {
+            this._dbusImpl.unexport();
+            this._dbusImpl = null;
+        }
+        if (this._injectionManager) {
+            this._injectionManager.clear();
+            this._injectionManager = null;
+        }
+        if (this._source) {
+            this._source.destroy(MessageTray.NotificationDestroyedReason.SOURCE_CLOSED);
+            this._source = null;
+        }
+        this._notificationsByKey.clear();
+        this._notificationsByThread.clear();
+        this._pairingNotifications.clear();
+        this._batteryStates.clear();
     }
 }

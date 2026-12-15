@@ -1,0 +1,9 @@
+{
+    "name": "Armada",
+    "description": "Integrates Armada devices into GNOME Shell with a Quick Settings device panel, live battery and transfer status, optional top-bar device indicators, native SMS/RCS inline quick-reply notifications, clipboard sharing, pairing approvals, and keyboard shortcuts.",
+    "version": 2,
+    "shell-version": ["47", "48", "49", "50", "51"],
+    "url": "https://github.com/gammagamma/armada",
+    "uuid": "armada@gammagamma.co",
+    "settings-schema": "org.gnome.shell.extensions.armada"
+}

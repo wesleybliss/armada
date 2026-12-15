@@ -1,8 +1,0 @@
-{
-    "name": "Armada SMS Quick Reply",
-    "description": "Adds an inline quick-reply input box, OTP copy button, and sender avatar support to Armada SMS/RCS notifications in GNOME Shell.",
-    "version": 1,
-    "shell-version": ["47", "48", "49", "50"],
-    "url": "https://github.com/gammagamma/armada",
-    "uuid": "armada-sms-reply@gammagamma.co"
-}

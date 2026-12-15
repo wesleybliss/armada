@@ -1,0 +1,56 @@
+# Every push to master and pull request: tests, extension validation, and Linux package build.
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "linux -> target"
+
+      - name: Install dependencies and nfpm
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev libglib2.0-bin pkg-config zip
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v2.49.0/nfpm_2.49.0_Linux_x86_64.tar.gz" \
+            | sudo tar -xz -C /usr/local/bin nfpm
+
+      - name: Test Rust workspace
+        run: cd linux && cargo test --workspace
+
+      - name: Validate GNOME extension and packaging scripts
+        run: |
+          glib-compile-schemas --strict --dry-run linux/gnome-extension/armada@gammagamma.co/schemas
+          for f in linux/gnome-extension/armada@gammagamma.co/extension.js \
+                   linux/gnome-extension/armada@gammagamma.co/prefs.js \
+                   linux/gnome-extension/armada@gammagamma.co/shell/*.js; do
+            node --input-type=module --check < "$f"
+          done
+          python3 -m py_compile \
+            linux/nautilus-extension/nautilus-armada.py \
+            linux/packaging/mock-armada-daemon.py
+          bash -n \
+            bin/release.sh \
+            linux/packaging/package.sh \
+            linux/packaging/install-gnome-extension.sh \
+            linux/packaging/test-gnome-extension.sh \
+            linux/packaging/scripts/postinstall.sh \
+            linux/packaging/scripts/postremove.sh
+
+      - name: Build release and package
+        run: |
+          cd linux && cargo build --workspace --release
+          cd ..
+          ./linux/packaging/package.sh tar.gz zip deb rpm archlinux
+          ls -la dist/
