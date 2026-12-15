@@ -24,6 +24,7 @@ object ProtocolConstants {
     const val MAX_FRAME_LEN: Int = 1_048_576
     const val DATA_CHUNK_SIZE: Int = 65_536
     const val UDP_MAGIC: String = "ARMADA_DISC"
+    const val MAX_TEXT_MESSAGE_BYTES: Int = 16_384
 }
 
 val ArmadaJson: Json = Json {
@@ -189,6 +190,18 @@ data class FileCompletePayload(
 )
 
 @Serializable
+data class TextMessagePayload(
+    @SerialName("message_id") val messageId: String,
+    val text: String,
+)
+
+/** Returns true if [text] is a valid `text_message` body: 1..=16384 UTF-8 bytes. */
+fun isValidMessageText(text: String): Boolean {
+    if (text.isEmpty()) return false
+    return text.toByteArray(Charsets.UTF_8).size <= ProtocolConstants.MAX_TEXT_MESSAGE_BYTES
+}
+
+@Serializable
 data class ErrorPayload(
     val code: String,
     val message: String,
@@ -258,6 +271,11 @@ sealed interface ControlMessage {
         override val requiresAuthentication = true
     }
 
+    data class TextMessage(val payload: TextMessagePayload) : ControlMessage {
+        override val msgType = "text_message"
+        override val requiresAuthentication = true
+    }
+
     data class Error(val payload: ErrorPayload) : ControlMessage {
         override val msgType = "error"
         override val requiresAuthentication = false
@@ -277,6 +295,7 @@ sealed interface ControlMessage {
             is FileProgress -> ArmadaJson.encodeToJsonElement(payload)
             is FileCancel -> ArmadaJson.encodeToJsonElement(payload)
             is FileComplete -> ArmadaJson.encodeToJsonElement(payload)
+            is TextMessage -> ArmadaJson.encodeToJsonElement(payload)
             is Error -> ArmadaJson.encodeToJsonElement(payload)
         }
         return Envelope(
@@ -306,6 +325,7 @@ sealed interface ControlMessage {
                 "file_progress" -> FileProgress(ArmadaJson.decodeFromJsonElement(env.payload))
                 "file_cancel" -> FileCancel(ArmadaJson.decodeFromJsonElement(env.payload))
                 "file_complete" -> FileComplete(ArmadaJson.decodeFromJsonElement(env.payload))
+                "text_message" -> TextMessage(ArmadaJson.decodeFromJsonElement(env.payload))
                 "error" -> Error(ArmadaJson.decodeFromJsonElement(env.payload))
                 else -> throw ProtocolException("unknown control message type: ${env.type}")
             }

@@ -10,15 +10,18 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
 
 use armada_core::identity::{compute_sas, DeviceIdentity};
+use armada_core::messages::MAX_MESSAGE_HISTORY;
 use armada_core::protocol::{
     read_control_message, read_frame, read_json_frame, write_control_message, write_frame,
     write_json_frame, BatteryState, BatteryStatusPayload, ConnectionState, ControlMessage,
     DataStreamFooter, DataStreamHeader, DeviceType, FileAcceptPayload, FileOfferItem,
-    FileOfferPayload, HelloPayload, PairRequestPayload, PairResponsePayload, MAX_FRAME_LEN,
-    PROTOCOL_VERSION, STREAM_CONTROL, STREAM_DATA,
+    FileOfferPayload, HelloPayload, PairRequestPayload, PairResponsePayload, TextMessagePayload,
+    MAX_FRAME_LEN, MAX_TEXT_MESSAGE_BYTES, PROTOCOL_VERSION, STREAM_CONTROL, STREAM_DATA,
 };
 use armada_core::tls::{peer_cert_fingerprint, ArmadaTlsContext};
-use armada_core::{ArmadaConfig, ArmadaEvent, ArmadaNode, StaticBatteryProvider, TransferStatus};
+use armada_core::{
+    ArmadaConfig, ArmadaEvent, ArmadaNode, MessageDirection, StaticBatteryProvider, TransferStatus,
+};
 
 fn test_config(name: &str, dir: &Path) -> ArmadaConfig {
     let mut cfg = ArmadaConfig::with_dirs(name, dir.join("data"), dir.join("downloads"));
@@ -92,6 +95,19 @@ async fn protocol_framing_and_sas_determinism() {
     let bad_len = ((MAX_FRAME_LEN as u32) + 1).to_be_bytes();
     let mut bad_cur = &bad_len[..];
     assert!(read_frame(&mut bad_cur).await.is_err());
+
+    // TextMessage framing & auth flag
+    let txt = ControlMessage::TextMessage(TextMessagePayload {
+        message_id: "msg-1".into(),
+        text: "héllo \u{2603}".into(),
+    });
+    assert_eq!(txt.msg_type(), "text_message");
+    assert!(txt.requires_authentication());
+    let mut txt_buf = Vec::new();
+    write_control_message(&mut txt_buf, &txt).await.unwrap();
+    let mut txt_cur = &txt_buf[..];
+    let txt_decoded = read_control_message(&mut txt_cur).await.unwrap();
+    assert_eq!(txt, txt_decoded);
 }
 
 #[tokio::test]
@@ -216,6 +232,23 @@ async fn unpaired_auth_gate_rejects_privileged_messages() {
         ControlMessage::Error(e) => assert_eq!(e.code, "UNAUTHENTICATED"),
         other => panic!("expected UNAUTHENTICATED error, got {other:?}"),
     }
+
+    // Try TextMessage while unpaired
+    write_control_message(
+        &mut stream,
+        &ControlMessage::TextMessage(TextMessagePayload {
+            message_id: "m1".into(),
+            text: "hi".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    let err3 = read_control_message(&mut stream).await.unwrap();
+    match err3 {
+        ControlMessage::Error(e) => assert_eq!(e.code, "UNAUTHENTICATED"),
+        other => panic!("expected UNAUTHENTICATED error, got {other:?}"),
+    }
+    assert!(node_a.list_messages(None).await.is_empty());
 
     node_a.shutdown().await;
 }
@@ -901,5 +934,273 @@ async fn outgoing_transfer_stalled_ack_times_out_and_fails() {
     );
 
     srv_task.abort();
+    node_a.shutdown().await;
+}
+
+#[test]
+fn sweep_removes_only_stale_part_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let stale = dir.path().join(".photo.jpg.c51f8a2a.68ea1aa77bfc4fb7abe29b9cda22319b.armada.part");
+    let keep_a = dir.path().join("photo.jpg");
+    let keep_b = dir.path().join("notes.armada.part"); // not a hidden armada temp file
+    for p in [&stale, &keep_a, &keep_b] {
+        std::fs::write(p, b"x").unwrap();
+    }
+    assert_eq!(armada_core::transfer::sweep_stale_part_files(dir.path()), 1);
+    assert!(!stale.exists());
+    assert!(keep_a.exists() && keep_b.exists());
+}
+
+async fn pair_nodes(node_a: &ArmadaNode, node_b: &ArmadaNode) {
+    let mut rx_a = node_a.subscribe();
+    let mut rx_b = node_b.subscribe();
+    let info_a = node_a.local_info().await;
+    let info_b = node_b.local_info().await;
+    let b_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), info_b.tcp_port);
+
+    let (_id, sas_a) = node_a.request_pair_by_address(b_addr).await.unwrap();
+    let evt = wait_for_event(&mut rx_b, Duration::from_secs(5), |e| {
+        matches!(e, ArmadaEvent::PairingRequested { .. })
+    })
+    .await;
+    if let ArmadaEvent::PairingRequested {
+        verification_code, ..
+    } = evt
+    {
+        assert_eq!(verification_code, sas_a);
+    }
+    node_b.approve_pair(&info_a.device_id).await.unwrap();
+
+    wait_for_event(&mut rx_a, Duration::from_secs(5), |e| {
+        matches!(
+            e,
+            ArmadaEvent::PeerStateChanged { device_id, state: ConnectionState::ConnectedAuthenticated }
+            if device_id == &info_b.device_id
+        )
+    })
+    .await;
+    wait_for_event(&mut rx_b, Duration::from_secs(5), |e| {
+        matches!(
+            e,
+            ArmadaEvent::PeerStateChanged { device_id, state: ConnectionState::ConnectedAuthenticated }
+            if device_id == &info_a.device_id
+        )
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn text_messages_send_receive_history_and_validation() {
+    let dir_a = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+    let node_a = ArmadaNode::start(test_config("node-a", dir_a.path()), None)
+        .await
+        .unwrap();
+    let node_b = ArmadaNode::start(test_config("node-b", dir_b.path()), None)
+        .await
+        .unwrap();
+    let info_a = node_a.local_info().await;
+    let info_b = node_b.local_info().await;
+
+    // Unpaired send rejected locally
+    assert!(node_a.send_message(&info_b.device_id, "blocked").await.is_err());
+
+    pair_nodes(&node_a, &node_b).await;
+
+    let mut rx_a = node_a.subscribe();
+    let mut rx_b = node_b.subscribe();
+
+    // Local validation rejects empty and > 16384 UTF-8 bytes
+    assert!(node_a.send_message(&info_b.device_id, "").await.is_err());
+    assert!(node_a
+        .send_message(&info_b.device_id, &"x".repeat(MAX_TEXT_MESSAGE_BYTES + 1))
+        .await
+        .is_err());
+    assert!(node_a.list_messages(None).await.is_empty());
+
+    // Bidirectional UTF-8 messages
+    let sent_a = node_a
+        .send_message(&info_b.device_id, "hello \u{2603} from A")
+        .await
+        .unwrap();
+    assert_eq!(sent_a.direction, MessageDirection::Outgoing);
+    assert_eq!(sent_a.device_id, info_b.device_id);
+
+    wait_for_event(&mut rx_a, Duration::from_secs(5), |e| {
+        matches!(e, ArmadaEvent::MessageSent { message } if message.id == sent_a.id)
+    })
+    .await;
+    wait_for_event(&mut rx_b, Duration::from_secs(5), |e| {
+        matches!(e, ArmadaEvent::MessageReceived { message } if message.id == sent_a.id)
+    })
+    .await;
+
+    let got_b = node_b.list_messages(Some(&info_a.device_id)).await;
+    assert_eq!(got_b.len(), 1);
+    assert_eq!(got_b[0].direction, MessageDirection::Incoming);
+    assert_eq!(got_b[0].text, "hello \u{2603} from A");
+    assert!(node_b.list_messages(Some("nobody")).await.is_empty());
+
+    let sent_b = node_b
+        .send_message(&info_a.device_id, "reply from B")
+        .await
+        .unwrap();
+    wait_for_event(&mut rx_a, Duration::from_secs(5), |e| {
+        matches!(e, ArmadaEvent::MessageReceived { message } if message.id == sent_b.id)
+    })
+    .await;
+    assert_eq!(node_a.list_messages(None).await.len(), 2);
+
+    // Bounded history evicts oldest beyond 200
+    for i in 1..=205 {
+        node_a
+            .send_message(&info_b.device_id, &format!("msg {i}"))
+            .await
+            .unwrap();
+    }
+    let hist_a = node_a.list_messages(None).await;
+    assert_eq!(hist_a.len(), MAX_MESSAGE_HISTORY);
+    assert_eq!(hist_a.last().unwrap().text, "msg 205");
+    assert_eq!(hist_a.first().unwrap().text, "msg 6");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let h = node_b.list_messages(None).await;
+            if h.last().map(|m| m.text.as_str()) == Some("msg 205") {
+                assert_eq!(h.len(), MAX_MESSAGE_HISTORY);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    node_a.shutdown().await;
+    node_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn invalid_incoming_text_message_is_dropped_without_closing_connection() {
+    let dir_a = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+    let node_a = ArmadaNode::start(test_config("node-a", dir_a.path()), None)
+        .await
+        .unwrap();
+    let mut rx_a = node_a.subscribe();
+    let info_a = node_a.local_info().await;
+
+    let id_b = DeviceIdentity::load_or_create(&dir_b.path().join("data")).unwrap();
+    let tls_b = ArmadaTlsContext::new(&id_b).unwrap();
+    let tcp = TcpStream::connect(SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        info_a.tcp_port,
+    ))
+    .await
+    .unwrap();
+    let mut ctrl = tls_b
+        .connector
+        .connect(ArmadaTlsContext::dummy_server_name(), tcp)
+        .await
+        .unwrap();
+    ctrl.write_all(&[STREAM_CONTROL]).await.unwrap();
+    write_control_message(
+        &mut ctrl,
+        &ControlMessage::Hello(HelloPayload {
+            device_id: id_b.device_id.clone(),
+            device_name: "raw-client".into(),
+            device_type: DeviceType::Android,
+            protocol_version: PROTOCOL_VERSION,
+            tcp_port: 55557,
+            cert_fingerprint: id_b.cert_fingerprint.clone(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        read_control_message(&mut ctrl).await.unwrap(),
+        ControlMessage::Hello(_)
+    ));
+
+    let sas = compute_sas(&id_b.cert_fingerprint, &info_a.cert_fingerprint);
+    write_control_message(
+        &mut ctrl,
+        &ControlMessage::PairRequest(PairRequestPayload {
+            device_id: id_b.device_id.clone(),
+            device_name: "raw-client".into(),
+            device_type: DeviceType::Android,
+            cert_fingerprint: id_b.cert_fingerprint.clone(),
+            verification_code: sas,
+        }),
+    )
+    .await
+    .unwrap();
+    wait_for_event(&mut rx_a, Duration::from_secs(5), |e| {
+        matches!(e, ArmadaEvent::PairingRequested { .. })
+    })
+    .await;
+    node_a.approve_pair(&id_b.device_id).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(
+                read_control_message(&mut ctrl).await.unwrap(),
+                ControlMessage::PairResponse(PairResponsePayload { accepted: true, .. })
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    // Send empty and oversized messages, then a valid message on the same stream
+    write_control_message(
+        &mut ctrl,
+        &ControlMessage::TextMessage(TextMessagePayload {
+            message_id: "bad-1".into(),
+            text: "".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    write_control_message(
+        &mut ctrl,
+        &ControlMessage::TextMessage(TextMessagePayload {
+            message_id: "bad-2".into(),
+            text: "y".repeat(MAX_TEXT_MESSAGE_BYTES + 1),
+        }),
+    )
+    .await
+    .unwrap();
+    write_control_message(
+        &mut ctrl,
+        &ControlMessage::TextMessage(TextMessagePayload {
+            message_id: "good-1".into(),
+            text: "still here".into(),
+        }),
+    )
+    .await
+    .unwrap();
+
+    wait_for_event(&mut rx_a, Duration::from_secs(5), |e| {
+        matches!(e, ArmadaEvent::MessageReceived { message } if message.id == "good-1")
+    })
+    .await;
+    let msgs = node_a.list_messages(Some(&id_b.device_id)).await;
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].id, "good-1");
+    assert_eq!(msgs[0].text, "still here");
+    assert_eq!(
+        node_a
+            .list_peers()
+            .await
+            .into_iter()
+            .find(|p| p.device_id == id_b.device_id)
+            .unwrap()
+            .state,
+        ConnectionState::ConnectedAuthenticated
+    );
+
+    drop(ctrl);
     node_a.shutdown().await;
 }

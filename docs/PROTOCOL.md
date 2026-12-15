@@ -202,9 +202,18 @@ If `accepted == true`, receiver generates a single-use or transfer-scoped `auth_
 }
 ```
 
+13. `text_message` (authenticated only): a short text snippet sent to the peer. Fire-and-forget; there is no acknowledgement, read receipt, or delivery guarantee beyond the TLS stream.
+```json
+{
+  "message_id": "uuid-v4",
+  "text": "any UTF-8 text"   // 1..=16384 UTF-8 bytes
+}
+```
+Receivers MUST drop (and MAY log) messages with empty `text` or `text` longer than `16384` UTF-8 bytes, without closing the connection. Senders MUST reject such text locally. The message timestamp is the envelope `ts` (receivers may record local receive time for display). Messages are not persisted on the wire; each side keeps its own recent history (in memory) and may surface a notification for incoming messages.
+
 ### Strict Auth Gate
 On a connection in `ConnectedUnpaired` state, ONLY `hello`, `pair_request`, `pair_response`, `ping`, `pong`, and `error` are permitted.
-Receiving ANY other message (`unpair`, `battery_status`, `file_offer`, `file_accept`, `file_progress`, `file_cancel`, `file_complete`, etc.) on an unpaired connection MUST reply with `error(code="UNAUTHENTICATED")` and MUST NOT execute the action.
+Receiving ANY other message (`unpair`, `battery_status`, `file_offer`, `file_accept`, `file_progress`, `file_cancel`, `file_complete`, `text_message`, etc.) on an unpaired connection MUST reply with `error(code="UNAUTHENTICATED")` and MUST NOT execute the action.
 
 ### Simultaneous-Connect Tie-Breaker
 If Peer A and Peer B open control connections to each other simultaneously:

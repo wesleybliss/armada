@@ -184,6 +184,24 @@ pub struct PairByAddressResult {
     pub verification_code: String,
 }
 
+pub const MAX_TEXT_MESSAGE_BYTES: usize = 16_384;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageDirection {
+    Incoming,
+    Outgoing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct MessageRecord {
+    pub id: String,
+    pub device_id: String,
+    pub direction: MessageDirection,
+    pub text: String,
+    pub timestamp_ms: i64,
+}
+
 pub fn format_bytes(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = KB * 1024.0;

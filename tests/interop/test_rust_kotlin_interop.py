@@ -275,11 +275,13 @@ class ArmadaInteropTests(unittest.TestCase):
             and e.get("state") == "connected_unpaired"
         )
 
-        # Auth gate: cannot send files before pairing
+        # Auth gate: cannot send files or messages before pairing
         sample = self.tmp / "unpaired.txt"
         sample.write_text("blocked")
         denied = rust.cmd(f"send {k_info['device_id']} {sample}")
         self.assertFalse(denied["ok"])
+        denied_msg = rust.cmd(f'send-message {k_info["device_id"]} "blocked"')
+        self.assertFalse(denied_msg["ok"])
 
         self.pair_nodes(rust, r_info, kotlin, k_info)
 
@@ -559,6 +561,74 @@ class ArmadaInteropTests(unittest.TestCase):
         f.write_text("nope")
         denied = rust.cmd(f"send {k_info['device_id']} {f}")
         self.assertFalse(denied["ok"])
+
+    def test_11_bidirectional_text_messages(self) -> None:
+        rust, r_info = self.spawn_rust("fedora-r", self.tmp / "r_data", self.tmp / "r_dl", ["--port", "0", "--no-udp"])
+        kotlin, k_info = self.spawn_kotlin("pixel-k", self.tmp / "k_data", self.tmp / "k_dl", ["--port", "0", "--no-udp"])
+        self.pair_nodes(rust, r_info, kotlin, k_info)
+
+        # Rust -> Kotlin
+        r_mark = rust.mark()
+        k_mark = kotlin.mark()
+        text_rk = "hello \u2603 from rust"
+        res1 = rust.cmd(f'send-message {k_info["device_id"]} "{text_rk}"')
+        self.assertTrue(res1["ok"], res1)
+        m1 = res1["data"]
+        self.assertEqual(m1["direction"], "outgoing")
+        self.assertEqual(m1["device_id"], k_info["device_id"])
+        self.assertEqual(m1["text"], text_rk)
+
+        ev_r_sent, _ = rust.wait_for(
+            lambda e: e.get("event") == "message_sent" and e["message"]["id"] == m1["id"],
+            start_idx=r_mark,
+        )
+        self.assertEqual(ev_r_sent["message"]["text"], text_rk)
+
+        ev_k_recv, _ = kotlin.wait_for(
+            lambda e: e.get("event") == "message_received" and e["message"]["id"] == m1["id"],
+            start_idx=k_mark,
+        )
+        self.assertEqual(ev_k_recv["message"]["direction"], "incoming")
+        self.assertEqual(ev_k_recv["message"]["device_id"], r_info["device_id"])
+        self.assertEqual(ev_k_recv["message"]["text"], text_rk)
+
+        # Kotlin -> Rust
+        r_mark2 = rust.mark()
+        k_mark2 = kotlin.mark()
+        text_kr = "reply from android \u2713"
+        res2 = kotlin.cmd(f'send-message {r_info["device_id"]} "{text_kr}"')
+        self.assertTrue(res2["ok"], res2)
+        m2 = res2["data"]
+        self.assertEqual(m2["direction"], "outgoing")
+        self.assertEqual(m2["device_id"], r_info["device_id"])
+        self.assertEqual(m2["text"], text_kr)
+
+        ev_k_sent, _ = kotlin.wait_for(
+            lambda e: e.get("event") == "message_sent" and e["message"]["id"] == m2["id"],
+            start_idx=k_mark2,
+        )
+        self.assertEqual(ev_k_sent["message"]["text"], text_kr)
+
+        ev_r_recv, _ = rust.wait_for(
+            lambda e: e.get("event") == "message_received" and e["message"]["id"] == m2["id"],
+            start_idx=r_mark2,
+        )
+        self.assertEqual(ev_r_recv["message"]["direction"], "incoming")
+        self.assertEqual(ev_r_recv["message"]["device_id"], k_info["device_id"])
+        self.assertEqual(ev_r_recv["message"]["text"], text_kr)
+
+        # History query on both sides
+        r_hist = rust.cmd("messages")
+        self.assertTrue(r_hist["ok"], r_hist)
+        self.assertEqual([m["text"] for m in r_hist["data"]], [text_rk, text_kr])
+
+        k_hist = kotlin.cmd(f'messages {r_info["device_id"]}')
+        self.assertTrue(k_hist["ok"], k_hist)
+        self.assertEqual([m["text"] for m in k_hist["data"]], [text_rk, text_kr])
+
+        # Empty message rejected on both sides
+        self.assertFalse(rust.cmd(f'send-message {k_info["device_id"]} ""')["ok"])
+        self.assertFalse(kotlin.cmd(f'send-message {r_info["device_id"]} ""')["ok"])
 
 
 if __name__ == "__main__":

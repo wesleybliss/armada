@@ -1,6 +1,6 @@
 # Armada (`com.gammagamma.armada`)
 
-Lightweight, reliable cross-device connectivity between Linux (Fedora/GNOME) and Android, focused on redundant discovery, persistent cryptographic pairing, automatic reconnection, bidirectional streaming file transfers, and battery reporting.
+Lightweight, reliable cross-device connectivity between Linux (Fedora/GNOME) and Android, focused on redundant discovery, persistent cryptographic pairing, automatic reconnection, bidirectional streaming file transfers, quick text snippet messages, and battery reporting.
 
 > Note: Tailscale integration is intentionally deferred to a follow-up phase.
 
@@ -72,10 +72,11 @@ sudo firewall-cmd --reload
 
 #### Optional: Install Systemd User Service & Desktop Entry
 ```bash
-mkdir -p ~/.local/bin ~/.config/systemd/user ~/.local/share/applications
+mkdir -p ~/.local/bin ~/.config/systemd/user ~/.local/share/applications ~/.local/share/icons
 cp linux/target/debug/armada-daemon linux/target/debug/armada-ui ~/.local/bin/
 cp linux/packaging/armada-daemon.service ~/.config/systemd/user/
 cp linux/packaging/com.gammagamma.armada.Desktop.desktop ~/.local/share/applications/
+cp -r linux/packaging/icons/hicolor ~/.local/share/icons/
 systemctl --user daemon-reload
 systemctl --user enable --now armada-daemon.service
 ```
@@ -111,7 +112,7 @@ Run both CLI harnesses interactively:
 ./android/cli/build/install/cli/bin/cli --name android-cli --port 0 --udp-port 0 --no-mdns
 ```
 
-Run the automated 10-scenario Rust ↔ Kotlin interop suite (requires `armada-cli` and `android/cli` built):
+Run the automated 11-scenario Rust ↔ Kotlin interop suite (requires `armada-cli` and `android/cli` built):
 ```bash
 python3 tests/interop/test_rust_kotlin_interop.py -v
 ```
@@ -127,3 +128,4 @@ Covered scenarios:
 8. Mid-transfer cancellation & `.armada.part` cleanup
 9. Key-mismatch spoof rejection (`KEY_MISMATCH`)
 10. Unpairing & trust revocation
+11. Bidirectional text snippet messages & validation

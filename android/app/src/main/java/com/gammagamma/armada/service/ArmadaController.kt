@@ -2,6 +2,7 @@ package com.gammagamma.armada.service
 
 import android.net.Uri
 import com.gammagamma.armada.manager.LocalInfo
+import com.gammagamma.armada.manager.MessageRecord
 import com.gammagamma.armada.manager.PeerSnapshot
 import com.gammagamma.armada.manager.PendingPairInfo
 import com.gammagamma.armada.protocol.BatteryState
@@ -15,6 +16,7 @@ data class ArmadaUiState(
     val peers: List<PeerSnapshot> = emptyList(),
     val pendingPairRequests: List<PendingPairInfo> = emptyList(),
     val transfers: List<TransferSnapshot> = emptyList(),
+    val messages: List<MessageRecord> = emptyList(),
     val lastError: String? = null,
 )
 
@@ -28,6 +30,8 @@ interface ArmadaController {
     fun rejectPair(deviceId: String)
     fun unpairDevice(deviceId: String)
     fun sendFiles(deviceId: String, uris: List<Uri>)
+    fun sendMessage(deviceId: String, text: String)
     fun cancelTransfer(transferId: String)
+    fun setUiVisible(visible: Boolean)
     fun clearError()
 }

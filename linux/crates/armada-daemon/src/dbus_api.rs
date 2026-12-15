@@ -2,7 +2,9 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use armada_core::{ArmadaEvent, ArmadaNode, BatteryProvider};
+use armada_core::{ArmadaEvent, ArmadaNode, BatteryProvider, TransferDirection};
+
+use crate::notify::{message_preview, Notifier};
 use serde_json::json;
 use tracing::{debug, warn};
 use zbus::object_server::SignalEmitter;
@@ -130,6 +132,25 @@ impl DaemonDbus {
         Ok(info.download_dir.display().to_string())
     }
 
+    async fn list_messages(&self, device_id: String) -> fdo::Result<String> {
+        let filter = if device_id.is_empty() {
+            None
+        } else {
+            Some(device_id.as_str())
+        };
+        let msgs = self.node.list_messages(filter).await;
+        serde_json::to_string(&msgs).map_err(to_fdo_err)
+    }
+
+    async fn send_message(&self, device_id: String, text: String) -> fdo::Result<String> {
+        let rec = self
+            .node
+            .send_message(&device_id, &text)
+            .await
+            .map_err(to_fdo_err)?;
+        serde_json::to_string(&rec).map_err(to_fdo_err)
+    }
+
     #[zbus(signal)]
     pub async fn devices_changed(
         emitter: &SignalEmitter<'_>,
@@ -149,6 +170,12 @@ impl DaemonDbus {
     ) -> zbus::Result<()>;
 
     #[zbus(signal)]
+    pub async fn messages_changed(
+        emitter: &SignalEmitter<'_>,
+        messages_json: &str,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
     pub async fn notification(
         emitter: &SignalEmitter<'_>,
         title: &str,
@@ -156,7 +183,11 @@ impl DaemonDbus {
     ) -> zbus::Result<()>;
 }
 
-pub fn spawn_dbus_event_bridge(conn: Connection, node: Arc<ArmadaNode>) {
+pub fn spawn_dbus_event_bridge(
+    conn: Connection,
+    node: Arc<ArmadaNode>,
+    notifier: Option<Notifier>,
+) {
     let mut rx = node.subscribe();
     tokio::spawn(async move {
         let iface_ref = match conn
@@ -183,6 +214,10 @@ pub fn spawn_dbus_event_bridge(conn: Connection, node: Arc<ArmadaNode>) {
                     let transfers = node.list_transfers().await;
                     if let Ok(json_str) = serde_json::to_string(&transfers) {
                         let _ = DaemonDbus::transfers_changed(emitter, &json_str).await;
+                    }
+                    let messages = node.list_messages(None).await;
+                    if let Ok(json_str) = serde_json::to_string(&messages) {
+                        let _ = DaemonDbus::messages_changed(emitter, &json_str).await;
                     }
                     continue;
                 }
@@ -244,6 +279,18 @@ pub fn spawn_dbus_event_bridge(conn: Connection, node: Arc<ArmadaNode>) {
                         let _ = DaemonDbus::transfers_changed(emitter, &json_str).await;
                     }
                     if let ArmadaEvent::TransferCompleted { transfer } = evt {
+                        if transfer.direction == TransferDirection::Incoming {
+                            if let Some(n) = notifier.as_ref() {
+                                let files: Vec<PathBuf> = transfer
+                                    .items
+                                    .iter()
+                                    .filter_map(|i| i.local_path.clone())
+                                    .collect();
+                                let dl = node.local_info().await.download_dir;
+                                n.file_received(&files, &dl).await;
+                                continue;
+                            }
+                        }
                         let _ = DaemonDbus::notification(
                             emitter,
                             "Armada Transfer Complete",
@@ -259,6 +306,36 @@ pub fn spawn_dbus_event_bridge(conn: Connection, node: Arc<ArmadaNode>) {
                             .unwrap_or_else(|| "Transfer failed".to_string());
                         let _ = DaemonDbus::notification(emitter, "Armada Transfer Failed", &msg)
                             .await;
+                    }
+                }
+                ArmadaEvent::MessageSent { .. } => {
+                    let messages = node.list_messages(None).await;
+                    if let Ok(json_str) = serde_json::to_string(&messages) {
+                        let _ = DaemonDbus::messages_changed(emitter, &json_str).await;
+                    }
+                }
+                ArmadaEvent::MessageReceived { message } => {
+                    let messages = node.list_messages(None).await;
+                    if let Ok(json_str) = serde_json::to_string(&messages) {
+                        let _ = DaemonDbus::messages_changed(emitter, &json_str).await;
+                    }
+                    let sender_name = node
+                        .list_peers()
+                        .await
+                        .into_iter()
+                        .find(|p| p.device_id == message.device_id)
+                        .map(|p| p.device_name)
+                        .unwrap_or_else(|| message.device_id.clone());
+                    if let Some(n) = notifier.as_ref() {
+                        n.message_received(&sender_name, &message.text).await;
+                    } else {
+                        let preview = message_preview(&message.text);
+                        let _ = DaemonDbus::notification(
+                            emitter,
+                            &format!("Message from {sender_name}"),
+                            &preview,
+                        )
+                        .await;
                     }
                 }
                 ArmadaEvent::SecurityError { code, message, .. } => {

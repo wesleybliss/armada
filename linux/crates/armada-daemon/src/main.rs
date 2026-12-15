@@ -1,4 +1,5 @@
 mod dbus_api;
+mod notify;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -6,7 +7,7 @@ use std::sync::Arc;
 use armada_core::protocol::{DEFAULT_TCP_PORT, DEFAULT_UDP_PORT};
 use armada_core::{ArmadaConfig, ArmadaNode, BatteryProvider, UPowerBatteryProvider};
 use clap::Parser;
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 use zbus::connection::Builder as ConnectionBuilder;
 
@@ -19,7 +20,7 @@ struct Args {
     #[arg(long)]
     data_dir: Option<PathBuf>,
 
-    /// Default download directory (default: ~/Downloads/Armada)
+    /// Default download directory (default: $HOME/Downloads)
     #[arg(long)]
     download_dir: Option<PathBuf>,
 
@@ -78,8 +79,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let download_dir = args.download_dir.unwrap_or_else(|| {
         dirs::download_dir()
+            .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
             .unwrap_or_else(|| data_dir.join("downloads"))
-            .join("Armada")
     });
     let device_name = args.name.unwrap_or_else(default_device_name);
 
@@ -108,7 +109,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     info!("registered session D-Bus service {DBUS_BUS_NAME} at {DBUS_OBJECT_PATH}");
 
-    spawn_dbus_event_bridge(conn, node.clone());
+    let notifier = match crate::notify::Notifier::start(conn.clone()).await {
+        Ok(n) => Some(n),
+        Err(e) => {
+            warn!("desktop notifications unavailable: {e}");
+            None
+        }
+    };
+    spawn_dbus_event_bridge(conn, node.clone(), notifier);
 
     #[cfg(unix)]
     {

@@ -21,6 +21,7 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.gammagamma.armada.MainActivity
+import com.gammagamma.armada.R
 import com.gammagamma.armada.data.DataStoreIdentityStore
 import com.gammagamma.armada.data.DataStorePairedDeviceStore
 import com.gammagamma.armada.manager.ArmadaConfig
@@ -65,6 +66,9 @@ class ArmadaForegroundService : Service(), ArmadaController {
 
     @Volatile
     private var managerStarted = false
+
+    @Volatile
+    private var uiVisible = false
 
     inner class LocalBinder : Binder() {
         fun controller(): ArmadaController = this@ArmadaForegroundService
@@ -127,6 +131,7 @@ class ArmadaForegroundService : Service(), ArmadaController {
                     peers = snap.peers,
                     pendingPairRequests = snap.pendingPairRequests,
                     transfers = snap.transfers,
+                    messages = snap.messages,
                     lastError = prevErr,
                 )
             }.collect { updated ->
@@ -238,12 +243,24 @@ class ArmadaForegroundService : Service(), ArmadaController {
         }
     }
 
+    override fun sendMessage(deviceId: String, text: String) {
+        scope.launch {
+            runCatching {
+                manager.sendMessage(deviceId, text)
+            }.onFailure { setError(it.message ?: "Send message failed") }
+        }
+    }
+
     override fun cancelTransfer(transferId: String) {
         scope.launch {
             runCatching {
                 manager.cancelTransfer(transferId)
             }.onFailure { setError(it.message ?: "Cancel transfer failed") }
         }
+    }
+
+    override fun setUiVisible(visible: Boolean) {
+        uiVisible = visible
     }
 
     override fun clearError() {
@@ -277,6 +294,11 @@ class ArmadaForegroundService : Service(), ArmadaController {
                 Log.i(tag, "transfer ${evt.transfer.transferId} cancelled: ${evt.transfer.error}")
                 nm.cancel(transferNotifId(evt.transfer.transferId))
             }
+            is ArmadaEvent.MessageReceived -> {
+                if (!uiVisible) {
+                    showMessageNotification(evt)
+                }
+            }
             is ArmadaEvent.SecurityError -> {
                 Log.w(tag, "security error (${evt.code}): ${evt.message}")
                 setError("Security error (${evt.code}): ${evt.message}")
@@ -307,7 +329,14 @@ class ArmadaForegroundService : Service(), ArmadaController {
         ).apply {
             description = "Incoming and outgoing file transfer progress"
         }
-        nm.createNotificationChannels(listOf(serviceChan, pairingChan, transferChan))
+        val messagesChan = NotificationChannel(
+            CHANNEL_MESSAGES,
+            "Messages",
+            NotificationManager.IMPORTANCE_DEFAULT,
+        ).apply {
+            description = "Incoming text snippets from paired devices"
+        }
+        nm.createNotificationChannels(listOf(serviceChan, pairingChan, transferChan, messagesChan))
     }
 
     private fun buildServiceNotification(text: String): Notification {
@@ -320,7 +349,7 @@ class ArmadaForegroundService : Service(), ArmadaController {
         return NotificationCompat.Builder(this, CHANNEL_SERVICE)
             .setContentTitle("Armada")
             .setContentText(text)
-            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setSmallIcon(R.drawable.ic_stat_armada)
             .setOngoing(true)
             .setContentIntent(openIntent)
             .build()
@@ -374,7 +403,7 @@ class ArmadaForegroundService : Service(), ArmadaController {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val notif = NotificationCompat.Builder(this, CHANNEL_PAIRING)
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setSmallIcon(R.drawable.ic_stat_armada)
             .setContentTitle("Pair with ${evt.deviceName}?")
             .setContentText("Verification code: ${evt.verificationCode}")
             .setPriority(NotificationCompat.PRIORITY_HIGH)
@@ -412,6 +441,33 @@ class ArmadaForegroundService : Service(), ArmadaController {
         runCatching { nm.notify(transferNotifId(transferId), notif) }
     }
 
+    private fun showMessageNotification(evt: ArmadaEvent.MessageReceived) {
+        if (!canPostNotifications()) return
+        val msg = evt.message
+        val senderName = _uiState.value.peers
+            .firstOrNull { it.deviceId == msg.deviceId }
+            ?.deviceName
+            ?: msg.deviceId
+        val openIntent = PendingIntent.getActivity(
+            this,
+            messageNotifId(msg.deviceId),
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(EXTRA_OPEN_MESSAGES_DEVICE_ID, msg.deviceId)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notif = NotificationCompat.Builder(this, CHANNEL_MESSAGES)
+            .setSmallIcon(R.drawable.ic_stat_armada)
+            .setContentTitle(senderName)
+            .setContentText(msg.text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(msg.text))
+            .setAutoCancel(true)
+            .setContentIntent(openIntent)
+            .build()
+        runCatching { nm.notify(messageNotifId(msg.id), notif) }
+    }
+
     private fun canPostNotifications(): Boolean {
         if (Build.VERSION.SDK_INT >= 33) {
             return ContextCompat.checkSelfPermission(this, android.Manifest.permission.POST_NOTIFICATIONS) ==
@@ -424,13 +480,16 @@ class ArmadaForegroundService : Service(), ArmadaController {
         const val CHANNEL_SERVICE = "armada_service"
         const val CHANNEL_PAIRING = "armada_pairing"
         const val CHANNEL_TRANSFERS = "armada_transfers"
+        const val CHANNEL_MESSAGES = "armada_messages"
         const val NOTIF_SERVICE_ID = 1001
         const val ACTION_APPROVE_PAIR = "com.gammagamma.armada.ACTION_APPROVE_PAIR"
         const val ACTION_REJECT_PAIR = "com.gammagamma.armada.ACTION_REJECT_PAIR"
         const val EXTRA_DEVICE_ID = "device_id"
+        const val EXTRA_OPEN_MESSAGES_DEVICE_ID = "open_messages_device_id"
 
         private fun pairingNotifId(deviceId: String): Int = 2000 + (deviceId.hashCode() and 0x0fff)
         private fun transferNotifId(transferId: String): Int = 4000 + (transferId.hashCode() and 0x0fff)
+        private fun messageNotifId(id: String): Int = 6000 + (id.hashCode() and 0x0fff)
 
         fun start(context: Context) {
             ContextCompat.startForegroundService(

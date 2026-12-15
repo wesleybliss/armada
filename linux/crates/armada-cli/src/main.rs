@@ -286,6 +286,14 @@ fn event_to_json(event: &ArmadaEvent) -> Value {
             "transfer_id": transfer.transfer_id,
             "error": transfer.error.clone().unwrap_or_default(),
         }),
+        ArmadaEvent::MessageReceived { message } => json!({
+            "event": "message_received",
+            "message": message,
+        }),
+        ArmadaEvent::MessageSent { message } => json!({
+            "event": "message_sent",
+            "message": message,
+        }),
     }
 }
 
@@ -594,6 +602,54 @@ async fn handle_command(
                     writer
                         .command_result(cmd, false, Value::Null, Some(e.to_string()))
                         .await;
+                }
+            }
+        }
+        "send-message" => {
+            if rest.len() < 2 {
+                writer
+                    .command_result(
+                        cmd,
+                        false,
+                        Value::Null,
+                        Some("usage: send-message <device_id> <text...>".into()),
+                    )
+                    .await;
+                return false;
+            }
+            let device_id = &rest[0];
+            let text = rest[1..].join(" ");
+            match node.send_message(device_id, &text).await {
+                Ok(rec) => {
+                    let data = serde_json::to_value(&rec).unwrap_or(Value::Null);
+                    writer.command_result(cmd, true, data, None).await;
+                }
+                Err(e) => {
+                    writer
+                        .command_result(cmd, false, Value::Null, Some(e.to_string()))
+                        .await;
+                }
+            }
+        }
+        "messages" => {
+            if rest.len() > 1 {
+                writer
+                    .command_result(
+                        cmd,
+                        false,
+                        Value::Null,
+                        Some("usage: messages [device_id]".into()),
+                    )
+                    .await;
+                return false;
+            }
+            let msgs = node.list_messages(rest.first().map(String::as_str)).await;
+            match serde_json::to_value(&msgs) {
+                Ok(data) => writer.command_result(cmd, true, data, None).await,
+                Err(e) => {
+                    writer
+                        .command_result(cmd, false, Value::Null, Some(e.to_string()))
+                        .await
                 }
             }
         }

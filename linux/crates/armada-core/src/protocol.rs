@@ -13,6 +13,8 @@ pub const STREAM_DATA: u8 = 0x02;
 pub const MAX_FRAME_LEN: usize = 1_048_576;
 pub const DATA_CHUNK_SIZE: usize = 65_536;
 pub const UDP_MAGIC: &str = "ARMADA_DISC";
+/// Maximum size (UTF-8 bytes) of a single text message snippet.
+pub const MAX_TEXT_MESSAGE_BYTES: usize = 16_384;
 
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -152,6 +154,12 @@ pub struct FileCompletePayload {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextMessagePayload {
+    pub message_id: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorPayload {
     pub code: String,
     pub message: String,
@@ -171,6 +179,7 @@ pub enum ControlMessage {
     FileProgress(FileProgressPayload),
     FileCancel(FileCancelPayload),
     FileComplete(FileCompletePayload),
+    TextMessage(TextMessagePayload),
     Error(ErrorPayload),
 }
 
@@ -189,6 +198,7 @@ impl ControlMessage {
             Self::FileProgress(_) => "file_progress",
             Self::FileCancel(_) => "file_cancel",
             Self::FileComplete(_) => "file_complete",
+            Self::TextMessage(_) => "text_message",
             Self::Error(_) => "error",
         }
     }
@@ -219,6 +229,7 @@ impl ControlMessage {
             Self::FileProgress(p) => serde_json::to_value(p)?,
             Self::FileCancel(p) => serde_json::to_value(p)?,
             Self::FileComplete(p) => serde_json::to_value(p)?,
+            Self::TextMessage(p) => serde_json::to_value(p)?,
             Self::Error(p) => serde_json::to_value(p)?,
         };
         Ok(Envelope {
@@ -251,6 +262,7 @@ impl ControlMessage {
             "file_progress" => Ok(Self::FileProgress(serde_json::from_value(p)?)),
             "file_cancel" => Ok(Self::FileCancel(serde_json::from_value(p)?)),
             "file_complete" => Ok(Self::FileComplete(serde_json::from_value(p)?)),
+            "text_message" => Ok(Self::TextMessage(serde_json::from_value(p)?)),
             "error" => Ok(Self::Error(serde_json::from_value(p)?)),
             other => Err(ArmadaError::Protocol(format!(
                 "unknown control message type: {other}"

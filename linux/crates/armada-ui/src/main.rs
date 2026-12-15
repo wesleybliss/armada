@@ -34,6 +34,16 @@ fn main() -> glib::ExitCode {
             win.present();
             return;
         }
+        adw::gtk::Window::set_default_icon_name(APP_ID);
+        if let Some(display) = adw::gtk::gdk::Display::default() {
+            let repo_icons = std::path::Path::new(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../packaging/icons"
+            ));
+            if repo_icons.is_dir() {
+                adw::gtk::IconTheme::for_display(&display).add_search_path(repo_icons);
+            }
+        }
         if let Some(ui_rx) = ui_rx_cell.borrow_mut().take() {
             ui::build_ui(app, cmd_tx.clone(), ui_rx);
         }

@@ -7,7 +7,7 @@ use zbus::fdo::DBusProxy;
 use zbus::Connection;
 
 use crate::models::{
-    LocalInfo, PairByAddressResult, PeerSnapshot, PendingPairInfo, TransferSnapshot,
+    LocalInfo, MessageRecord, PairByAddressResult, PeerSnapshot, PendingPairInfo, TransferSnapshot,
 };
 
 pub const DBUS_BUS_NAME: &str = "com.gammagamma.armada.Daemon";
@@ -33,6 +33,8 @@ pub trait ArmadaDaemon {
     fn cancel_transfer(&self, transfer_id: &str) -> zbus::Result<()>;
     fn set_download_dir(&self, path: &str) -> zbus::Result<()>;
     fn get_download_dir(&self) -> zbus::Result<String>;
+    fn list_messages(&self, device_id: &str) -> zbus::Result<String>;
+    fn send_message(&self, device_id: &str, text: &str) -> zbus::Result<String>;
 
     #[zbus(signal)]
     fn devices_changed(&self, devices_json: &str) -> zbus::Result<()>;
@@ -42,6 +44,9 @@ pub trait ArmadaDaemon {
 
     #[zbus(signal)]
     fn transfers_changed(&self, transfers_json: &str) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    fn messages_changed(&self, messages_json: &str) -> zbus::Result<()>;
 
     #[zbus(signal)]
     fn notification(&self, title: &str, body: &str) -> zbus::Result<()>;
@@ -81,6 +86,11 @@ pub enum DaemonCommand {
     SetDownloadDir {
         path: String,
     },
+    SendMessage {
+        device_id: String,
+        device_name: String,
+        text: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -90,6 +100,7 @@ pub enum UiEvent {
         devices: Vec<PeerSnapshot>,
         transfers: Vec<TransferSnapshot>,
         pending_pairs: Vec<PendingPairInfo>,
+        messages: Vec<MessageRecord>,
     },
     DaemonOffline {
         reason: String,
@@ -97,6 +108,7 @@ pub enum UiEvent {
     LocalInfoUpdated(LocalInfo),
     DevicesUpdated(Vec<PeerSnapshot>),
     TransfersUpdated(Vec<TransferSnapshot>),
+    MessagesUpdated(Vec<MessageRecord>),
     PairingRequested(PendingPairInfo),
     Notification {
         title: String,
@@ -156,13 +168,14 @@ async fn run_worker_loop(
         };
 
         match fetch_full_snapshot(&proxy).await {
-            Ok((local_info, devices, transfers, pending_pairs)) => {
+            Ok((local_info, devices, transfers, pending_pairs, messages)) => {
                 info!("Connected to {DBUS_BUS_NAME} at {DBUS_OBJECT_PATH}");
                 let _ = ui_tx.send(UiEvent::DaemonOnline {
                     local_info,
                     devices,
                     transfers,
                     pending_pairs,
+                    messages,
                 });
             }
             Err(e) => {
@@ -223,6 +236,12 @@ async fn run_online_session(
         return true;
     };
     let Ok(mut transfers_stream) = proxy.receive_transfers_changed().await else {
+        let _ = ui_tx.send(UiEvent::DaemonOffline {
+            reason: "Lost D-Bus signal subscription".into(),
+        });
+        return true;
+    };
+    let Ok(mut messages_stream) = proxy.receive_messages_changed().await else {
         let _ = ui_tx.send(UiEvent::DaemonOffline {
             reason: "Lost D-Bus signal subscription".into(),
         });
@@ -290,6 +309,26 @@ async fn run_online_session(
                     }
                 }
             }
+            maybe_msg = messages_stream.next() => {
+                match maybe_msg {
+                    Some(msg) => {
+                        if let Ok(args) = msg.args() {
+                            match serde_json::from_str::<Vec<MessageRecord>>(args.messages_json) {
+                                Ok(messages) => {
+                                    let _ = ui_tx.send(UiEvent::MessagesUpdated(messages));
+                                }
+                                Err(e) => warn!("Failed to parse MessagesChanged JSON: {e}"),
+                            }
+                        }
+                    }
+                    None => {
+                        let _ = ui_tx.send(UiEvent::DaemonOffline {
+                            reason: "D-Bus stream closed".into(),
+                        });
+                        return true;
+                    }
+                }
+            }
             maybe_msg = pairing_stream.next() => {
                 if let Some(msg) = maybe_msg {
                     if let Ok(args) = msg.args() {
@@ -336,12 +375,13 @@ async fn run_online_session(
                     return false;
                 };
                 if matches!(cmd, DaemonCommand::Reconnect) {
-                    if let Ok((local_info, devices, transfers, pending_pairs)) = fetch_full_snapshot(proxy).await {
+                    if let Ok((local_info, devices, transfers, pending_pairs, messages)) = fetch_full_snapshot(proxy).await {
                         let _ = ui_tx.send(UiEvent::DaemonOnline {
                             local_info,
                             devices,
                             transfers,
                             pending_pairs,
+                            messages,
                         });
                         continue;
                     } else {
@@ -374,7 +414,7 @@ async fn next_owner_change(
 
 async fn fetch_full_snapshot(
     proxy: &ArmadaDaemonProxy<'_>,
-) -> Result<(LocalInfo, Vec<PeerSnapshot>, Vec<TransferSnapshot>, Vec<PendingPairInfo>), String> {
+) -> Result<(LocalInfo, Vec<PeerSnapshot>, Vec<TransferSnapshot>, Vec<PendingPairInfo>, Vec<MessageRecord>), String> {
     let local_json = proxy.get_local_info().await.map_err(|e| e.to_string())?;
     let devices_json = proxy.list_devices().await.map_err(|e| e.to_string())?;
     let transfers_json = proxy.list_transfers().await.map_err(|e| e.to_string())?;
@@ -382,6 +422,7 @@ async fn fetch_full_snapshot(
         .list_pending_pair_requests()
         .await
         .map_err(|e| e.to_string())?;
+    let messages_json = proxy.list_messages("").await.map_err(|e| e.to_string())?;
 
     let local_info: LocalInfo = serde_json::from_str(&local_json).map_err(|e| e.to_string())?;
     let devices: Vec<PeerSnapshot> =
@@ -390,8 +431,10 @@ async fn fetch_full_snapshot(
         serde_json::from_str(&transfers_json).map_err(|e| e.to_string())?;
     let pending_pairs: Vec<PendingPairInfo> =
         serde_json::from_str(&pending_json).map_err(|e| e.to_string())?;
+    let messages: Vec<MessageRecord> =
+        serde_json::from_str(&messages_json).map_err(|e| e.to_string())?;
 
-    Ok((local_info, devices, transfers, pending_pairs))
+    Ok((local_info, devices, transfers, pending_pairs, messages))
 }
 
 fn is_service_gone(err: &zbus::Error) -> bool {
@@ -571,6 +614,35 @@ async fn handle_command(
                 }
             }
         },
+        DaemonCommand::SendMessage {
+            device_id,
+            device_name,
+            text,
+        } => match proxy.send_message(&device_id, &text).await {
+            Ok(_) => {
+                refresh_messages(proxy, ui_tx).await;
+            }
+            Err(e) => {
+                if is_service_gone(&e) {
+                    let _ = lost_tx.send(e.to_string());
+                } else {
+                    let _ = ui_tx.send(UiEvent::Toast(format!(
+                        "Failed to send message to {device_name}: {e}"
+                    )));
+                }
+            }
+        },
+    }
+}
+
+async fn refresh_messages(
+    proxy: &ArmadaDaemonProxy<'_>,
+    ui_tx: &mpsc::UnboundedSender<UiEvent>,
+) {
+    if let Ok(json_str) = proxy.list_messages("").await {
+        if let Ok(messages) = serde_json::from_str::<Vec<MessageRecord>>(&json_str) {
+            let _ = ui_tx.send(UiEvent::MessagesUpdated(messages));
+        }
     }
 }
 

@@ -21,13 +21,14 @@ use crate::discovery::udp::{start_udp_discovery, UdpDiscoveryConfig, UdpDiscover
 use crate::discovery::{DiscoveryEvent, DiscoverySource};
 use crate::error::{ArmadaError, Result};
 use crate::identity::{compute_sas, DeviceIdentity};
+use crate::messages::{validate_message_text, MessageDirection, MessageHistory, MessageRecord};
 use crate::network::{start_network_monitor, NetworkMonitorHandle};
 use crate::protocol::{
     now_ms, read_control_message, write_control_message, BatteryState, BatteryStatusPayload,
     ConnectionState, ControlMessage, DeviceType, ErrorPayload, FileAcceptPayload,
     FileCancelPayload, FileCompletePayload, FileOfferItem, FileOfferPayload, FileProgressPayload,
     HelloPayload, PairRequestPayload, PairResponsePayload, PingPayload, PongPayload,
-    UnpairPayload, DEFAULT_TCP_PORT, DEFAULT_UDP_PORT, PROTOCOL_VERSION, STREAM_CONTROL,
+    TextMessagePayload, UnpairPayload, DEFAULT_TCP_PORT, DEFAULT_UDP_PORT, PROTOCOL_VERSION, STREAM_CONTROL,
     STREAM_DATA,
 };
 use crate::store::{FilePairedDeviceStore, PairedDeviceRecord, PairedDeviceStore};
@@ -185,6 +186,12 @@ pub enum ArmadaEvent {
     TransferFailed {
         transfer: TransferSnapshot,
     },
+    MessageReceived {
+        message: MessageRecord,
+    },
+    MessageSent {
+        message: MessageRecord,
+    },
     SecurityError {
         device_id: Option<String>,
         addr: Option<SocketAddr>,
@@ -258,6 +265,7 @@ struct NodeInner {
     store: Arc<dyn PairedDeviceStore>,
     battery_provider: Arc<dyn BatteryProvider>,
     transfers: Arc<TransferRegistry>,
+    messages: Mutex<MessageHistory>,
     peers: RwLock<HashMap<String, PeerRuntime>>,
     reconnect_active: Mutex<HashSet<String>>,
     next_conn_id: AtomicU64,
@@ -274,6 +282,10 @@ impl ArmadaNode {
         let tls_ctx = ArmadaTlsContext::new(&identity)?;
         let store: Arc<dyn PairedDeviceStore> = Arc::new(FilePairedDeviceStore::open(&config.data_dir)?);
         std::fs::create_dir_all(&config.download_dir)?;
+        let swept = crate::transfer::sweep_stale_part_files(&config.download_dir);
+        if swept > 0 {
+            info!("removed {swept} stale .armada.part file(s) from {}", config.download_dir.display());
+        }
 
         let listener = TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(
             Ipv4Addr::UNSPECIFIED,
@@ -343,6 +355,7 @@ impl ArmadaNode {
             store,
             battery_provider: battery_provider.clone(),
             transfers: Arc::new(TransferRegistry::new()),
+            messages: Mutex::new(MessageHistory::default()),
             peers: RwLock::new(initial_peers),
             reconnect_active: Mutex::new(HashSet::new()),
             next_conn_id: AtomicU64::new(1),
@@ -547,6 +560,16 @@ impl ArmadaNode {
 
     pub async fn cancel_transfer(&self, transfer_id: &str) -> Result<()> {
         self.inner.cancel_transfer(transfer_id, "cancelled_by_user").await
+    }
+
+    /// Send a short text snippet to a paired, connected device.
+    pub async fn send_message(&self, device_id: &str, text: &str) -> Result<MessageRecord> {
+        self.inner.send_message(device_id, text).await
+    }
+
+    /// Recent messages (oldest first), optionally filtered to one device.
+    pub async fn list_messages(&self, device_id: Option<&str>) -> Vec<MessageRecord> {
+        self.inner.messages.lock().await.list(device_id)
     }
 
     pub async fn shutdown(&self) {
@@ -1325,6 +1348,21 @@ impl NodeInner {
                     battery: state,
                 });
             }
+            ControlMessage::TextMessage(m) => {
+                if let Err(e) = validate_message_text(&m.text) {
+                    warn!("dropping invalid text_message from {peer_id}: {e}");
+                    return true;
+                }
+                let record = MessageRecord {
+                    id: m.message_id,
+                    device_id: peer_id.to_string(),
+                    direction: MessageDirection::Incoming,
+                    text: m.text,
+                    timestamp_ms: now_ms(),
+                };
+                self.messages.lock().await.push(record.clone());
+                self.emit(ArmadaEvent::MessageReceived { message: record });
+            }
             ControlMessage::FileOffer(offer) => {
                 let total_bytes: u64 = offer.items.iter().map(|i| i.size).sum();
                 info!(
@@ -1980,6 +2018,46 @@ impl NodeInner {
         });
 
         Ok(snapshot)
+    }
+
+    async fn send_message(&self, device_id: &str, text: &str) -> Result<MessageRecord> {
+        validate_message_text(text)?;
+        if !self.store.is_paired(device_id) {
+            return Err(ArmadaError::NotPaired(device_id.into()));
+        }
+        let outbound_tx = {
+            let peers = self.peers.read().await;
+            let p = peers
+                .get(device_id)
+                .ok_or_else(|| ArmadaError::DeviceNotFound(device_id.into()))?;
+            if p.state != ConnectionState::ConnectedAuthenticated {
+                return Err(ArmadaError::NotConnected(device_id.into()));
+            }
+            p.active_conn
+                .as_ref()
+                .ok_or_else(|| ArmadaError::NotConnected(device_id.into()))?
+                .outbound_tx
+                .clone()
+        };
+        let record = MessageRecord {
+            id: Uuid::new_v4().to_string(),
+            device_id: device_id.to_string(),
+            direction: MessageDirection::Outgoing,
+            text: text.to_string(),
+            timestamp_ms: now_ms(),
+        };
+        outbound_tx
+            .send(ControlMessage::TextMessage(TextMessagePayload {
+                message_id: record.id.clone(),
+                text: record.text.clone(),
+            }))
+            .await
+            .map_err(|_| ArmadaError::NotConnected(device_id.into()))?;
+        self.messages.lock().await.push(record.clone());
+        self.emit(ArmadaEvent::MessageSent {
+            message: record.clone(),
+        });
+        Ok(record)
     }
 
     async fn cancel_transfer(&self, transfer_id: &str, reason: &str) -> Result<()> {

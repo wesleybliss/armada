@@ -10,19 +10,34 @@ use tokio::sync::mpsc;
 
 use crate::dbus_client::{DaemonCommand, UiEvent};
 use crate::models::{
-    format_bytes, ConnectionState, LocalInfo, PeerSnapshot, PendingPairInfo, TransferDirection,
-    TransferSnapshot, TransferStatus,
+    format_bytes, ConnectionState, LocalInfo, MessageDirection, MessageRecord, PeerSnapshot,
+    PendingPairInfo, TransferDirection, TransferSnapshot, TransferStatus, MAX_TEXT_MESSAGE_BYTES,
 };
+
+#[derive(Clone)]
+struct OpenMessagesDialog {
+    device_id: String,
+    dialog: adw::Dialog,
+    title_widget: adw::WindowTitle,
+    list_box: gtk::Box,
+    scrolled: gtk::ScrolledWindow,
+    buffer: gtk::TextBuffer,
+    send_btn: gtk::Button,
+    last_count: usize,
+}
 
 struct AppState {
     online: bool,
     local_info: Option<LocalInfo>,
     devices: Vec<PeerSnapshot>,
     transfers: Vec<TransferSnapshot>,
+    messages: Vec<MessageRecord>,
     incoming_pairs: Vec<PendingPairInfo>,
+    open_messages: Option<OpenMessagesDialog>,
 
     incoming_rows: Vec<gtk::Widget>,
     paired_rows: Vec<gtk::Widget>,
+    recent_message_rows: Vec<gtk::Widget>,
     nearby_rows: Vec<gtk::Widget>,
     transfer_rows: Vec<gtk::Widget>,
 }
@@ -34,9 +49,12 @@ impl AppState {
             local_info: None,
             devices: Vec::new(),
             transfers: Vec::new(),
+            messages: Vec::new(),
             incoming_pairs: Vec::new(),
+            open_messages: None,
             incoming_rows: Vec::new(),
             paired_rows: Vec::new(),
+            recent_message_rows: Vec::new(),
             nearby_rows: Vec::new(),
             transfer_rows: Vec::new(),
         }
@@ -48,6 +66,12 @@ impl AppState {
             .find(|d| d.device_id == peer_id)
             .map(|d| d.device_name.clone())
             .unwrap_or_else(|| peer_id.to_string())
+    }
+
+    fn is_peer_authenticated(&self, peer_id: &str) -> bool {
+        self.devices
+            .iter()
+            .any(|d| d.device_id == peer_id && d.state == ConnectionState::ConnectedAuthenticated)
     }
 }
 
@@ -63,6 +87,7 @@ struct UiHandles {
     info_btn: gtk::Button,
     incoming_group: adw::PreferencesGroup,
     paired_group: adw::PreferencesGroup,
+    recent_messages_group: adw::PreferencesGroup,
     nearby_group: adw::PreferencesGroup,
     transfers_group: adw::PreferencesGroup,
     cmd_tx: mpsc::UnboundedSender<DaemonCommand>,
@@ -116,6 +141,11 @@ pub fn build_ui(
         .title("Paired Devices")
         .build();
 
+    let recent_messages_group = adw::PreferencesGroup::builder()
+        .title("Recent Messages")
+        .visible(false)
+        .build();
+
     let nearby_group = adw::PreferencesGroup::builder()
         .title("Nearby Devices")
         .build();
@@ -134,6 +164,7 @@ pub fn build_ui(
         .build();
     content_box.append(&incoming_group);
     content_box.append(&paired_group);
+    content_box.append(&recent_messages_group);
     content_box.append(&nearby_group);
     content_box.append(&transfers_group);
 
@@ -175,6 +206,7 @@ pub fn build_ui(
         info_btn: info_btn.clone(),
         incoming_group,
         paired_group,
+        recent_messages_group,
         nearby_group,
         transfers_group,
         cmd_tx: cmd_tx.clone(),
@@ -228,6 +260,7 @@ fn handle_ui_event(h: &UiHandles, event: UiEvent) {
             devices,
             transfers,
             pending_pairs,
+            messages,
         } => {
             {
                 let mut st = h.state.borrow_mut();
@@ -235,6 +268,7 @@ fn handle_ui_event(h: &UiHandles, event: UiEvent) {
                 st.local_info = Some(local_info.clone());
                 st.devices = devices;
                 st.transfers = transfers;
+                st.messages = messages;
                 st.incoming_pairs = merge_incoming_pairs(&st.devices, Some(pending_pairs));
             }
             h.banner.set_revealed(false);
@@ -243,16 +277,22 @@ fn handle_ui_event(h: &UiHandles, event: UiEvent) {
             h.connect_ip_btn.set_sensitive(true);
             h.info_btn.set_sensitive(true);
             render_all(h);
+            sync_open_messages_dialog(h);
         }
         UiEvent::DaemonOffline { reason } => {
             tracing::debug!("Daemon offline: {reason}");
-            {
+            let open_dialog = {
                 let mut st = h.state.borrow_mut();
                 st.online = false;
                 st.local_info = None;
                 st.devices.clear();
                 st.transfers.clear();
+                st.messages.clear();
                 st.incoming_pairs.clear();
+                st.open_messages.take()
+            };
+            if let Some(open) = open_dialog {
+                open.dialog.force_close();
             }
             h.banner.set_revealed(true);
             h.window_title.set_subtitle("Offline");
@@ -273,12 +313,19 @@ fn handle_ui_event(h: &UiHandles, event: UiEvent) {
             }
             render_incoming_pairs(h);
             render_paired_devices(h);
+            render_recent_messages(h);
             render_nearby_devices(h);
             render_transfers(h);
+            sync_open_messages_dialog(h);
         }
         UiEvent::TransfersUpdated(transfers) => {
             h.state.borrow_mut().transfers = transfers;
             render_transfers(h);
+        }
+        UiEvent::MessagesUpdated(messages) => {
+            h.state.borrow_mut().messages = messages;
+            render_recent_messages(h);
+            sync_open_messages_dialog(h);
         }
         UiEvent::PairingRequested(req) => {
             if req.incoming {
@@ -342,6 +389,7 @@ fn clear_group(group: &adw::PreferencesGroup, rows: &mut Vec<gtk::Widget>) {
 fn render_all(h: &UiHandles) {
     render_incoming_pairs(h);
     render_paired_devices(h);
+    render_recent_messages(h);
     render_nearby_devices(h);
     render_transfers(h);
 }
@@ -501,6 +549,19 @@ fn render_paired_devices(h: &UiHandles) {
         }
 
         let is_authenticated = peer.state == ConnectionState::ConnectedAuthenticated;
+        let messages_btn = gtk::Button::builder()
+            .label("Messages")
+            .valign(gtk::Align::Center)
+            .tooltip_text("View and send text snippets")
+            .build();
+        {
+            let h_clone = h.clone();
+            let id = peer.device_id.clone();
+            messages_btn.connect_clicked(move |_| {
+                open_messages_dialog(&h_clone, &id);
+            });
+        }
+
         let send_btn = gtk::Button::builder()
             .label("Send Files")
             .valign(gtk::Align::Center)
@@ -535,6 +596,7 @@ fn render_paired_devices(h: &UiHandles) {
             });
         }
 
+        suffix_box.append(&messages_btn);
         suffix_box.append(&send_btn);
         suffix_box.append(&unpair_btn);
         row.add_suffix(&suffix_box);
@@ -545,6 +607,437 @@ fn render_paired_devices(h: &UiHandles) {
     }
 
     h.state.borrow_mut().paired_rows = added;
+}
+
+fn format_timestamp_hhmm(ts_ms: i64) -> String {
+    glib::DateTime::from_unix_utc(ts_ms / 1000)
+        .and_then(|dt| dt.to_local())
+        .and_then(|dt| dt.format("%H:%M"))
+        .map(|s| s.to_string())
+        .unwrap_or_default()
+}
+
+fn render_recent_messages(h: &UiHandles) {
+    let (recent, peer_names) = {
+        let st = h.state.borrow();
+        let rec: Vec<MessageRecord> = st.messages.iter().rev().take(5).cloned().collect();
+        let names: Vec<(String, String)> = rec
+            .iter()
+            .map(|m| (m.device_id.clone(), st.peer_name(&m.device_id)))
+            .collect();
+        (rec, names)
+    };
+
+    {
+        let mut st = h.state.borrow_mut();
+        clear_group(&h.recent_messages_group, &mut st.recent_message_rows);
+    }
+
+    h.recent_messages_group.set_visible(!recent.is_empty());
+    if recent.is_empty() {
+        return;
+    }
+
+    let mut added = Vec::with_capacity(recent.len());
+    for msg in recent {
+        let peer_name = peer_names
+            .iter()
+            .find(|(id, _)| id == &msg.device_id)
+            .map(|(_, n)| n.as_str())
+            .unwrap_or(&msg.device_id);
+        let prefix = match msg.direction {
+            MessageDirection::Incoming => format!("From {peer_name}"),
+            MessageDirection::Outgoing => format!("To {peer_name}"),
+        };
+        let ts = format_timestamp_hhmm(msg.timestamp_ms);
+        let subtitle = if ts.is_empty() {
+            prefix
+        } else {
+            format!("{prefix} • {ts}")
+        };
+        let single_line: String = msg
+            .text
+            .chars()
+            .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+            .take(160)
+            .collect();
+
+        let row = adw::ActionRow::builder()
+            .title(glib::markup_escape_text(&single_line))
+            .title_lines(1)
+            .subtitle(glib::markup_escape_text(&subtitle))
+            .activatable(true)
+            .build();
+        {
+            let h_clone = h.clone();
+            let id = msg.device_id.clone();
+            row.connect_activated(move |_| {
+                open_messages_dialog(&h_clone, &id);
+            });
+        }
+
+        let copy_btn = gtk::Button::builder()
+            .icon_name("edit-copy-symbolic")
+            .valign(gtk::Align::Center)
+            .tooltip_text("Copy snippet")
+            .build();
+        copy_btn.add_css_class("flat");
+        {
+            let h_clone = h.clone();
+            let text = msg.text.clone();
+            copy_btn.connect_clicked(move |_| {
+                h_clone.window.clipboard().set_text(&text);
+                show_toast(&h_clone, "Copied to clipboard");
+            });
+        }
+        row.add_suffix(&copy_btn);
+
+        let w: gtk::Widget = row.upcast();
+        h.recent_messages_group.add(&w);
+        added.push(w);
+    }
+
+    h.state.borrow_mut().recent_message_rows = added;
+}
+
+fn can_send_draft(text: &str, is_authenticated: bool) -> bool {
+    is_authenticated && !text.trim().is_empty() && text.len() <= MAX_TEXT_MESSAGE_BYTES
+}
+
+fn buffer_text(buffer: &gtk::TextBuffer) -> String {
+    let (start, end) = buffer.bounds();
+    buffer.text(&start, &end, false).to_string()
+}
+
+fn open_messages_dialog(h: &UiHandles, device_id: &str) {
+    if let Some(existing) = h.state.borrow().open_messages.clone() {
+        if existing.device_id == device_id {
+            existing.dialog.present(Some(&h.window));
+            return;
+        }
+        existing.dialog.force_close();
+    }
+
+    let title_widget = adw::WindowTitle::new("Messages", "");
+    let header = adw::HeaderBar::builder()
+        .title_widget(&title_widget)
+        .build();
+
+    let list_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(10)
+        .margin_top(14)
+        .margin_bottom(14)
+        .margin_start(14)
+        .margin_end(14)
+        .vexpand(true)
+        .build();
+
+    let scrolled = gtk::ScrolledWindow::builder()
+        .vexpand(true)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .child(&list_box)
+        .build();
+
+    let buffer = gtk::TextBuffer::new(None);
+    let text_view = gtk::TextView::builder()
+        .buffer(&buffer)
+        .wrap_mode(gtk::WrapMode::WordChar)
+        .accepts_tab(false)
+        .top_margin(8)
+        .bottom_margin(8)
+        .left_margin(10)
+        .right_margin(10)
+        .hexpand(true)
+        .build();
+
+    let text_scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_height(true)
+        .min_content_height(40)
+        .max_content_height(120)
+        .hexpand(true)
+        .child(&text_view)
+        .build();
+    let text_frame = gtk::Frame::builder().child(&text_scroll).hexpand(true).build();
+
+    let paste_btn = gtk::Button::builder()
+        .icon_name("edit-paste-symbolic")
+        .valign(gtk::Align::End)
+        .tooltip_text("Paste from clipboard")
+        .build();
+    paste_btn.add_css_class("flat");
+
+    let send_btn = gtk::Button::builder()
+        .label("Send")
+        .valign(gtk::Align::End)
+        .sensitive(false)
+        .build();
+    send_btn.add_css_class("suggested-action");
+
+    let composer = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(8)
+        .margin_top(10)
+        .margin_bottom(12)
+        .margin_start(12)
+        .margin_end(12)
+        .build();
+    composer.append(&paste_btn);
+    composer.append(&text_frame);
+    composer.append(&send_btn);
+
+    let body = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .build();
+    body.append(&scrolled);
+    body.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    body.append(&composer);
+
+    let toolbar_view = adw::ToolbarView::new();
+    toolbar_view.add_top_bar(&header);
+    toolbar_view.set_content(Some(&body));
+
+    let dialog = adw::Dialog::builder()
+        .title("Messages")
+        .content_width(480)
+        .content_height(520)
+        .child(&toolbar_view)
+        .build();
+
+    {
+        let h_clone = h.clone();
+        let buf = buffer.clone();
+        paste_btn.connect_clicked(move |_| {
+            let buf_cb = buf.clone();
+            let h_cb = h_clone.clone();
+            h_clone
+                .window
+                .clipboard()
+                .read_text_async(gio::Cancellable::NONE, move |res| {
+                    if let Ok(Some(text)) = res {
+                        buf_cb.insert_at_cursor(&text);
+                    } else {
+                        show_toast(&h_cb, "Clipboard has no text");
+                    }
+                });
+        });
+    }
+
+    let send_action = {
+        let h_clone = h.clone();
+        let buf = buffer.clone();
+        let dev_id = device_id.to_string();
+        move || {
+            let text = buffer_text(&buf);
+            let (is_auth, dev_name) = {
+                let st = h_clone.state.borrow();
+                (st.is_peer_authenticated(&dev_id), st.peer_name(&dev_id))
+            };
+            if !can_send_draft(&text, is_auth) {
+                if text.len() > MAX_TEXT_MESSAGE_BYTES {
+                    show_toast(&h_clone, "Snippet exceeds 16 KiB limit");
+                }
+                return;
+            }
+            let _ = h_clone.cmd_tx.send(DaemonCommand::SendMessage {
+                device_id: dev_id.clone(),
+                device_name: dev_name,
+                text,
+            });
+            buf.set_text("");
+        }
+    };
+
+    {
+        let send_fn = send_action.clone();
+        send_btn.connect_clicked(move |_| send_fn());
+    }
+
+    {
+        let send_fn = send_action.clone();
+        let key_ctrl = gtk::EventControllerKey::new();
+        key_ctrl.connect_key_pressed(move |_, key, _, mods| {
+            if matches!(key, gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter)
+                && !mods.contains(gtk::gdk::ModifierType::SHIFT_MASK)
+            {
+                send_fn();
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        text_view.add_controller(key_ctrl);
+    }
+
+    {
+        let h_clone = h.clone();
+        let dev_id = device_id.to_string();
+        let send_btn_clone = send_btn.clone();
+        buffer.connect_changed(move |buf| {
+            let text = buffer_text(buf);
+            let is_auth = h_clone.state.borrow().is_peer_authenticated(&dev_id);
+            send_btn_clone.set_sensitive(can_send_draft(&text, is_auth));
+        });
+    }
+
+    {
+        let h_clone = h.clone();
+        let dlg_ref = dialog.clone();
+        dialog.connect_closed(move |_| {
+            let mut st = h_clone.state.borrow_mut();
+            if st
+                .open_messages
+                .as_ref()
+                .is_some_and(|o| o.dialog == dlg_ref)
+            {
+                st.open_messages = None;
+            }
+        });
+    }
+
+    h.state.borrow_mut().open_messages = Some(OpenMessagesDialog {
+        device_id: device_id.to_string(),
+        dialog: dialog.clone(),
+        title_widget,
+        list_box,
+        scrolled,
+        buffer,
+        send_btn,
+        last_count: 0,
+    });
+
+    sync_open_messages_dialog(h);
+    dialog.present(Some(&h.window));
+    text_view.grab_focus();
+}
+
+fn sync_open_messages_dialog(h: &UiHandles) {
+    let Some(mut open) = h.state.borrow().open_messages.clone() else {
+        return;
+    };
+
+    let (peer_name, is_auth, msgs) = {
+        let st = h.state.borrow();
+        let name = st.peer_name(&open.device_id);
+        let auth = st.is_peer_authenticated(&open.device_id);
+        let filtered: Vec<MessageRecord> = st
+            .messages
+            .iter()
+            .filter(|m| m.device_id == open.device_id)
+            .cloned()
+            .collect();
+        (name, auth, filtered)
+    };
+
+    let status_label = if is_auth { "Online" } else { "Offline" };
+    open.title_widget
+        .set_subtitle(&format!("{peer_name} • {status_label}"));
+
+    let draft = buffer_text(&open.buffer);
+    open.send_btn.set_sensitive(can_send_draft(&draft, is_auth));
+
+    while let Some(child) = open.list_box.first_child() {
+        open.list_box.remove(&child);
+    }
+
+    if msgs.is_empty() {
+        let empty = gtk::Label::builder()
+            .label("No snippets yet. Send a short text snippet below.")
+            .wrap(true)
+            .valign(gtk::Align::Center)
+            .vexpand(true)
+            .build();
+        empty.add_css_class("dim-label");
+        open.list_box.append(&empty);
+    } else {
+        for msg in &msgs {
+            let is_outgoing = msg.direction == MessageDirection::Outgoing;
+            let card = gtk::Box::builder()
+                .orientation(gtk::Orientation::Vertical)
+                .spacing(4)
+                .margin_start(if is_outgoing { 40 } else { 0 })
+                .margin_end(if is_outgoing { 0 } else { 40 })
+                .build();
+            card.add_css_class("card");
+
+            let inner = gtk::Box::builder()
+                .orientation(gtk::Orientation::Vertical)
+                .spacing(4)
+                .margin_top(8)
+                .margin_bottom(8)
+                .margin_start(12)
+                .margin_end(8)
+                .build();
+
+            let header = gtk::Box::builder()
+                .orientation(gtk::Orientation::Horizontal)
+                .spacing(6)
+                .build();
+            let who = if is_outgoing {
+                "Sent".to_string()
+            } else {
+                format!("From {peer_name}")
+            };
+            let ts = format_timestamp_hhmm(msg.timestamp_ms);
+            let meta_text = if ts.is_empty() {
+                who
+            } else {
+                format!("{who} • {ts}")
+            };
+            let meta_lbl = gtk::Label::builder()
+                .label(&meta_text)
+                .xalign(0.0)
+                .hexpand(true)
+                .build();
+            meta_lbl.add_css_class("dim-label");
+            meta_lbl.add_css_class("caption");
+
+            let copy_btn = gtk::Button::builder()
+                .icon_name("edit-copy-symbolic")
+                .tooltip_text("Copy snippet")
+                .build();
+            copy_btn.add_css_class("flat");
+            {
+                let h_clone = h.clone();
+                let text = msg.text.clone();
+                copy_btn.connect_clicked(move |_| {
+                    h_clone.window.clipboard().set_text(&text);
+                    show_toast(&h_clone, "Copied to clipboard");
+                });
+            }
+
+            header.append(&meta_lbl);
+            header.append(&copy_btn);
+
+            let body_lbl = gtk::Label::builder()
+                .label(&msg.text)
+                .xalign(0.0)
+                .wrap(true)
+                .wrap_mode(gtk::pango::WrapMode::WordChar)
+                .selectable(true)
+                .build();
+
+            inner.append(&header);
+            inner.append(&body_lbl);
+            card.append(&inner);
+            open.list_box.append(&card);
+        }
+    }
+
+    let new_count = msgs.len();
+    let count_changed = new_count != open.last_count;
+    if count_changed {
+        open.last_count = new_count;
+        if let Some(ref mut stored) = h.state.borrow_mut().open_messages {
+            stored.last_count = new_count;
+        }
+        let scrolled = open.scrolled.clone();
+        glib::idle_add_local_once(move || {
+            let adj = scrolled.vadjustment();
+            adj.set_value((adj.upper() - adj.page_size()).max(0.0));
+        });
+    }
 }
 
 fn render_nearby_devices(h: &UiHandles) {

@@ -586,6 +586,53 @@ where
     Ok(ack)
 }
 
+/// Removes the in-progress `.armada.part` file when dropped unless disarmed.
+/// This covers paths where the receive future is dropped mid-flight (task
+/// aborted, runtime shutdown) and the explicit cleanup below never runs.
+struct PartFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl PartFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for PartFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// Deletes orphaned `.<name>.<id>.<uuid>.armada.part` files left behind by a
+/// previous run that was killed or crashed mid-transfer. Only call when no
+/// transfers can be active (i.e. at node startup).
+pub fn sweep_stale_part_files(download_dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(download_dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.')
+            && name.ends_with(".armada.part")
+            && entry.file_type().map(|t| t.is_file()).unwrap_or(false)
+            && std::fs::remove_file(entry.path()).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 pub async fn stream_receive_file<S, F>(
     stream: &mut S,
     download_dir: &Path,
@@ -677,6 +724,7 @@ where
         header.transfer_id.chars().take(8).collect::<String>(),
         Uuid::new_v4().simple()
     ));
+    let mut part_guard = PartFileGuard::new(part_path.clone());
     registry
         .register_part_file(&header.transfer_id, &header.file_id, part_path.clone())
         .await;
@@ -718,6 +766,7 @@ where
                     error: err,
                 });
             }
+            part_guard.disarm();
             registry.detach_incoming_stream(&header.transfer_id).await;
             let ack = DataStreamAck {
                 ok: true,

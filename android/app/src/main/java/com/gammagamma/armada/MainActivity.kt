@@ -35,11 +35,15 @@ class MainActivity : ComponentActivity() {
     private var notificationsGranted by mutableStateOf(true)
     private var batteryOptIgnored by mutableStateOf(true)
     private var pendingShareUris by mutableStateOf<List<Uri>>(emptyList())
+    private var pendingShareText by mutableStateOf<String?>(null)
+    private var openMessagesDeviceId by mutableStateOf<String?>(null)
+    private var activityStarted = false
     private var sendTargetDeviceId: String? = null
 
     private val conn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             controller = (service as? ArmadaForegroundService.LocalBinder)?.controller()
+            controller?.setUiVisible(activityStarted)
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -98,11 +102,15 @@ class MainActivity : ComponentActivity() {
                         sendTargetDeviceId = deviceId
                         openDocumentsLauncher.launch(arrayOf("*/*"))
                     },
+                    onSendMessage = { deviceId, text -> controller?.sendMessage(deviceId, text) },
                     onCancelTransfer = { id -> controller?.cancelTransfer(id) },
                     onClearError = { controller?.clearError() },
                     onRequestNotifications = { requestNotificationPermission() },
                     onRequestBatteryOpt = { requestIgnoreBatteryOptimizations() },
+                    initialMessagesDeviceId = openMessagesDeviceId,
+                    onConsumeInitialMessagesDeviceId = { openMessagesDeviceId = null },
                     sharedFileCount = pendingShareUris.size,
+                    sharedText = pendingShareText,
                     onlinePairedPeers = onlinePaired,
                     onShareToDevice = { deviceId ->
                         val uris = pendingShareUris
@@ -112,6 +120,15 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     onDismissShare = { pendingShareUris = emptyList() },
+                    onShareTextToDevice = { deviceId ->
+                        val text = pendingShareText
+                        pendingShareText = null
+                        if (!text.isNullOrBlank()) {
+                            controller?.sendMessage(deviceId, text)
+                            openMessagesDeviceId = deviceId
+                        }
+                    },
+                    onDismissSharedText = { pendingShareText = null },
                 )
             }
         }
@@ -125,6 +142,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        activityStarted = true
+        controller?.setUiVisible(true)
         bindService(
             Intent(this, ArmadaForegroundService::class.java),
             conn,
@@ -134,6 +153,8 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        activityStarted = false
+        controller?.setUiVisible(false)
         super.onStop()
         runCatching { unbindService(conn) }
     }
@@ -167,6 +188,10 @@ class MainActivity : ComponentActivity() {
 
     private fun handleShareIntent(intent: Intent?) {
         if (intent == null) return
+        val msgDeviceId = intent.getStringExtra(ArmadaForegroundService.EXTRA_OPEN_MESSAGES_DEVICE_ID)
+        if (!msgDeviceId.isNullOrBlank()) {
+            openMessagesDeviceId = msgDeviceId
+        }
         val uris = when (intent.action) {
             Intent.ACTION_SEND -> {
                 val uri = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
@@ -181,6 +206,11 @@ class MainActivity : ComponentActivity() {
         }
         if (uris.isNotEmpty()) {
             pendingShareUris = uris
+        } else if (intent.action == Intent.ACTION_SEND) {
+            val shared = intent.getStringExtra(Intent.EXTRA_TEXT)
+            if (!shared.isNullOrBlank()) {
+                pendingShareText = shared
+            }
         }
     }
 }

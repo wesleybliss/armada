@@ -30,7 +30,9 @@ import com.gammagamma.armada.protocol.PairResponsePayload
 import com.gammagamma.armada.protocol.PingPayload
 import com.gammagamma.armada.protocol.PongPayload
 import com.gammagamma.armada.protocol.ProtocolConstants
+import com.gammagamma.armada.protocol.TextMessagePayload
 import com.gammagamma.armada.protocol.UnpairPayload
+import com.gammagamma.armada.protocol.isValidMessageText
 import com.gammagamma.armada.store.PairedDeviceRecord
 import com.gammagamma.armada.store.PairedDeviceStore
 import com.gammagamma.armada.transfer.DataStreamIo
@@ -129,11 +131,29 @@ data class PeerSnapshot(
 )
 
 @Serializable
+enum class MessageDirection {
+    @SerialName("incoming")
+    INCOMING,
+    @SerialName("outgoing")
+    OUTGOING,
+}
+
+@Serializable
+data class MessageRecord(
+    val id: String,
+    @SerialName("device_id") val deviceId: String,
+    val direction: MessageDirection,
+    val text: String,
+    @SerialName("timestamp_ms") val timestampMs: Long,
+)
+
+@Serializable
 data class ArmadaSnapshot(
     @SerialName("local_info") val localInfo: LocalInfo? = null,
     val peers: List<PeerSnapshot> = emptyList(),
     val transfers: List<TransferSnapshot> = emptyList(),
     @SerialName("pending_pair_requests") val pendingPairRequests: List<PendingPairInfo> = emptyList(),
+    val messages: List<MessageRecord> = emptyList(),
 )
 
 sealed interface ArmadaEvent {
@@ -190,6 +210,8 @@ sealed interface ArmadaEvent {
     data class TransferCompleted(val transfer: TransferSnapshot) : ArmadaEvent
     data class TransferCancelled(val transfer: TransferSnapshot) : ArmadaEvent
     data class TransferFailed(val transfer: TransferSnapshot) : ArmadaEvent
+    data class MessageReceived(val message: MessageRecord) : ArmadaEvent
+    data class MessageSent(val message: MessageRecord) : ArmadaEvent
     data class SecurityError(
         val deviceId: String?,
         val addr: HostPort?,
@@ -261,6 +283,9 @@ class ArmadaManager(
     private val nextConnId = AtomicLong(1L)
     private val started = AtomicBoolean(false)
     private val stopped = AtomicBoolean(false)
+
+    private val messagesLock = Any()
+    private val messageHistory = ArrayDeque<MessageRecord>()
 
     private val _events = MutableSharedFlow<ArmadaEvent>(extraBufferCapacity = 512)
     val events: SharedFlow<ArmadaEvent> = _events.asSharedFlow()
@@ -384,6 +409,19 @@ class ArmadaManager(
     }
 
     suspend fun listTransfers(): List<TransferSnapshot> = transfers.listSnapshots()
+
+    /** Recent text messages (oldest first), optionally filtered by peer device id. */
+    suspend fun listMessages(deviceId: String? = null): List<MessageRecord> =
+        messagesSnapshot().let { all -> if (deviceId == null) all else all.filter { it.deviceId == deviceId } }
+
+    private fun messagesSnapshot(): List<MessageRecord> = synchronized(messagesLock) { messageHistory.toList() }
+
+    private fun recordMessage(rec: MessageRecord) {
+        synchronized(messagesLock) {
+            messageHistory.addLast(rec)
+            while (messageHistory.size > MAX_MESSAGE_HISTORY) messageHistory.removeFirst()
+        }
+    }
 
     suspend fun listPendingPairRequests(): List<PendingPairInfo> = peersMutex.withLock {
         peers.values.mapNotNull { it.pendingPairing }.filter { it.incoming }
@@ -614,6 +652,30 @@ class ArmadaManager(
         return snap
     }
 
+    suspend fun sendMessage(deviceId: String, text: String): MessageRecord {
+        require(isValidMessageText(text)) {
+            "message text must be 1..=${ProtocolConstants.MAX_TEXT_MESSAGE_BYTES} UTF-8 bytes"
+        }
+        if (!pairedStore.isPaired(deviceId)) throw IllegalStateException("device $deviceId is not paired")
+
+        val outbound = peersMutex.withLock {
+            val p = peers[deviceId] ?: throw IOException("device not found: $deviceId")
+            if (p.state != ConnectionState.CONNECTED_AUTHENTICATED) {
+                throw IOException("device $deviceId is not authenticated")
+            }
+            p.activeConn?.takeIf { !it.closed.get() }?.outboundChannel
+                ?: throw IOException("device $deviceId is not connected")
+        }
+
+        val id = UUID.randomUUID().toString()
+        outbound.send(ControlMessage.TextMessage(TextMessagePayload(id, text)))
+        val rec = MessageRecord(id, deviceId, MessageDirection.OUTGOING, text, System.currentTimeMillis())
+        recordMessage(rec)
+        emit(ArmadaEvent.MessageSent(rec))
+        refreshSnapshot()
+        return rec
+    }
+
     suspend fun cancelTransfer(transferId: String) {
         cancelTransferInternal(transferId, "cancelled_by_user")
     }
@@ -653,6 +715,7 @@ class ArmadaManager(
             peers = listPeers(),
             transfers = listTransfers(),
             pendingPairRequests = listPendingPairRequests(),
+            messages = messagesSnapshot(),
         )
     }
 
@@ -1131,6 +1194,23 @@ class ArmadaManager(
                 emit(ArmadaEvent.BatteryUpdated(peerId, b))
                 refreshSnapshot()
             }
+            is ControlMessage.TextMessage -> {
+                val tm = msg.payload
+                if (!isValidMessageText(tm.text)) {
+                    System.err.println("armada: dropping invalid text_message from $peerId (${tm.text.length} chars)")
+                    return true
+                }
+                val rec = MessageRecord(
+                    id = tm.messageId,
+                    deviceId = peerId,
+                    direction = MessageDirection.INCOMING,
+                    text = tm.text,
+                    timestampMs = System.currentTimeMillis(),
+                )
+                recordMessage(rec)
+                emit(ArmadaEvent.MessageReceived(rec))
+                refreshSnapshot()
+            }
             is ControlMessage.FileOffer -> {
                 val offer = msg.payload
                 val (snap, token) = transfers.registerIncoming(offer.transferId, peerId, tlsPeerFp, offer.items)
@@ -1388,6 +1468,8 @@ class ArmadaManager(
         }
     }
 }
+
+private const val MAX_MESSAGE_HISTORY = 200
 
 private data class Tuple4<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 private data class Tuple5<A, B, C, D, E>(val first: A, val second: B, val third: C, val fourth: D, val fifth: E)

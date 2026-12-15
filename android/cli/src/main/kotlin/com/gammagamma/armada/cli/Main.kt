@@ -369,6 +369,14 @@ internal fun eventToJson(event: ArmadaEvent): JsonObject = when (event) {
         put("transfer_id", event.transfer.transferId)
         put("error", event.transfer.error)
     }
+    is ArmadaEvent.MessageReceived -> buildJsonObject {
+        put("event", "message_received")
+        put("message", ArmadaJson.encodeToJsonElement(event.message))
+    }
+    is ArmadaEvent.MessageSent -> buildJsonObject {
+        put("event", "message_sent")
+        put("message", ArmadaJson.encodeToJsonElement(event.message))
+    }
 }
 
 private fun formatEventHuman(event: ArmadaEvent): String = when (event) {
@@ -400,6 +408,10 @@ private fun formatEventHuman(event: ArmadaEvent): String = when (event) {
         "event transfer_cancelled transfer_id=${event.transfer.transferId} reason=${event.transfer.error}"
     is ArmadaEvent.TransferFailed ->
         "event transfer_failed transfer_id=${event.transfer.transferId} error=${event.transfer.error}"
+    is ArmadaEvent.MessageReceived ->
+        "event message_received device_id=${event.message.deviceId} id=${event.message.id} text=${event.message.text}"
+    is ArmadaEvent.MessageSent ->
+        "event message_sent device_id=${event.message.deviceId} id=${event.message.id} text=${event.message.text}"
 }
 
 internal fun tokenizeCommand(line: String): List<String> {
@@ -563,6 +575,15 @@ internal suspend fun executeCommand(
                     put("transfer_id", snap.transferId)
                     put("total_bytes", snap.totalBytes)
                 }
+            }
+            "send-message" -> {
+                require(args.size >= 2) { "usage: send-message <device_id> <text...>" }
+                val rec = manager.sendMessage(args[0], args.drop(1).joinToString(" "))
+                ArmadaJson.encodeToJsonElement(rec)
+            }
+            "messages" -> {
+                require(args.size <= 1) { "usage: messages [device_id]" }
+                ArmadaJson.encodeToJsonElement(manager.listMessages(args.firstOrNull()))
             }
             "cancel" -> {
                 require(args.size == 1) { "usage: cancel <transfer_id>" }

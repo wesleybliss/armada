@@ -7,6 +7,8 @@ import com.gammagamma.armada.discovery.NoopMdnsProvider
 import com.gammagamma.armada.manager.ArmadaEvent
 import com.gammagamma.armada.manager.ArmadaManager
 import com.gammagamma.armada.manager.LocalInfo
+import com.gammagamma.armada.manager.MessageDirection
+import com.gammagamma.armada.manager.MessageRecord
 import com.gammagamma.armada.protocol.ArmadaJson
 import com.gammagamma.armada.protocol.BatteryState
 import com.gammagamma.armada.protocol.ConnectionState
@@ -185,6 +187,19 @@ class CliTests {
         assertEquals("transfer_cancelled", tCan["event"]?.jsonPrimitive?.content)
         assertEquals("boom", tCan["reason"]?.jsonPrimitive?.content)
 
+        val rec = MessageRecord("m1", "d2", MessageDirection.INCOMING, "hi \"there\"", 1234L)
+        val mRecv = eventToJson(ArmadaEvent.MessageReceived(rec))
+        assertEquals("message_received", mRecv["event"]?.jsonPrimitive?.content)
+        val mObj = mRecv["message"]!!.jsonObject
+        assertEquals("m1", mObj["id"]?.jsonPrimitive?.content)
+        assertEquals("d2", mObj["device_id"]?.jsonPrimitive?.content)
+        assertEquals("incoming", mObj["direction"]?.jsonPrimitive?.content)
+        assertEquals("hi \"there\"", mObj["text"]?.jsonPrimitive?.content)
+        assertEquals(1234L, mObj["timestamp_ms"]?.jsonPrimitive?.long)
+        val mSent = eventToJson(ArmadaEvent.MessageSent(rec.copy(direction = MessageDirection.OUTGOING)))
+        assertEquals("message_sent", mSent["event"]?.jsonPrimitive?.content)
+        assertEquals("outgoing", mSent["message"]!!.jsonObject["direction"]?.jsonPrimitive?.content)
+
         val tFail = eventToJson(ArmadaEvent.TransferFailed(snap))
         assertEquals("transfer_failed", tFail["event"]?.jsonPrimitive?.content)
         assertEquals("boom", tFail["error"]?.jsonPrimitive?.content)
@@ -304,6 +319,23 @@ class CliTests {
             assertEquals(1, savedPaths.size)
             assertEquals("armada cli payload", File(savedPaths[0]).readText())
 
+            val msgReceivedB = withTimeout(5000L) {
+                val waiter = CompletableDeferred<JsonObject>()
+                val w = launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
+                    mgrB.events.collect { e -> if (e is ArmadaEvent.MessageReceived) waiter.complete(eventToJson(e)) }
+                }
+                assertTrue(executeCommand("send-message ${infoB.deviceId} hello   from \"cli  a\"", mgrA, emitterA))
+                val r = waiter.await()
+                w.cancelAndJoin()
+                r
+            }
+            assertEquals("hello from cli  a", msgReceivedB["message"]!!.jsonObject["text"]?.jsonPrimitive?.content)
+            assertTrue(executeCommand("messages", mgrA, emitterA))
+            assertTrue(executeCommand("messages ${infoB.deviceId}", mgrA, emitterA))
+            assertTrue(executeCommand("messages", mgrB, emitterB))
+            assertTrue(executeCommand("send-message ${infoB.deviceId}", mgrA, emitterA))
+            assertTrue(executeCommand("send-message ${infoB.deviceId} \"\"", mgrA, emitterA))
+
             assertTrue(executeCommand("peers", mgrA, emitterA))
             assertTrue(executeCommand("battery none false", mgrA, emitterA))
             assertTrue(executeCommand("network-changed", mgrA, emitterA))
@@ -318,6 +350,12 @@ class CliTests {
             val parsedA = linesA.map { ArmadaJson.parseToJsonElement(it).jsonObject }
             val cmdResultsA = parsedA.filter { it["event"]?.jsonPrimitive?.content == "command_result" }
             assertTrue(cmdResultsA.any { it["cmd"]?.jsonPrimitive?.content == "peers" && it["ok"]?.jsonPrimitive?.boolean == true && it["data"] is JsonArray })
+            val msgResults = cmdResultsA.filter { it["cmd"]?.jsonPrimitive?.content == "messages" }
+            assertEquals(2, msgResults.size)
+            assertTrue(msgResults.all { it["ok"]?.jsonPrimitive?.boolean == true && (it["data"] as JsonArray).size == 1 })
+            val sendMsgResults = cmdResultsA.filter { it["cmd"]?.jsonPrimitive?.content == "send-message" }
+            assertEquals(listOf(true, false, false), sendMsgResults.map { it["ok"]?.jsonPrimitive?.boolean })
+            assertTrue(parsedA.any { it["event"]?.jsonPrimitive?.content == "message_sent" })
             assertTrue(cmdResultsA.any { it["cmd"]?.jsonPrimitive?.content == "send" && it["ok"]?.jsonPrimitive?.boolean == false })
             assertTrue(cmdResultsA.last()["cmd"]?.jsonPrimitive?.content == "quit" && cmdResultsA.last()["ok"]?.jsonPrimitive?.boolean == true)
             assertEquals("", errA.toString(Charsets.UTF_8))

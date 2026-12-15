@@ -8,6 +8,7 @@ import com.gammagamma.armada.crypto.sha256Hex
 import com.gammagamma.armada.manager.ArmadaConfig
 import com.gammagamma.armada.manager.ArmadaEvent
 import com.gammagamma.armada.manager.ArmadaManager
+import com.gammagamma.armada.manager.MessageDirection
 import com.gammagamma.armada.protocol.BatteryState
 import com.gammagamma.armada.protocol.BatteryStatusPayload
 import com.gammagamma.armada.protocol.ConnectionState
@@ -25,6 +26,8 @@ import com.gammagamma.armada.protocol.PairRequestPayload
 import com.gammagamma.armada.protocol.PairResponsePayload
 import com.gammagamma.armada.protocol.ProtocolConstants
 import com.gammagamma.armada.protocol.ProtocolException
+import com.gammagamma.armada.protocol.TextMessagePayload
+import com.gammagamma.armada.protocol.isValidMessageText
 import com.gammagamma.armada.store.AtomicFilePairedDeviceStore
 import com.gammagamma.armada.transfer.DirectoryFileOutputSink
 import com.gammagamma.armada.transfer.LocalFileInputSource
@@ -232,6 +235,11 @@ class CoreTests {
         val err2 = FrameCodec.readControlMessage(inp) as ControlMessage.Error
         assertEquals("UNAUTHENTICATED", err2.payload.code)
 
+        FrameCodec.writeControlMessage(out, ControlMessage.TextMessage(TextMessagePayload("m1", "hi")))
+        val err3 = FrameCodec.readControlMessage(inp) as ControlMessage.Error
+        assertEquals("UNAUTHENTICATED", err3.payload.code)
+        assertTrue(mgrA.listMessages().isEmpty())
+
         sock.close()
         mgrA.shutdown()
     }
@@ -305,6 +313,179 @@ class CoreTests {
 
         mgrA.shutdown()
         mgrB2.shutdown()
+    }
+
+    @Test
+    fun textMessageProtocolRoundTripAndValidation() {
+        val msg = ControlMessage.TextMessage(TextMessagePayload("id-1", "héllo \u2603"))
+        assertEquals("text_message", msg.msgType)
+        assertTrue(msg.requiresAuthentication)
+        val env = msg.toEnvelope()
+        assertEquals("text_message", env.type)
+        assertEquals("id-1", (env.payload as kotlinx.serialization.json.JsonObject)["message_id"]!!.toString().trim('"'))
+        val baos = ByteArrayOutputStream()
+        FrameCodec.writeControlMessage(DataOutputStream(baos), msg)
+        val decoded = FrameCodec.readControlMessage(DataInputStream(ByteArrayInputStream(baos.toByteArray())))
+        assertEquals(msg, decoded)
+
+        assertFalse(isValidMessageText(""))
+        assertTrue(isValidMessageText("a"))
+        assertTrue(isValidMessageText("a".repeat(ProtocolConstants.MAX_TEXT_MESSAGE_BYTES)))
+        assertFalse(isValidMessageText("a".repeat(ProtocolConstants.MAX_TEXT_MESSAGE_BYTES + 1)))
+        // 3-byte chars: 5462 * 3 = 16386 bytes > limit although only 5462 chars
+        assertFalse(isValidMessageText("\u2603".repeat(5462)))
+        assertTrue(isValidMessageText("\u2603".repeat(5461)))
+    }
+
+    private suspend fun pairManagers(mgrA: ArmadaManager, mgrB: ArmadaManager) = kotlinx.coroutines.coroutineScope {
+        val infoA = mgrA.localInfo()
+        val infoB = mgrB.localInfo()
+        val approve = launch(start = CoroutineStart.UNDISPATCHED) {
+            waitForEvent<ArmadaEvent.PairingRequested>(mgrB)
+            mgrB.approvePair(infoA.deviceId)
+        }
+        val pairedA = launch(start = CoroutineStart.UNDISPATCHED) {
+            waitForEvent<ArmadaEvent.PeerStateChanged>(mgrA) {
+                it.deviceId == infoB.deviceId && it.state == ConnectionState.CONNECTED_AUTHENTICATED
+            }
+        }
+        val pairedB = launch(start = CoroutineStart.UNDISPATCHED) {
+            waitForEvent<ArmadaEvent.PeerStateChanged>(mgrB) {
+                it.deviceId == infoA.deviceId && it.state == ConnectionState.CONNECTED_AUTHENTICATED
+            }
+        }
+        mgrA.requestPairByAddress(HostPort("127.0.0.1", infoB.tcpPort))
+        approve.join()
+        pairedA.join()
+        pairedB.join()
+    }
+
+    @Test
+    fun textMessagesSendReceiveHistoryAndValidation() = runBlocking {
+        val mgrA = createManager(tmp.newFolder("msg_a"), "node-a")
+        val mgrB = createManager(tmp.newFolder("msg_b"), "node-b")
+        mgrA.start()
+        mgrB.start()
+        val infoA = mgrA.localInfo()
+        val infoB = mgrB.localInfo()
+
+        // Not paired yet
+        var notPaired = false
+        try {
+            mgrA.sendMessage(infoB.deviceId, "too early")
+        } catch (_: IllegalStateException) {
+            notPaired = true
+        }
+        assertTrue(notPaired)
+
+        pairManagers(mgrA, mgrB)
+
+        for (bad in listOf("", "x".repeat(ProtocolConstants.MAX_TEXT_MESSAGE_BYTES + 1))) {
+            var threw = false
+            try {
+                mgrA.sendMessage(infoB.deviceId, bad)
+            } catch (_: IllegalArgumentException) {
+                threw = true
+            }
+            assertTrue(threw)
+        }
+        assertTrue(mgrA.listMessages().isEmpty())
+
+        val recvJob = launch(start = CoroutineStart.UNDISPATCHED) { waitForEvent<ArmadaEvent.MessageReceived>(mgrB) }
+        val sentJob = launch(start = CoroutineStart.UNDISPATCHED) { waitForEvent<ArmadaEvent.MessageSent>(mgrA) }
+        val sent = mgrA.sendMessage(infoB.deviceId, "hello \u2603 from A")
+        recvJob.join()
+        sentJob.join()
+        assertEquals(MessageDirection.OUTGOING, sent.direction)
+        assertEquals(infoB.deviceId, sent.deviceId)
+        val got = mgrB.listMessages(infoA.deviceId).single()
+        assertEquals(MessageDirection.INCOMING, got.direction)
+        assertEquals(sent.id, got.id)
+        assertEquals("hello \u2603 from A", got.text)
+        assertEquals(infoA.deviceId, got.deviceId)
+        assertTrue(mgrB.listMessages("nobody").isEmpty())
+        assertEquals(got, mgrB.snapshot.value.messages.single())
+
+        // History is bounded to the most recent 200 records.
+        for (i in 1..210) mgrA.sendMessage(infoB.deviceId, "msg $i")
+        val hist = mgrA.listMessages()
+        assertEquals(200, hist.size)
+        assertEquals("msg 210", hist.last().text)
+        assertEquals("msg 11", hist.first().text)
+        withTimeout(5000L) {
+            while (mgrB.listMessages().last().text != "msg 210") delay(20)
+        }
+        assertEquals(200, mgrB.listMessages().size)
+
+        mgrA.shutdown()
+        mgrB.shutdown()
+    }
+
+    @Test
+    fun invalidIncomingTextIsDroppedWithoutClosingConnection() = runBlocking {
+        val dirA = tmp.newFolder("rawmsg_a")
+        val dirB = tmp.newFolder("rawmsg_b")
+        val mgrA = createManager(dirA, "node-a")
+        mgrA.start()
+        val infoA = mgrA.localInfo()
+
+        val idB = FileIdentityStore(dirB).loadOrCreate()
+        val sock = ArmadaTlsContext(idB).connect(InetSocketAddress("127.0.0.1", infoA.tcpPort))
+        val out = DataOutputStream(BufferedOutputStream(sock.outputStream))
+        val inp = DataInputStream(BufferedInputStream(sock.inputStream))
+        out.writeByte(ProtocolConstants.STREAM_CONTROL.toInt())
+        FrameCodec.writeControlMessage(
+            out,
+            ControlMessage.Hello(
+                HelloPayload(idB.deviceId, "raw-client", DeviceType.LINUX, ProtocolConstants.PROTOCOL_VERSION, 55555, idB.certFingerprint),
+            ),
+        )
+        assertTrue(FrameCodec.readControlMessage(inp) is ControlMessage.Hello)
+
+        val reqWait = launch(start = CoroutineStart.UNDISPATCHED) {
+            waitForEvent<ArmadaEvent.PairingRequested>(mgrA)
+            mgrA.approvePair(idB.deviceId)
+        }
+        withContext(Dispatchers.IO) {
+            FrameCodec.writeControlMessage(
+                out,
+                ControlMessage.PairRequest(
+                    PairRequestPayload(
+                        idB.deviceId, "raw-client", DeviceType.LINUX, idB.certFingerprint,
+                        computeSas(idB.certFingerprint, infoA.certFingerprint),
+                    ),
+                ),
+            )
+        }
+        reqWait.join()
+        // Drain until pair_response accepted.
+        withContext(Dispatchers.IO) {
+            while (true) {
+                val m = FrameCodec.readControlMessage(inp)
+                if (m is ControlMessage.PairResponse) {
+                    assertTrue(m.payload.accepted)
+                    break
+                }
+            }
+        }
+
+        val recv = launch(start = CoroutineStart.UNDISPATCHED) { waitForEvent<ArmadaEvent.MessageReceived>(mgrA) }
+        withContext(Dispatchers.IO) {
+            FrameCodec.writeControlMessage(out, ControlMessage.TextMessage(TextMessagePayload("bad-1", "")))
+            FrameCodec.writeControlMessage(
+                out,
+                ControlMessage.TextMessage(TextMessagePayload("bad-2", "y".repeat(ProtocolConstants.MAX_TEXT_MESSAGE_BYTES + 1))),
+            )
+            FrameCodec.writeControlMessage(out, ControlMessage.TextMessage(TextMessagePayload("good-1", "still here")))
+        }
+        recv.join()
+        val msgs = mgrA.listMessages(idB.deviceId)
+        assertEquals(listOf("good-1"), msgs.map { it.id })
+        assertEquals("still here", msgs.single().text)
+        assertEquals(ConnectionState.CONNECTED_AUTHENTICATED, mgrA.listPeers().first { it.deviceId == idB.deviceId }.state)
+
+        sock.close()
+        mgrA.shutdown()
     }
 
     @Test

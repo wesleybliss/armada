@@ -1,5 +1,8 @@
 package com.gammagamma.armada.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -9,11 +12,14 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -25,11 +31,15 @@ import androidx.compose.material.icons.filled.BatteryFull
 import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Computer
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Smartphone
+import androidx.compose.material.icons.filled.Sms
 import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
@@ -38,6 +48,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -51,33 +62,43 @@ import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.gammagamma.armada.manager.LocalInfo
+import com.gammagamma.armada.manager.MessageDirection
+import com.gammagamma.armada.manager.MessageRecord
 import com.gammagamma.armada.manager.PeerSnapshot
 import com.gammagamma.armada.manager.PendingPairInfo
 import com.gammagamma.armada.protocol.BatteryState
 import com.gammagamma.armada.protocol.ConnectionState
 import com.gammagamma.armada.protocol.DeviceType
+import com.gammagamma.armada.protocol.ProtocolConstants
 import com.gammagamma.armada.service.ArmadaUiState
 import com.gammagamma.armada.transfer.TransferDirection
 import com.gammagamma.armada.transfer.TransferSnapshot
 import com.gammagamma.armada.transfer.TransferStatus
+import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import kotlin.math.max
 
@@ -94,23 +115,51 @@ fun ArmadaScreen(
     onRequestPair: (String) -> Unit,
     onUnpair: (String) -> Unit,
     onSendFiles: (String) -> Unit,
+    onSendMessage: (String, String) -> Unit = { _, _ -> },
     onCancelTransfer: (String) -> Unit,
     onClearError: () -> Unit,
     onRequestNotifications: () -> Unit,
     onRequestBatteryOpt: () -> Unit,
+    initialMessagesDeviceId: String? = null,
+    onConsumeInitialMessagesDeviceId: () -> Unit = {},
     sharedFileCount: Int = 0,
+    sharedText: String? = null,
     onlinePairedPeers: List<PeerSnapshot> = emptyList(),
     onShareToDevice: (String) -> Unit = {},
     onDismissShare: () -> Unit = {},
+    onShareTextToDevice: (String) -> Unit = {},
+    onDismissSharedText: () -> Unit = {},
 ) {
     var showConnectDialog by remember { mutableStateOf(false) }
     var showInfoDialog by remember { mutableStateOf(false) }
     var unpairTarget by remember { mutableStateOf<PeerSnapshot?>(null) }
+    var messagesDeviceId by remember { mutableStateOf<String?>(null) }
     var hideNotifBanner by remember { mutableStateOf(false) }
     var hideBatteryBanner by remember { mutableStateOf(false) }
 
+    val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     val showShareSheet = sharedFileCount > 0
+
+    val copyToClipboard: (String) -> Unit = { text ->
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText("Armada snippet", text))
+        coroutineScope.launch {
+            snackbarHostState.showSnackbar("Copied to clipboard")
+        }
+    }
+    val readFromClipboard: () -> String? = {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()
+    }
+
+    LaunchedEffect(initialMessagesDeviceId) {
+        if (initialMessagesDeviceId != null) {
+            messagesDeviceId = initialMessagesDeviceId
+            onConsumeInitialMessagesDeviceId()
+        }
+    }
 
     LaunchedEffect(state.lastError) {
         val error = state.lastError ?: return@LaunchedEffect
@@ -126,6 +175,7 @@ fun ArmadaScreen(
 
     val paired = remember(state.peers) { state.peers.filter { it.paired } }
     val nearby = remember(state.peers) { state.peers.filter { !it.paired } }
+    val recentMessages = remember(state.messages) { state.messages.takeLast(3).asReversed() }
 
     Scaffold(
         topBar = {
@@ -209,7 +259,24 @@ fun ArmadaScreen(
                     PairedDeviceCard(
                         peer = peer,
                         onSendFiles = { onSendFiles(peer.deviceId) },
+                        onOpenMessages = { messagesDeviceId = peer.deviceId },
                         onUnpair = { unpairTarget = peer },
+                    )
+                }
+            }
+
+            if (recentMessages.isNotEmpty()) {
+                item(key = "recent_messages_header") {
+                    SectionHeader("Recent Messages")
+                }
+                items(recentMessages, key = { "msg-${it.id}" }) { msg ->
+                    val peerName = state.peers.firstOrNull { it.deviceId == msg.deviceId }?.deviceName
+                        ?: msg.deviceId
+                    RecentMessageCard(
+                        message = msg,
+                        peerName = peerName,
+                        onOpen = { messagesDeviceId = msg.deviceId },
+                        onCopy = { copyToClipboard(msg.text) },
                     )
                 }
             }
@@ -293,6 +360,42 @@ fun ArmadaScreen(
             peers = onlinePairedPeers,
             onSelect = onShareToDevice,
             onDismiss = onDismissShare,
+        )
+    }
+
+    if (sharedText != null) {
+        ShareTextToDeviceSheet(
+            text = sharedText,
+            peers = onlinePairedPeers,
+            onSelect = onShareTextToDevice,
+            onDismiss = onDismissSharedText,
+        )
+    }
+
+    messagesDeviceId?.let { devId ->
+        val peer = state.peers.firstOrNull { it.deviceId == devId }
+        val peerMessages = remember(state.messages, devId) {
+            state.messages.filter { it.deviceId == devId }
+        }
+        MessagesSheet(
+            peerName = peer?.deviceName ?: devId,
+            peerType = peer?.deviceType ?: DeviceType.LINUX,
+            peerState = peer?.state ?: ConnectionState.DISCONNECTED,
+            messages = peerMessages,
+            onSend = { text -> onSendMessage(devId, text) },
+            onCopy = copyToClipboard,
+            onPasteFromClipboard = {
+                val clip = readFromClipboard()
+                if (clip.isNullOrEmpty()) {
+                    coroutineScope.launch {
+                        snackbarHostState.showSnackbar("Clipboard has no text")
+                    }
+                    null
+                } else {
+                    clip
+                }
+            },
+            onDismiss = { messagesDeviceId = null },
         )
     }
 }
@@ -428,6 +531,7 @@ private fun PendingPairCard(
 private fun PairedDeviceCard(
     peer: PeerSnapshot,
     onSendFiles: () -> Unit,
+    onOpenMessages: () -> Unit,
     onUnpair: () -> Unit,
 ) {
     val online = peer.state == ConnectionState.CONNECTED_AUTHENTICATED
@@ -453,23 +557,91 @@ private fun PairedDeviceCard(
                 StatusPill(peer.state)
             }
             Spacer(Modifier.height(12.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Button(
                     onClick = onSendFiles,
                     enabled = online,
                     modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                 ) {
                     Icon(
                         Icons.AutoMirrored.Filled.Send,
                         contentDescription = null,
-                        modifier = Modifier.size(18.dp),
+                        modifier = Modifier.size(16.dp),
                     )
                     Spacer(Modifier.width(6.dp))
-                    Text("Send Files")
+                    Text("Files", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                OutlinedButton(onClick = onUnpair) {
-                    Text("Unpair")
+                FilledTonalButton(
+                    onClick = onOpenMessages,
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Icon(
+                        Icons.Default.Sms,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("Messages", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
+                IconButton(onClick = onUnpair) {
+                    Icon(
+                        Icons.Default.DeleteOutline,
+                        contentDescription = "Unpair",
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RecentMessageCard(
+    message: MessageRecord,
+    peerName: String,
+    onOpen: () -> Unit,
+    onCopy: () -> Unit,
+) {
+    val directionLabel = if (message.direction == MessageDirection.INCOMING) {
+        "From $peerName"
+    } else {
+        "To $peerName"
+    }
+    Card(
+        onClick = onOpen,
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "$directionLabel • ${formatTimestampHhmm(message.timestampMs)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = message.text.replace('\n', ' '),
+                    style = MaterialTheme.typography.bodyMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            IconButton(onClick = onCopy) {
+                Icon(
+                    Icons.Default.ContentCopy,
+                    contentDescription = "Copy snippet",
+                    modifier = Modifier.size(18.dp),
+                )
             }
         }
     }
@@ -838,4 +1010,282 @@ private fun formatBytes(bytes: Long): String {
         unit++
     }
     return String.format(Locale.US, "%.1f %s", size, units[unit])
+}
+
+private fun formatTimestampHhmm(timestampMs: Long): String {
+    val fmt = SimpleDateFormat("HH:mm", Locale.getDefault())
+    return fmt.format(Date(timestampMs))
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun MessagesSheet(
+    peerName: String,
+    peerType: DeviceType,
+    peerState: ConnectionState,
+    messages: List<MessageRecord>,
+    onSend: (String) -> Unit,
+    onCopy: (String) -> Unit,
+    onPasteFromClipboard: () -> String?,
+    onDismiss: () -> Unit,
+) {
+    val online = peerState == ConnectionState.CONNECTED_AUTHENTICATED
+    var draft by remember { mutableStateOf("") }
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(messages.size) {
+        if (messages.isNotEmpty()) {
+            listState.animateScrollToItem(messages.lastIndex)
+        }
+    }
+
+    val byteCount = remember(draft) { draft.toByteArray(Charsets.UTF_8).size }
+    val canSend = online && draft.isNotBlank() && byteCount <= ProtocolConstants.MAX_TEXT_MESSAGE_BYTES
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 16.dp)
+                .imePadding(),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                DeviceTypeIcon(peerType)
+                Spacer(Modifier.width(8.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = peerName,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "Quick text snippets",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                StatusPill(peerState)
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Default.Close, contentDescription = "Close")
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            HorizontalDivider()
+
+            if (messages.isEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 160.dp),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Text(
+                        text = "No snippets yet. Send a short text snippet below.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            } else {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .heightIn(min = 160.dp, max = 380.dp),
+                    contentPadding = PaddingValues(vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(messages, key = { it.id }) { msg ->
+                        val outgoing = msg.direction == MessageDirection.OUTGOING
+                        val containerColor = if (outgoing) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceVariant
+                        }
+                        val contentColor = if (outgoing) {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = if (outgoing) Arrangement.End else Arrangement.Start,
+                        ) {
+                            Surface(
+                                color = containerColor,
+                                contentColor = contentColor,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth(0.88f),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(
+                                        start = 12.dp,
+                                        end = 6.dp,
+                                        top = 6.dp,
+                                        bottom = 10.dp,
+                                    ),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = (if (outgoing) "Sent" else peerName) +
+                                                " • " + formatTimestampHhmm(msg.timestampMs),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = contentColor.copy(alpha = 0.75f),
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        IconButton(
+                                            onClick = { onCopy(msg.text) },
+                                            modifier = Modifier.size(28.dp),
+                                        ) {
+                                            Icon(
+                                                Icons.Default.ContentCopy,
+                                                contentDescription = "Copy snippet",
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        }
+                                    }
+                                    SelectionContainer {
+                                        Text(
+                                            text = msg.text,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            modifier = Modifier.padding(end = 6.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider()
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.Bottom,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                IconButton(
+                    onClick = {
+                        val pasted = onPasteFromClipboard()
+                        if (!pasted.isNullOrEmpty()) {
+                            draft = if (draft.isEmpty()) pasted else "$draft$pasted"
+                        }
+                    },
+                ) {
+                    Icon(
+                        Icons.Default.ContentPaste,
+                        contentDescription = "Paste from clipboard",
+                    )
+                }
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = { draft = it },
+                    placeholder = {
+                        Text(if (online) "Text snippet…" else "Device offline")
+                    },
+                    maxLines = 4,
+                    isError = byteCount > ProtocolConstants.MAX_TEXT_MESSAGE_BYTES,
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(
+                    enabled = canSend,
+                    onClick = {
+                        val toSend = draft
+                        draft = ""
+                        onSend(toSend)
+                    },
+                ) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.Send,
+                        contentDescription = "Send snippet",
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ShareTextToDeviceSheet(
+    text: String,
+    peers: List<PeerSnapshot>,
+    onSelect: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 24.dp),
+        ) {
+            Text(
+                text = "Send Text Snippet To…",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp, bottom = 12.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                ),
+            ) {
+                Text(
+                    text = text,
+                    style = MaterialTheme.typography.bodyMedium,
+                    maxLines = 4,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(12.dp),
+                )
+            }
+            HorizontalDivider()
+            if (peers.isEmpty()) {
+                Text(
+                    text = "No paired online devices available.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.padding(vertical = 20.dp),
+                )
+            } else {
+                peers.forEach { peer ->
+                    TextButton(
+                        onClick = { onSelect(peer.deviceId) },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            DeviceTypeIcon(peer.deviceType)
+                            Spacer(Modifier.width(12.dp))
+                            Text(
+                                text = peer.deviceName,
+                                style = MaterialTheme.typography.titleMedium,
+                                modifier = Modifier.weight(1f),
+                            )
+                            StatusPill(peer.state)
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
