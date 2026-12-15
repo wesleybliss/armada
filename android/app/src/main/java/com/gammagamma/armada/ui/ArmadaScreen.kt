@@ -75,6 +75,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -85,6 +86,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.gammagamma.armada.data.DownloadLocation
 import com.gammagamma.armada.manager.LocalInfo
 import com.gammagamma.armada.manager.MessageDirection
 import com.gammagamma.armada.manager.MessageRecord
@@ -143,9 +145,11 @@ fun ArmadaScreen(
     onSetNotifyMessages: (Boolean) -> Unit = {},
     onSetShowMessagePreview: (Boolean) -> Unit = {},
     onSetNotifyTransfers: (Boolean) -> Unit = {},
+    onSetDownloadLocation: (DownloadLocation) -> Unit = {},
+    onPickCustomDownloadFolder: () -> Unit = {},
     onClearMessages: () -> Unit = {},
 ) {
-    var route by remember { mutableStateOf(ScreenRoute.HOME) }
+    var route by rememberSaveable { mutableStateOf(ScreenRoute.HOME) }
     var showConnectDialog by remember { mutableStateOf(false) }
     var showInfoDialog by remember { mutableStateOf(false) }
     var unpairTarget by remember { mutableStateOf<PeerSnapshot?>(null) }
@@ -209,6 +213,8 @@ fun ArmadaScreen(
                 onOpenMessagesSettings = { route = ScreenRoute.SETTINGS_MESSAGES },
                 onUpdateDeviceName = onUpdateDeviceName,
                 onSetNotifyTransfers = onSetNotifyTransfers,
+                onSetDownloadLocation = onSetDownloadLocation,
+                onPickCustomDownloadFolder = onPickCustomDownloadFolder,
                 onRequestNotifications = onRequestNotifications,
                 onRequestBatteryOpt = onRequestBatteryOpt,
             )

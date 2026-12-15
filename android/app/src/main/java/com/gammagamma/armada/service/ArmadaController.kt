@@ -2,6 +2,7 @@ package com.gammagamma.armada.service
 
 import android.net.Uri
 import com.gammagamma.armada.data.AndroidSettings
+import com.gammagamma.armada.data.DownloadLocation
 import com.gammagamma.armada.manager.LocalInfo
 import com.gammagamma.armada.manager.MessageRecord
 import com.gammagamma.armada.manager.PeerSnapshot
@@ -40,6 +41,9 @@ interface ArmadaController {
     fun setNotifyMessages(enabled: Boolean)
     fun setShowMessagePreview(enabled: Boolean)
     fun setNotifyTransfers(enabled: Boolean)
+    fun setDownloadLocation(location: DownloadLocation)
+    fun setCustomDownloadTree(treeUri: Uri)
+    fun reportError(message: String)
     fun clearMessages()
     fun setUiVisible(visible: Boolean)
     fun clearError()

@@ -1,5 +1,6 @@
 package com.gammagamma.armada.ui
 
+import android.net.Uri
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -47,9 +48,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.gammagamma.armada.data.DownloadLocation
+import com.gammagamma.armada.data.displayLabel
+import com.gammagamma.armada.data.hasPersistedWritePermission
 import com.gammagamma.armada.service.ArmadaUiState
 import com.gammagamma.armada.store.EPHEMERAL_MAX_MESSAGES
 import com.gammagamma.armada.store.MessageStorageMode
@@ -66,10 +73,20 @@ fun SettingsScreen(
     onOpenMessagesSettings: () -> Unit,
     onUpdateDeviceName: (String) -> Unit,
     onSetNotifyTransfers: (Boolean) -> Unit,
+    onSetDownloadLocation: (DownloadLocation) -> Unit,
+    onPickCustomDownloadFolder: () -> Unit,
     onRequestNotifications: () -> Unit,
     onRequestBatteryOpt: () -> Unit,
 ) {
+    val context = LocalContext.current
     var showRenameDialog by remember { mutableStateOf(false) }
+    var showDownloadLocationDialog by remember { mutableStateOf(false) }
+    val downloadLoc = state.settings.downloadLocation
+    val downloadAccessLost = remember(downloadLoc, context) {
+        (downloadLoc as? DownloadLocation.CustomTree)?.let { custom ->
+            !hasPersistedWritePermission(context, Uri.parse(custom.treeUriString))
+        } ?: false
+    }
 
     val storageSummary = when (state.settings.messageStorage) {
         MessageStorageMode.EPHEMERAL -> "Storage: Ephemeral"
@@ -157,7 +174,17 @@ fun SettingsScreen(
                         Icon(Icons.Default.Folder, contentDescription = null)
                     },
                     headlineContent = { Text("Download Location") },
-                    supportingContent = { Text("Downloads/Armada") },
+                    supportingContent = {
+                        if (downloadAccessLost) {
+                            Text(
+                                text = "${downloadLoc.displayLabel()} (access lost — tap to re-select)",
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        } else {
+                            Text(downloadLoc.displayLabel())
+                        }
+                    },
+                    modifier = Modifier.clickable { showDownloadLocationDialog = true },
                 )
             }
 
@@ -217,6 +244,21 @@ fun SettingsScreen(
             },
         )
     }
+    if (showDownloadLocationDialog) {
+        DownloadLocationDialog(
+            current = downloadLoc,
+            accessLost = downloadAccessLost,
+            onDismiss = { showDownloadLocationDialog = false },
+            onSelectPreset = { loc ->
+                showDownloadLocationDialog = false
+                onSetDownloadLocation(loc)
+            },
+            onPickCustomFolder = {
+                showDownloadLocationDialog = false
+                onPickCustomDownloadFolder()
+            },
+        )
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -266,7 +308,7 @@ fun MessagesSettingsScreen(
                 SettingsSectionHeader("Storage")
             }
             item(key = "storage_ephemeral") {
-                StorageRadioRow(
+                RadioOptionRow(
                     title = "Ephemeral",
                     description = "In-memory only, up to 200 messages, cleared on restart",
                     selected = mode == MessageStorageMode.EPHEMERAL,
@@ -274,7 +316,7 @@ fun MessagesSettingsScreen(
                 )
             }
             item(key = "storage_database") {
-                StorageRadioRow(
+                RadioOptionRow(
                     title = "Database",
                     description = "Local database, keeps up to 1,000 messages",
                     selected = mode == MessageStorageMode.DATABASE,
@@ -374,17 +416,19 @@ private fun SettingsSectionHeader(title: String) {
 }
 
 @Composable
-private fun StorageRadioRow(
+private fun RadioOptionRow(
     title: String,
     description: String,
     selected: Boolean,
     onClick: () -> Unit,
+    horizontalPadding: Dp = 16.dp,
+    descriptionColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 10.dp),
+            .padding(horizontal = horizontalPadding, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         RadioButton(
@@ -401,10 +445,69 @@ private fun StorageRadioRow(
             Text(
                 text = description,
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = descriptionColor,
             )
         }
     }
+}
+
+@Composable
+private fun DownloadLocationDialog(
+    current: DownloadLocation,
+    accessLost: Boolean,
+    onDismiss: () -> Unit,
+    onSelectPreset: (DownloadLocation) -> Unit,
+    onPickCustomFolder: () -> Unit,
+) {
+    val customDesc = if (current is DownloadLocation.CustomTree) {
+        if (accessLost) {
+            "${current.displayLabel} (access lost) • Tap to re-select"
+        } else {
+            "${current.displayLabel} • Tap to change"
+        }
+    } else {
+        "Choose another folder with the system picker"
+    }
+    val customDescColor = if (current is DownloadLocation.CustomTree && accessLost) {
+        MaterialTheme.colorScheme.error
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Download Location") },
+        text = {
+            Column {
+                RadioOptionRow(
+                    title = "Downloads",
+                    description = "Primary public Downloads folder",
+                    selected = current == DownloadLocation.PrimaryDownloads,
+                    onClick = { onSelectPreset(DownloadLocation.PrimaryDownloads) },
+                    horizontalPadding = 0.dp,
+                )
+                RadioOptionRow(
+                    title = "Downloads/Armada",
+                    description = "Armada subfolder inside Downloads",
+                    selected = current == DownloadLocation.DownloadsArmada,
+                    onClick = { onSelectPreset(DownloadLocation.DownloadsArmada) },
+                    horizontalPadding = 0.dp,
+                )
+                RadioOptionRow(
+                    title = "Custom folder…",
+                    description = customDesc,
+                    selected = current is DownloadLocation.CustomTree,
+                    onClick = onPickCustomFolder,
+                    horizontalPadding = 0.dp,
+                    descriptionColor = customDescColor,
+                )
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
 }
 
 @Composable

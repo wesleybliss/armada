@@ -15,6 +15,7 @@ import android.os.Binder
 import android.os.Build
 import android.os.Environment
 import android.os.IBinder
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Log
@@ -26,9 +27,13 @@ import com.gammagamma.armada.data.AndroidSettings
 import com.gammagamma.armada.data.ArmadaMessageDatabase
 import com.gammagamma.armada.data.DataStoreIdentityStore
 import com.gammagamma.armada.data.DataStorePairedDeviceStore
+import com.gammagamma.armada.data.DownloadLocation
 import com.gammagamma.armada.data.RoomMessageStore
 import com.gammagamma.armada.data.SettingsRepository
 import com.gammagamma.armada.data.defaultAndroidDeviceName
+import com.gammagamma.armada.data.hasPersistedWritePermission
+import com.gammagamma.armada.data.resolveSafMimeType
+import com.gammagamma.armada.data.resolveTreeDisplayLabel
 import com.gammagamma.armada.manager.ArmadaConfig
 import com.gammagamma.armada.manager.ArmadaEvent
 import com.gammagamma.armada.manager.ArmadaManager
@@ -41,7 +46,6 @@ import com.gammagamma.armada.protocol.HostPort
 import com.gammagamma.armada.store.EPHEMERAL_MAX_MESSAGES
 import com.gammagamma.armada.store.InMemoryMessageStore
 import com.gammagamma.armada.store.MessageStorageMode
-import com.gammagamma.armada.transfer.DirectoryFileOutputSink
 import com.gammagamma.armada.transfer.FileInputSource
 import com.gammagamma.armada.transfer.FileOutputSink
 import com.gammagamma.armada.transfer.OutputFileSession
@@ -55,7 +59,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import java.io.BufferedOutputStream
-import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 
@@ -103,7 +107,7 @@ class ArmadaForegroundService : Service(), ArmadaController {
         val pairedStore = DataStorePairedDeviceStore(applicationContext)
         batteryProvider = AndroidBatteryProvider(applicationContext)
         val nsdProvider = NsdMdnsProvider(applicationContext)
-        val outputSink = AndroidDownloadsOutputSink(applicationContext)
+        val outputSink = AndroidDownloadsOutputSink(applicationContext) { latestSettings.downloadLocation }
 
         val deviceName = defaultAndroidDeviceName()
         settingsRepo = SettingsRepository(applicationContext, deviceName)
@@ -346,6 +350,59 @@ class ArmadaForegroundService : Service(), ArmadaController {
         }
     }
 
+    override fun setDownloadLocation(location: DownloadLocation) {
+        scope.launch {
+            runCatching {
+                applyDownloadLocationUpdate(location)
+            }.onFailure { setError(it.message ?: "Failed to update download location") }
+        }
+    }
+
+    override fun setCustomDownloadTree(treeUri: Uri) {
+        scope.launch {
+            runCatching {
+                if (!DocumentsContract.isTreeUri(treeUri) ||
+                    runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.isFailure
+                ) {
+                    setError("Selected location is not a valid folder")
+                    return@launch
+                }
+                val label = resolveTreeDisplayLabel(applicationContext, treeUri)
+                applyDownloadLocationUpdate(
+                    DownloadLocation.CustomTree(
+                        treeUriString = treeUri.toString(),
+                        displayLabel = label,
+                    ),
+                )
+            }.onFailure { setError(it.message ?: "Failed to set custom download folder") }
+        }
+    }
+
+    private suspend fun applyDownloadLocationUpdate(location: DownloadLocation) {
+        var prev: DownloadLocation = latestSettings.downloadLocation
+        val updated = settingsRepo.update { cur ->
+            prev = cur.downloadLocation
+            cur.copy(downloadLocation = location)
+        }
+        latestSettings = updated
+        val previous = prev
+        if (previous is DownloadLocation.CustomTree &&
+            (location !is DownloadLocation.CustomTree || location.treeUriString != previous.treeUriString)
+        ) {
+            val oldUri = Uri.parse(previous.treeUriString)
+            runCatching {
+                contentResolver.releasePersistableUriPermission(
+                    oldUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                )
+            }
+        }
+    }
+
+    override fun reportError(message: String) {
+        setError(message)
+    }
+
     override fun clearMessages() {
         scope.launch {
             runCatching {
@@ -452,11 +509,7 @@ class ArmadaForegroundService : Service(), ArmadaController {
 
     private fun promoteForeground(text: String) {
         val notif = buildServiceNotification(text)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIF_SERVICE_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
-        } else {
-            startForeground(NOTIF_SERVICE_ID, notif)
-        }
+        startForeground(NOTIF_SERVICE_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
     }
 
     private fun updateOngoingNotification(state: ArmadaUiState) {
@@ -648,38 +701,51 @@ private class ContentUriInputSource(
         resolver.openInputStream(uri) ?: throw IllegalStateException("cannot open URI $uri")
 }
 
-private class AndroidDownloadsOutputSink(private val context: Context) : FileOutputSink {
-    private val legacyFallback = DirectoryFileOutputSink(
-        File(
-            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-            "Armada",
-        ),
-    )
-
+private class AndroidDownloadsOutputSink(
+    private val context: Context,
+    private val locationProvider: () -> DownloadLocation,
+) : FileOutputSink {
     override fun createSession(
         transferId: String,
         fileId: String,
         sanitizedName: String,
         expectedSize: Long,
-    ): OutputFileSession {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-            return legacyFallback.createSession(transferId, fileId, sanitizedName, expectedSize)
-        }
+    ): OutputFileSession = when (val loc = locationProvider()) {
+        DownloadLocation.PrimaryDownloads -> createMediaStoreSession(
+            relativePath = Environment.DIRECTORY_DOWNLOADS,
+            displayPrefix = "Downloads",
+            sanitizedName = sanitizedName,
+        )
+        DownloadLocation.DownloadsArmada -> createMediaStoreSession(
+            relativePath = "${Environment.DIRECTORY_DOWNLOADS}/Armada",
+            displayPrefix = "Downloads/Armada",
+            sanitizedName = sanitizedName,
+        )
+        is DownloadLocation.CustomTree -> createSafTreeSession(loc, sanitizedName)
+    }
 
+    private fun createMediaStoreSession(
+        relativePath: String,
+        displayPrefix: String,
+        sanitizedName: String,
+    ): OutputFileSession {
         val resolver = context.contentResolver
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, sanitizedName)
-            put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/Armada")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
             put(MediaStore.MediaColumns.IS_PENDING, 1)
         }
         val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-            ?: return legacyFallback.createSession(transferId, fileId, sanitizedName, expectedSize)
-        val rawStream = resolver.openOutputStream(uri)
-            ?: run {
-                resolver.delete(uri, null, null)
-                return legacyFallback.createSession(transferId, fileId, sanitizedName, expectedSize)
-            }
+            ?: throw IOException("Failed to create download entry in $displayPrefix for $sanitizedName")
+        val rawStream = try {
+            resolver.openOutputStream(uri)
+                ?: throw IOException("Cannot open output stream for $uri")
+        } catch (t: Throwable) {
+            runCatching { resolver.delete(uri, null, null) }
+            throw t
+        }
         val bos = BufferedOutputStream(rawStream)
+        var committed = false
 
         return object : OutputFileSession {
             override val outputStream: OutputStream = bos
@@ -691,13 +757,98 @@ private class AndroidDownloadsOutputSink(private val context: Context) : FileOut
                     put(MediaStore.MediaColumns.IS_PENDING, 0)
                 }
                 resolver.update(uri, doneValues, null, null)
-                return "Downloads/Armada/$sanitizedName"
+                committed = true
+                val finalName = queryDisplayName(resolver, uri) ?: sanitizedName
+                return "$displayPrefix/$finalName"
             }
 
             override fun abort() {
+                if (committed) return
                 runCatching { bos.close() }
                 runCatching { resolver.delete(uri, null, null) }
             }
         }
     }
+
+    private fun createSafTreeSession(
+        location: DownloadLocation.CustomTree,
+        sanitizedName: String,
+    ): OutputFileSession {
+        val treeUri = Uri.parse(location.treeUriString)
+        if (!hasPersistedWritePermission(context, treeUri)) {
+            throw IOException(
+                "No write permission for ${location.displayLabel}. Please re-select Download Location in Settings.",
+            )
+        }
+        val parentDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrElse { err ->
+            throw IOException("Invalid folder URI for ${location.displayLabel}", err)
+        }
+        val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
+        val resolver = context.contentResolver
+        val mimeType = resolveSafMimeType(sanitizedName)
+
+        var createErr: Throwable? = null
+        var docUri = try {
+            DocumentsContract.createDocument(resolver, parentDocUri, mimeType, sanitizedName)
+        } catch (t: Throwable) {
+            createErr = t
+            null
+        }
+        if (docUri == null && mimeType == "*/*") {
+            docUri = try {
+                DocumentsContract.createDocument(
+                    resolver,
+                    parentDocUri,
+                    "application/octet-stream",
+                    sanitizedName,
+                )
+            } catch (t: Throwable) {
+                createErr = t
+                null
+            }
+        }
+        val resolvedDocUri = docUri ?: throw IOException(
+            "Cannot write to ${location.displayLabel}. Please re-select Download Location in Settings.",
+            createErr,
+        )
+
+        val rawStream = try {
+            resolver.openOutputStream(resolvedDocUri, "w")
+                ?: throw IOException("Cannot open output stream for $resolvedDocUri")
+        } catch (t: Throwable) {
+            runCatching { DocumentsContract.deleteDocument(resolver, resolvedDocUri) }
+            throw t
+        }
+        val bos = BufferedOutputStream(rawStream)
+        var committed = false
+
+        return object : OutputFileSession {
+            override val outputStream: OutputStream = bos
+
+            override fun commit(): String {
+                bos.flush()
+                bos.close()
+                committed = true
+                val finalName = queryDisplayName(resolver, resolvedDocUri) ?: sanitizedName
+                return "${location.displayLabel}/$finalName"
+            }
+
+            override fun abort() {
+                if (committed) return
+                runCatching { bos.close() }
+                runCatching { DocumentsContract.deleteDocument(resolver, resolvedDocUri) }
+            }
+        }
+    }
+
+    private fun queryDisplayName(resolver: ContentResolver, uri: Uri): String? = runCatching {
+        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0 && !cursor.isNull(idx)) cursor.getString(idx) else null
+            } else {
+                null
+            }
+        }
+    }.getOrNull()
 }

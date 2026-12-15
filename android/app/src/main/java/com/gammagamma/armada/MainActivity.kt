@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.os.PowerManager
+import android.provider.DocumentsContract
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -22,6 +23,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
+import com.gammagamma.armada.data.DownloadLocation
 import com.gammagamma.armada.protocol.ConnectionState
 import com.gammagamma.armada.service.ArmadaController
 import com.gammagamma.armada.service.ArmadaForegroundService
@@ -39,11 +41,22 @@ class MainActivity : ComponentActivity() {
     private var openMessagesDeviceId by mutableStateOf<String?>(null)
     private var activityStarted = false
     private var sendTargetDeviceId: String? = null
+    private var pendingCustomDownloadTreeUri: Uri? = null
+    private var pendingError: String? = null
 
     private val conn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
-            controller = (service as? ArmadaForegroundService.LocalBinder)?.controller()
-            controller?.setUiVisible(activityStarted)
+            val bound = (service as? ArmadaForegroundService.LocalBinder)?.controller()
+            controller = bound
+            bound?.setUiVisible(activityStarted)
+            pendingCustomDownloadTreeUri?.let { uri ->
+                pendingCustomDownloadTreeUri = null
+                bound?.setCustomDownloadTree(uri)
+            }
+            pendingError?.let { msg ->
+                pendingError = null
+                bound?.reportError(msg)
+            }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -72,6 +85,30 @@ class MainActivity : ComponentActivity() {
             }
         }
         controller?.sendFiles(deviceId, uris)
+    }
+
+    private val openDocumentTreeLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree(),
+    ) { uri ->
+        if (uri == null) return@registerForActivityResult
+        val tookPermission = runCatching {
+            contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+            )
+        }.isSuccess
+        if (!tookPermission) {
+            val msg = "Selected folder does not grant persistent write access. Please choose another folder."
+            val active = controller
+            if (active != null) active.reportError(msg) else pendingError = msg
+            return@registerForActivityResult
+        }
+        val active = controller
+        if (active != null) {
+            active.setCustomDownloadTree(uri)
+        } else {
+            pendingCustomDownloadTreeUri = uri
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -134,6 +171,8 @@ class MainActivity : ComponentActivity() {
                     onSetNotifyMessages = { enabled -> controller?.setNotifyMessages(enabled) },
                     onSetShowMessagePreview = { enabled -> controller?.setShowMessagePreview(enabled) },
                     onSetNotifyTransfers = { enabled -> controller?.setNotifyTransfers(enabled) },
+                    onSetDownloadLocation = { loc -> controller?.setDownloadLocation(loc) },
+                    onPickCustomDownloadFolder = { launchCustomDownloadFolderPicker() },
                     onClearMessages = { controller?.clearMessages() },
                 )
             }
@@ -189,6 +228,28 @@ class MainActivity : ComponentActivity() {
                     data = Uri.parse("package:$packageName")
                 },
             )
+        }
+    }
+
+    private fun launchCustomDownloadFolderPicker() {
+        val currentLoc = controller?.uiState?.value?.settings?.downloadLocation
+        val initialUri = if (currentLoc is DownloadLocation.CustomTree) {
+            runCatching {
+                val treeUri = Uri.parse(currentLoc.treeUriString)
+                DocumentsContract.buildDocumentUriUsingTree(
+                    treeUri,
+                    DocumentsContract.getTreeDocumentId(treeUri),
+                )
+            }.getOrNull()
+        } else {
+            null
+        }
+        runCatching {
+            openDocumentTreeLauncher.launch(initialUri)
+        }.onFailure { err ->
+            val msg = err.message ?: "No system folder picker available"
+            val active = controller
+            if (active != null) active.reportError(msg) else pendingError = msg
         }
     }
 
