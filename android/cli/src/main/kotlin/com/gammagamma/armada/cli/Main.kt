@@ -12,6 +12,12 @@ import com.gammagamma.armada.protocol.BatteryState
 import com.gammagamma.armada.protocol.DeviceType
 import com.gammagamma.armada.protocol.HostPort
 import com.gammagamma.armada.protocol.ProtocolConstants
+import com.gammagamma.armada.protocol.SmsMessage
+import com.gammagamma.armada.protocol.SmsNotificationPayload
+import com.gammagamma.armada.protocol.SmsReplyResultPayload
+import com.gammagamma.armada.protocol.SmsStyleKind
+import com.gammagamma.armada.protocol.SmsStyleSpan
+import com.gammagamma.armada.protocol.SmsTransport
 import com.gammagamma.armada.store.AtomicFilePairedDeviceStore
 import com.gammagamma.armada.transfer.DirectoryFileOutputSink
 import com.gammagamma.armada.transfer.LocalFileInputSource
@@ -377,6 +383,46 @@ internal fun eventToJson(event: ArmadaEvent): JsonObject = when (event) {
         put("event", "message_sent")
         put("message", ArmadaJson.encodeToJsonElement(event.message))
     }
+    is ArmadaEvent.SmsNotificationReceived -> buildJsonObject {
+        put("event", "sms_notification_received")
+        put("device_id", event.deviceId)
+        put("notification", ArmadaJson.encodeToJsonElement(event.notification))
+    }
+    is ArmadaEvent.SmsNotificationDismissed -> buildJsonObject {
+        put("event", "sms_notification_dismissed")
+        put("device_id", event.deviceId)
+        put("dismissed", ArmadaJson.encodeToJsonElement(event.dismissed))
+    }
+    is ArmadaEvent.SmsReplyRequested -> buildJsonObject {
+        put("event", "sms_reply_requested")
+        put("device_id", event.deviceId)
+        put("request", ArmadaJson.encodeToJsonElement(event.request))
+    }
+    is ArmadaEvent.SmsReplyResult -> buildJsonObject {
+        put("event", "sms_reply_result")
+        put("device_id", event.deviceId)
+        put("result", ArmadaJson.encodeToJsonElement(event.result))
+    }
+    is ArmadaEvent.SmsConversationsRequested -> buildJsonObject {
+        put("event", "sms_conversations_requested")
+        put("device_id", event.deviceId)
+        put("request", ArmadaJson.encodeToJsonElement(event.request))
+    }
+    is ArmadaEvent.SmsConversationsReceived -> buildJsonObject {
+        put("event", "sms_conversations_received")
+        put("device_id", event.deviceId)
+        put("response", ArmadaJson.encodeToJsonElement(event.response))
+    }
+    is ArmadaEvent.SmsMessagesRequested -> buildJsonObject {
+        put("event", "sms_messages_requested")
+        put("device_id", event.deviceId)
+        put("request", ArmadaJson.encodeToJsonElement(event.request))
+    }
+    is ArmadaEvent.SmsMessagesReceived -> buildJsonObject {
+        put("event", "sms_messages_received")
+        put("device_id", event.deviceId)
+        put("response", ArmadaJson.encodeToJsonElement(event.response))
+    }
 }
 
 private fun formatEventHuman(event: ArmadaEvent): String = when (event) {
@@ -412,6 +458,22 @@ private fun formatEventHuman(event: ArmadaEvent): String = when (event) {
         "event message_received device_id=${event.message.deviceId} id=${event.message.id} text=${event.message.text}"
     is ArmadaEvent.MessageSent ->
         "event message_sent device_id=${event.message.deviceId} id=${event.message.id} text=${event.message.text}"
+    is ArmadaEvent.SmsNotificationReceived ->
+        "event sms_notification_received device_id=${event.deviceId} thread=${event.notification.threadKey} sender=${event.notification.senderName}"
+    is ArmadaEvent.SmsNotificationDismissed ->
+        "event sms_notification_dismissed device_id=${event.deviceId} key=${event.dismissed.notificationKey}"
+    is ArmadaEvent.SmsReplyRequested ->
+        "event sms_reply_requested device_id=${event.deviceId} req=${event.request.requestId} thread=${event.request.threadKey}"
+    is ArmadaEvent.SmsReplyResult ->
+        "event sms_reply_result device_id=${event.deviceId} req=${event.result.requestId} ok=${event.result.ok}"
+    is ArmadaEvent.SmsConversationsRequested ->
+        "event sms_conversations_requested device_id=${event.deviceId} req=${event.request.requestId}"
+    is ArmadaEvent.SmsConversationsReceived ->
+        "event sms_conversations_received device_id=${event.deviceId} count=${event.response.conversations.size}"
+    is ArmadaEvent.SmsMessagesRequested ->
+        "event sms_messages_requested device_id=${event.deviceId} thread=${event.request.threadKey}"
+    is ArmadaEvent.SmsMessagesReceived ->
+        "event sms_messages_received device_id=${event.deviceId} thread=${event.response.threadKey} count=${event.response.messages.size}"
 }
 
 internal fun tokenizeCommand(line: String): List<String> {
@@ -584,6 +646,66 @@ internal suspend fun executeCommand(
             "messages" -> {
                 require(args.size <= 1) { "usage: messages [device_id]" }
                 ArmadaJson.encodeToJsonElement(manager.listMessages(args.firstOrNull()))
+            }
+            "sms-notify" -> {
+                require(args.size >= 4) { "usage: sms-notify <device_id> <thread_key> <sender> <body...>" }
+                val deviceId = args[0]
+                val threadKey = args[1]
+                val sender = args[2]
+                val body = args.drop(3).joinToString(" ")
+                val now = System.currentTimeMillis()
+                val notifKey = "cli-notif-$now"
+                val payload = SmsNotificationPayload(
+                    notificationKey = notifKey,
+                    threadKey = threadKey,
+                    senderName = sender,
+                    senderAddress = "+15550100",
+                    conversationTitle = sender,
+                    addresses = listOf("+15550100"),
+                    isGroup = false,
+                    body = body,
+                    spans = listOf(SmsStyleSpan(0, minOf(body.codePointCount(0, body.length), 4), SmsStyleKind.BOLD)),
+                    timestampMs = now,
+                    transport = SmsTransport.RCS,
+                    canReply = true,
+                    replyKey = "rk-$threadKey",
+                )
+                manager.sendSmsNotification(deviceId, payload)
+                buildJsonObject {
+                    put("notification_key", notifKey)
+                    put("thread_key", threadKey)
+                }
+            }
+            "sms-reply-result" -> {
+                require(args.size >= 5) { "usage: sms-reply-result <device_id> <request_id> <thread_key> <ok> <body_or_error...>" }
+                val deviceId = args[0]
+                val requestId = args[1]
+                val threadKey = args[2]
+                val ok = args[3].toBooleanStrictOrNull() ?: throw IllegalArgumentException("ok must be true/false")
+                val text = args.drop(4).joinToString(" ")
+                val msg = if (ok) {
+                    SmsMessage(
+                        id = "cli-reply-$requestId",
+                        threadKey = threadKey,
+                        senderName = "Me",
+                        isOutgoing = true,
+                        body = text,
+                        timestampMs = System.currentTimeMillis(),
+                        transport = SmsTransport.RCS,
+                    )
+                } else {
+                    null
+                }
+                val result = SmsReplyResultPayload(
+                    requestId = requestId,
+                    threadKey = threadKey,
+                    ok = ok,
+                    error = if (ok) null else text,
+                    transport = if (ok) SmsTransport.RCS else null,
+                    message = msg,
+                )
+                manager.sendSmsReplyResult(deviceId, result)
+                ArmadaJson.encodeToJsonElement(result)
             }
             "cancel" -> {
                 require(args.size == 1) { "usage: cancel <transfer_id>" }

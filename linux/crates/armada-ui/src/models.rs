@@ -204,7 +204,13 @@ pub struct DaemonSettings {
     pub markdown_dir: String,
     pub notify_file_received: bool,
     pub notify_message_received: bool,
+    #[serde(default = "default_true")]
+    pub notify_sms_received: bool,
     pub enter_to_send: bool,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -229,6 +235,121 @@ pub struct MessageRecord {
     pub direction: MessageDirection,
     pub text: String,
     pub timestamp_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SmsTransport {
+    Sms,
+    Mms,
+    Rcs,
+    #[default]
+    Notification,
+}
+
+impl SmsTransport {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sms => "SMS",
+            Self::Mms => "MMS",
+            Self::Rcs => "RCS",
+            Self::Notification => "Chat",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SmsStyleKind {
+    Bold,
+    Italic,
+    Underline,
+    Strikethrough,
+    Monospace,
+    Link,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmsStyleSpan {
+    pub start: usize,
+    pub end: usize,
+    pub style: SmsStyleKind,
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmsAttachmentInfo {
+    #[serde(default)]
+    pub part_id: Option<String>,
+    pub mime_type: String,
+    #[serde(default)]
+    pub file_name: Option<String>,
+    #[serde(default)]
+    pub size_bytes: Option<u64>,
+    #[serde(default)]
+    pub thumbnail_base64: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmsMessage {
+    pub id: String,
+    pub thread_key: String,
+    pub sender_name: String,
+    #[serde(default)]
+    pub sender_address: Option<String>,
+    pub is_outgoing: bool,
+    pub body: String,
+    #[serde(default)]
+    pub spans: Vec<SmsStyleSpan>,
+    #[serde(default)]
+    pub attachments: Vec<SmsAttachmentInfo>,
+    pub timestamp_ms: i64,
+    #[serde(default)]
+    pub transport: SmsTransport,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmsConversation {
+    pub thread_key: String,
+    pub title: String,
+    #[serde(default)]
+    pub addresses: Vec<String>,
+    pub is_group: bool,
+    pub last_message_preview: String,
+    pub last_timestamp_ms: i64,
+    #[serde(default)]
+    pub unread_count: u32,
+    #[serde(default)]
+    pub transport: SmsTransport,
+    #[serde(default)]
+    pub avatar_hash: Option<String>,
+    #[serde(default)]
+    pub avatar_path: Option<String>,
+    #[serde(default)]
+    pub can_reply: bool,
+    #[serde(default)]
+    pub reply_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SmsDeviceCapabilities {
+    pub has_sms_history_permission: bool,
+    pub has_send_sms_permission: bool,
+    pub has_notification_access: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct SmsReplyResult {
+    pub request_id: String,
+    pub thread_key: String,
+    pub ok: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub transport: Option<SmsTransport>,
+    #[serde(default)]
+    pub message: Option<SmsMessage>,
 }
 
 pub fn format_bytes(bytes: u64) -> String {

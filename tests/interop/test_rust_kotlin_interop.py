@@ -630,6 +630,63 @@ class ArmadaInteropTests(unittest.TestCase):
         self.assertFalse(rust.cmd(f'send-message {k_info["device_id"]} ""')["ok"])
         self.assertFalse(kotlin.cmd(f'send-message {r_info["device_id"]} ""')["ok"])
 
+    def test_12_sms_notification_and_reply_roundtrip(self) -> None:
+        rust, r_info = self.spawn_rust("fedora-r", self.tmp / "r_data", self.tmp / "r_dl", ["--port", "0", "--no-udp"])
+        kotlin, k_info = self.spawn_kotlin("pixel-k", self.tmp / "k_data", self.tmp / "k_dl", ["--port", "0", "--no-udp"])
+        self.pair_nodes(rust, r_info, kotlin, k_info)
+
+        # Android (Kotlin) sends an SMS/RCS notification with rich formatting to Linux (Rust)
+        r_mark = rust.mark()
+        res_notify = kotlin.cmd(
+            f'sms-notify {r_info["device_id"]} thread:42 Alice "Bold RCS hello from Pixel!"',
+            cmd_name="sms-notify",
+        )
+        self.assertTrue(res_notify["ok"], res_notify)
+
+        ev_notif, _ = rust.wait_for(
+            lambda e: e.get("event") == "sms_notification_received" and e["notification"]["thread_key"] == "thread:42",
+            start_idx=r_mark,
+        )
+        notif = ev_notif["notification"]
+        self.assertEqual(notif["sender_name"], "Alice")
+        self.assertEqual(notif["body"], "Bold RCS hello from Pixel!")
+        self.assertEqual(notif["transport"], "rcs")
+        self.assertTrue(notif["can_reply"])
+        self.assertEqual(notif["spans"][0]["style"], "bold")
+
+        # Linux (Rust) sends a reply back to Android (Kotlin)
+        k_mark = kotlin.mark()
+        res_reply = rust.cmd(
+            f'sms-reply {k_info["device_id"]} thread:42 "On my way!"',
+            cmd_name="sms-reply",
+        )
+        self.assertTrue(res_reply["ok"], res_reply)
+        req_id = res_reply["data"]["request_id"]
+
+        ev_req, _ = kotlin.wait_for(
+            lambda e: e.get("event") == "sms_reply_requested" and e["request"]["request_id"] == req_id,
+            start_idx=k_mark,
+        )
+        self.assertEqual(ev_req["request"]["thread_key"], "thread:42")
+        self.assertEqual(ev_req["request"]["body"], "On my way!")
+
+        # Android (Kotlin) sends sms_reply_result back to Linux (Rust)
+        r_mark2 = rust.mark()
+        res_ack = kotlin.cmd(
+            f'sms-reply-result {r_info["device_id"]} {req_id} thread:42 true "On my way!"',
+            cmd_name="sms-reply-result",
+        )
+        self.assertTrue(res_ack["ok"], res_ack)
+
+        ev_res, _ = rust.wait_for(
+            lambda e: e.get("event") == "sms_reply_result" and e["result"]["request_id"] == req_id,
+            start_idx=r_mark2,
+        )
+        self.assertTrue(ev_res["result"]["ok"])
+        self.assertEqual(ev_res["result"]["transport"], "rcs")
+        self.assertEqual(ev_res["result"]["message"]["body"], "On my way!")
+        self.assertTrue(ev_res["result"]["message"]["is_outgoing"])
+
 
 if __name__ == "__main__":
     unittest.main()

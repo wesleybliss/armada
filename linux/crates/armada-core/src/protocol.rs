@@ -3,6 +3,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use uuid::Uuid;
 
 use crate::error::{ArmadaError, Result};
+use crate::sms::{
+    SmsConversationsRequestPayload, SmsConversationsResponsePayload, SmsMessagesRequestPayload,
+    SmsMessagesResponsePayload, SmsNotificationDismissedPayload, SmsNotificationPayload,
+    SmsReplyPayload, SmsReplyResultPayload,
+};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const DEFAULT_TCP_PORT: u16 = 51716;
@@ -180,6 +185,14 @@ pub enum ControlMessage {
     FileCancel(FileCancelPayload),
     FileComplete(FileCompletePayload),
     TextMessage(TextMessagePayload),
+    SmsNotification(SmsNotificationPayload),
+    SmsNotificationDismissed(SmsNotificationDismissedPayload),
+    SmsReply(SmsReplyPayload),
+    SmsReplyResult(SmsReplyResultPayload),
+    SmsConversationsRequest(SmsConversationsRequestPayload),
+    SmsConversationsResponse(SmsConversationsResponsePayload),
+    SmsMessagesRequest(SmsMessagesRequestPayload),
+    SmsMessagesResponse(SmsMessagesResponsePayload),
     Error(ErrorPayload),
 }
 
@@ -199,6 +212,14 @@ impl ControlMessage {
             Self::FileCancel(_) => "file_cancel",
             Self::FileComplete(_) => "file_complete",
             Self::TextMessage(_) => "text_message",
+            Self::SmsNotification(_) => "sms_notification",
+            Self::SmsNotificationDismissed(_) => "sms_notification_dismissed",
+            Self::SmsReply(_) => "sms_reply",
+            Self::SmsReplyResult(_) => "sms_reply_result",
+            Self::SmsConversationsRequest(_) => "sms_conversations_request",
+            Self::SmsConversationsResponse(_) => "sms_conversations_response",
+            Self::SmsMessagesRequest(_) => "sms_messages_request",
+            Self::SmsMessagesResponse(_) => "sms_messages_response",
             Self::Error(_) => "error",
         }
     }
@@ -230,6 +251,14 @@ impl ControlMessage {
             Self::FileCancel(p) => serde_json::to_value(p)?,
             Self::FileComplete(p) => serde_json::to_value(p)?,
             Self::TextMessage(p) => serde_json::to_value(p)?,
+            Self::SmsNotification(p) => serde_json::to_value(p)?,
+            Self::SmsNotificationDismissed(p) => serde_json::to_value(p)?,
+            Self::SmsReply(p) => serde_json::to_value(p)?,
+            Self::SmsReplyResult(p) => serde_json::to_value(p)?,
+            Self::SmsConversationsRequest(p) => serde_json::to_value(p)?,
+            Self::SmsConversationsResponse(p) => serde_json::to_value(p)?,
+            Self::SmsMessagesRequest(p) => serde_json::to_value(p)?,
+            Self::SmsMessagesResponse(p) => serde_json::to_value(p)?,
             Self::Error(p) => serde_json::to_value(p)?,
         };
         Ok(Envelope {
@@ -263,6 +292,20 @@ impl ControlMessage {
             "file_cancel" => Ok(Self::FileCancel(serde_json::from_value(p)?)),
             "file_complete" => Ok(Self::FileComplete(serde_json::from_value(p)?)),
             "text_message" => Ok(Self::TextMessage(serde_json::from_value(p)?)),
+            "sms_notification" => Ok(Self::SmsNotification(serde_json::from_value(p)?)),
+            "sms_notification_dismissed" => {
+                Ok(Self::SmsNotificationDismissed(serde_json::from_value(p)?))
+            }
+            "sms_reply" => Ok(Self::SmsReply(serde_json::from_value(p)?)),
+            "sms_reply_result" => Ok(Self::SmsReplyResult(serde_json::from_value(p)?)),
+            "sms_conversations_request" => {
+                Ok(Self::SmsConversationsRequest(serde_json::from_value(p)?))
+            }
+            "sms_conversations_response" => {
+                Ok(Self::SmsConversationsResponse(serde_json::from_value(p)?))
+            }
+            "sms_messages_request" => Ok(Self::SmsMessagesRequest(serde_json::from_value(p)?)),
+            "sms_messages_response" => Ok(Self::SmsMessagesResponse(serde_json::from_value(p)?)),
             "error" => Ok(Self::Error(serde_json::from_value(p)?)),
             other => Err(ArmadaError::Protocol(format!(
                 "unknown control message type: {other}"

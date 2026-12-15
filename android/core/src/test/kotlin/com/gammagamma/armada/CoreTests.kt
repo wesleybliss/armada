@@ -27,8 +27,23 @@ import com.gammagamma.armada.protocol.PairRequestPayload
 import com.gammagamma.armada.protocol.PairResponsePayload
 import com.gammagamma.armada.protocol.ProtocolConstants
 import com.gammagamma.armada.protocol.ProtocolException
+import com.gammagamma.armada.protocol.SmsAttachmentInfo
+import com.gammagamma.armada.protocol.SmsConversationSummary
+import com.gammagamma.armada.protocol.SmsConversationsRequestPayload
+import com.gammagamma.armada.protocol.SmsConversationsResponsePayload
+import com.gammagamma.armada.protocol.SmsMessage
+import com.gammagamma.armada.protocol.SmsMessagesRequestPayload
+import com.gammagamma.armada.protocol.SmsMessagesResponsePayload
+import com.gammagamma.armada.protocol.SmsNotificationDismissedPayload
+import com.gammagamma.armada.protocol.SmsNotificationPayload
+import com.gammagamma.armada.protocol.SmsReplyPayload
+import com.gammagamma.armada.protocol.SmsReplyResultPayload
+import com.gammagamma.armada.protocol.SmsStyleKind
+import com.gammagamma.armada.protocol.SmsStyleSpan
+import com.gammagamma.armada.protocol.SmsTransport
 import com.gammagamma.armada.protocol.TextMessagePayload
 import com.gammagamma.armada.protocol.isValidMessageText
+import com.gammagamma.armada.protocol.isValidSmsReplyText
 import com.gammagamma.armada.store.AtomicFilePairedDeviceStore
 import com.gammagamma.armada.store.InMemoryMessageStore
 import com.gammagamma.armada.store.MessageStore
@@ -977,5 +992,85 @@ class CoreTests {
         runCatching { srv.close() }
         synchronized(heldSockets) { heldSockets.forEach { runCatching { it.close() } } }
         mgrA.shutdown()
+    }
+
+    @Test
+    fun smsProtocolRoundTripAndValidation() {
+        val sampleMsg = SmsMessage(
+            id = "m1",
+            threadKey = "thread:42",
+            senderName = "Alice",
+            senderAddress = "+15551234567",
+            isOutgoing = false,
+            body = "Hello bold!",
+            spans = listOf(SmsStyleSpan(start = 6, end = 10, style = SmsStyleKind.BOLD)),
+            attachments = listOf(SmsAttachmentInfo(partId = "p1", mimeType = "image/png", fileName = "pic.png", sizeBytes = 1024L)),
+            timestampMs = 1_700_000_000_000L,
+            transport = SmsTransport.RCS,
+        )
+        val messages = listOf(
+            ControlMessage.SmsNotification(
+                SmsNotificationPayload(
+                    notificationKey = "nk1",
+                    threadKey = "thread:42",
+                    senderName = "Alice",
+                    senderAddress = "+15551234567",
+                    conversationTitle = "Alice",
+                    addresses = listOf("+15551234567"),
+                    isGroup = false,
+                    body = "Hello bold!",
+                    spans = sampleMsg.spans,
+                    attachments = sampleMsg.attachments,
+                    timestampMs = 1_700_000_000_000L,
+                    transport = SmsTransport.RCS,
+                    avatarHash = "deadbeef",
+                    canReply = true,
+                    replyKey = "rk1",
+                    recentMessages = listOf(sampleMsg),
+                ),
+            ),
+            ControlMessage.SmsNotificationDismissed(SmsNotificationDismissedPayload("nk1", "thread:42")),
+            ControlMessage.SmsReply(SmsReplyPayload("req1", "thread:42", "rk1", listOf("+15551234567"), "Hi!")),
+            ControlMessage.SmsReplyResult(SmsReplyResultPayload("req1", "thread:42", true, null, SmsTransport.RCS, sampleMsg)),
+            ControlMessage.SmsConversationsRequest(SmsConversationsRequestPayload("req2", 50)),
+            ControlMessage.SmsConversationsResponse(
+                SmsConversationsResponsePayload(
+                    requestId = "req2",
+                    conversations = listOf(
+                        SmsConversationSummary(
+                            threadKey = "thread:42",
+                            title = "Alice",
+                            addresses = listOf("+15551234567"),
+                            isGroup = false,
+                            lastMessagePreview = "Hello bold!",
+                            lastTimestampMs = 1_700_000_000_000L,
+                            unreadCount = 1,
+                            transport = SmsTransport.RCS,
+                            avatarHash = "deadbeef",
+                            canReply = true,
+                            replyKey = "rk1",
+                        ),
+                    ),
+                    hasSmsHistoryPermission = true,
+                    hasSendSmsPermission = true,
+                    hasNotificationAccess = true,
+                ),
+            ),
+            ControlMessage.SmsMessagesRequest(SmsMessagesRequestPayload("req3", "thread:42", 50, null)),
+            ControlMessage.SmsMessagesResponse(SmsMessagesResponsePayload("req3", "thread:42", listOf(sampleMsg), false)),
+        )
+
+        for (msg in messages) {
+            assertTrue(msg.requiresAuthentication)
+            val baos = ByteArrayOutputStream()
+            FrameCodec.writeControlMessage(DataOutputStream(baos), msg)
+            val decoded = FrameCodec.readControlMessage(DataInputStream(ByteArrayInputStream(baos.toByteArray())))
+            assertEquals(msg, decoded)
+        }
+
+        assertFalse(isValidSmsReplyText(""))
+        assertFalse(isValidSmsReplyText("   \n"))
+        assertTrue(isValidSmsReplyText("Hi"))
+        assertFalse(isValidSmsReplyText("x".repeat(ProtocolConstants.MAX_TEXT_MESSAGE_BYTES + 1)))
     }
 }

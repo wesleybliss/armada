@@ -1,9 +1,12 @@
 mod dbus_client;
 mod models;
+mod sms_ui;
 mod ui;
 
 use std::cell::RefCell;
+use std::rc::Rc;
 
+use adw::gio;
 use adw::glib;
 use adw::prelude::*;
 use libadwaita as adw;
@@ -11,8 +14,55 @@ use tokio::sync::mpsc;
 use tracing_subscriber::EnvFilter;
 
 use crate::dbus_client::{spawn_dbus_worker, DaemonCommand, UiEvent};
+use crate::ui::UiHandles;
 
 const APP_ID: &str = "com.gammagamma.armada.Desktop";
+
+enum LaunchAction {
+    Main,
+    Sms {
+        device_id: Option<String>,
+        thread_key: Option<String>,
+    },
+    QuickReply {
+        device_id: String,
+        thread_key: String,
+    },
+}
+
+fn parse_launch_action(args: &[String]) -> LaunchAction {
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--open-sms" => {
+                if let (Some(did), Some(tk)) = (args.get(i + 1), args.get(i + 2)) {
+                    return LaunchAction::Sms {
+                        device_id: Some(did.clone()),
+                        thread_key: Some(tk.clone()),
+                    };
+                }
+            }
+            "--sms" => {
+                let did = args.get(i + 1).filter(|s| !s.starts_with('-')).cloned();
+                return LaunchAction::Sms {
+                    device_id: did,
+                    thread_key: None,
+                };
+            }
+            "--quick-reply" => {
+                if let (Some(did), Some(tk)) = (args.get(i + 1), args.get(i + 2)) {
+                    return LaunchAction::QuickReply {
+                        device_id: did.clone(),
+                        thread_key: tk.clone(),
+                    };
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    LaunchAction::Main
+}
 
 fn main() -> glib::ExitCode {
     tracing_subscriber::fmt()
@@ -26,27 +76,73 @@ fn main() -> glib::ExitCode {
 
     spawn_dbus_worker(cmd_rx, ui_tx);
 
-    let app = adw::Application::builder().application_id(APP_ID).build();
+    let app = adw::Application::builder()
+        .application_id(APP_ID)
+        .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
+        .build();
 
-    let ui_rx_cell = RefCell::new(Some(ui_rx));
-    app.connect_activate(move |app| {
-        if let Some(win) = app.active_window() {
-            win.present();
-            return;
-        }
-        adw::gtk::Window::set_default_icon_name(APP_ID);
-        if let Some(display) = adw::gtk::gdk::Display::default() {
-            let repo_icons = std::path::Path::new(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../packaging/icons"
-            ));
-            if repo_icons.is_dir() {
-                adw::gtk::IconTheme::for_display(&display).add_search_path(repo_icons);
+    let handles_cell: Rc<RefCell<Option<UiHandles>>> = Rc::new(RefCell::new(None));
+    let ui_rx_cell = Rc::new(RefCell::new(Some(ui_rx)));
+
+    let ensure_handles: Rc<dyn Fn(&adw::Application) -> UiHandles> = {
+        let handles_cell = handles_cell.clone();
+        let ui_rx_cell = ui_rx_cell.clone();
+        let cmd_tx = cmd_tx.clone();
+        Rc::new(move |app: &adw::Application| -> UiHandles {
+            if let Some(existing) = handles_cell.borrow().clone() {
+                return existing;
             }
+            adw::gtk::Window::set_default_icon_name(APP_ID);
+            if let Some(display) = adw::gtk::gdk::Display::default() {
+                let repo_icons = std::path::Path::new(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../packaging/icons"
+                ));
+                if repo_icons.is_dir() {
+                    adw::gtk::IconTheme::for_display(&display).add_search_path(repo_icons);
+                }
+            }
+            let rx = ui_rx_cell
+                .borrow_mut()
+                .take()
+                .expect("ui_rx already consumed");
+            let created = ui::init_app(app, cmd_tx.clone(), rx);
+            *handles_cell.borrow_mut() = Some(created.clone());
+            created
+        })
+    };
+
+    {
+        let ensure = ensure_handles.clone();
+        app.connect_activate(move |app| {
+            let h = ensure(app);
+            ui::open_main_window(&h, None);
+        });
+    }
+
+    app.connect_command_line(move |app, cmd_line| {
+        let h = ensure_handles(app);
+        let args: Vec<String> = cmd_line
+            .arguments()
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let startup_id = cmd_line
+            .getenv("XDG_ACTIVATION_TOKEN")
+            .map(|s| s.to_string());
+
+        match parse_launch_action(&args) {
+            LaunchAction::Main => ui::open_main_window(&h, startup_id),
+            LaunchAction::Sms {
+                device_id,
+                thread_key,
+            } => sms_ui::open_sms_window(&h, device_id, thread_key, startup_id),
+            LaunchAction::QuickReply {
+                device_id,
+                thread_key,
+            } => sms_ui::open_quick_reply_window(&h, device_id, thread_key, startup_id),
         }
-        if let Some(ui_rx) = ui_rx_cell.borrow_mut().take() {
-            ui::build_ui(app, cmd_tx.clone(), ui_rx);
-        }
+        glib::ExitCode::SUCCESS
     });
 
     app.run()

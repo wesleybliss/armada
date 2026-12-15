@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use armada_core::{
-    ArmadaConfig, ArmadaEvent, ArmadaNode, BatteryState, DiscoverySource, StaticBatteryProvider,
-    TransferDirection, TransferSnapshot,
+    ArmadaConfig, ArmadaEvent, ArmadaNode, BatteryState, DiscoverySource, SmsReplyPayload,
+    StaticBatteryProvider, TransferDirection, TransferSnapshot,
 };
 use clap::Parser;
 use serde_json::{json, Value};
@@ -296,6 +296,58 @@ fn event_to_json(event: &ArmadaEvent) -> Value {
         }),
         ArmadaEvent::MessagesChanged => json!({
             "event": "messages_changed",
+        }),
+        ArmadaEvent::SmsNotificationReceived {
+            device_id,
+            notification,
+        } => json!({
+            "event": "sms_notification_received",
+            "device_id": device_id,
+            "notification": notification,
+        }),
+        ArmadaEvent::SmsNotificationDismissed {
+            device_id,
+            dismissed,
+        } => json!({
+            "event": "sms_notification_dismissed",
+            "device_id": device_id,
+            "dismissed": dismissed,
+        }),
+        ArmadaEvent::SmsReplyRequested { device_id, request } => json!({
+            "event": "sms_reply_requested",
+            "device_id": device_id,
+            "request": request,
+        }),
+        ArmadaEvent::SmsReplyResult { device_id, result } => json!({
+            "event": "sms_reply_result",
+            "device_id": device_id,
+            "result": result,
+        }),
+        ArmadaEvent::SmsConversationsRequested { device_id, request } => json!({
+            "event": "sms_conversations_requested",
+            "device_id": device_id,
+            "request": request,
+        }),
+        ArmadaEvent::SmsConversationsReceived {
+            device_id,
+            response,
+        } => json!({
+            "event": "sms_conversations_received",
+            "device_id": device_id,
+            "response": response,
+        }),
+        ArmadaEvent::SmsMessagesRequested { device_id, request } => json!({
+            "event": "sms_messages_requested",
+            "device_id": device_id,
+            "request": request,
+        }),
+        ArmadaEvent::SmsMessagesReceived {
+            device_id,
+            response,
+        } => json!({
+            "event": "sms_messages_received",
+            "device_id": device_id,
+            "response": response,
         }),
     }
 }
@@ -653,6 +705,92 @@ async fn handle_command(
                     writer
                         .command_result(cmd, false, Value::Null, Some(e.to_string()))
                         .await
+                }
+            }
+        }
+        "sms-reply" => {
+            if rest.len() < 3 {
+                writer
+                    .command_result(
+                        cmd,
+                        false,
+                        Value::Null,
+                        Some("usage: sms-reply <device_id> <thread_key> <body...>".into()),
+                    )
+                    .await;
+                return false;
+            }
+            let device_id = &rest[0];
+            let thread_key = rest[1].clone();
+            let body = rest[2..].join(" ");
+            let request_id = uuid::Uuid::new_v4().to_string();
+            let payload = SmsReplyPayload {
+                request_id: request_id.clone(),
+                thread_key,
+                reply_key: None,
+                addresses: Vec::new(),
+                body,
+            };
+            match node.send_sms_reply(device_id, payload).await {
+                Ok(()) => {
+                    writer
+                        .command_result(cmd, true, json!({ "request_id": request_id }), None)
+                        .await;
+                }
+                Err(e) => {
+                    writer
+                        .command_result(cmd, false, Value::Null, Some(e.to_string()))
+                        .await;
+                }
+            }
+        }
+        "sms-conversations" => {
+            if rest.len() != 1 {
+                writer
+                    .command_result(
+                        cmd,
+                        false,
+                        Value::Null,
+                        Some("usage: sms-conversations <device_id>".into()),
+                    )
+                    .await;
+                return false;
+            }
+            match node.request_sms_conversations(&rest[0], 50).await {
+                Ok(request_id) => {
+                    writer
+                        .command_result(cmd, true, json!({ "request_id": request_id }), None)
+                        .await;
+                }
+                Err(e) => {
+                    writer
+                        .command_result(cmd, false, Value::Null, Some(e.to_string()))
+                        .await;
+                }
+            }
+        }
+        "sms-messages" => {
+            if rest.len() != 2 {
+                writer
+                    .command_result(
+                        cmd,
+                        false,
+                        Value::Null,
+                        Some("usage: sms-messages <device_id> <thread_key>".into()),
+                    )
+                    .await;
+                return false;
+            }
+            match node.request_sms_messages(&rest[0], &rest[1], 50, None).await {
+                Ok(request_id) => {
+                    writer
+                        .command_result(cmd, true, json!({ "request_id": request_id }), None)
+                        .await;
+                }
+                Err(e) => {
+                    writer
+                        .command_result(cmd, false, Value::Null, Some(e.to_string()))
+                        .await;
                 }
             }
         }

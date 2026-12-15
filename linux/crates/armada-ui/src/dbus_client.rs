@@ -8,7 +8,7 @@ use zbus::Connection;
 
 use crate::models::{
     DaemonSettings, LocalInfo, MessageRecord, PairByAddressResult, PeerSnapshot, PendingPairInfo,
-    TransferSnapshot,
+    SmsConversation, SmsDeviceCapabilities, SmsMessage, SmsReplyResult, TransferSnapshot,
 };
 
 pub const DBUS_BUS_NAME: &str = "com.gammagamma.armada.Daemon";
@@ -36,6 +36,25 @@ pub trait ArmadaDaemon {
     fn get_download_dir(&self) -> zbus::Result<String>;
     fn list_messages(&self, device_id: &str) -> zbus::Result<String>;
     fn send_message(&self, device_id: &str, text: &str) -> zbus::Result<String>;
+    fn list_sms_conversations(&self, device_id: &str) -> zbus::Result<String>;
+    fn list_sms_messages(&self, device_id: &str, thread_key: &str) -> zbus::Result<String>;
+    fn get_sms_capabilities(&self, device_id: &str) -> zbus::Result<String>;
+    fn refresh_sms_conversations(&self, device_id: &str) -> zbus::Result<()>;
+    fn refresh_sms_messages(
+        &self,
+        device_id: &str,
+        thread_key: &str,
+        before_ts_ms: i64,
+    ) -> zbus::Result<()>;
+    fn mark_sms_read(&self, device_id: &str, thread_key: &str) -> zbus::Result<()>;
+    fn reply_sms(
+        &self,
+        device_id: &str,
+        thread_key: &str,
+        reply_key: &str,
+        addresses: Vec<String>,
+        body: &str,
+    ) -> zbus::Result<String>;
     fn get_settings(&self) -> zbus::Result<String>;
     fn update_settings(&self, settings_json: &str) -> zbus::Result<String>;
     fn clear_messages(&self) -> zbus::Result<()>;
@@ -51,6 +70,28 @@ pub trait ArmadaDaemon {
 
     #[zbus(signal)]
     fn messages_changed(&self, messages_json: &str) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    fn sms_conversations_changed(
+        &self,
+        device_id: &str,
+        conversations_json: &str,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    fn sms_messages_changed(
+        &self,
+        device_id: &str,
+        thread_key: &str,
+        messages_json: &str,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    fn sms_capabilities_changed(
+        &self,
+        device_id: &str,
+        capabilities_json: &str,
+    ) -> zbus::Result<()>;
 
     #[zbus(signal)]
     fn settings_changed(&self, settings_json: &str) -> zbus::Result<()>;
@@ -100,6 +141,27 @@ pub enum DaemonCommand {
     },
     UpdateSettings(DaemonSettings),
     ClearMessages,
+    LoadSmsConversations {
+        device_id: String,
+        refresh: bool,
+    },
+    LoadSmsMessages {
+        device_id: String,
+        thread_key: String,
+        refresh: bool,
+        before_ts_ms: Option<i64>,
+    },
+    MarkSmsRead {
+        device_id: String,
+        thread_key: String,
+    },
+    ReplySms {
+        device_id: String,
+        thread_key: String,
+        reply_key: String,
+        addresses: Vec<String>,
+        body: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -124,6 +186,25 @@ pub enum UiEvent {
     Notification {
         title: String,
         body: String,
+    },
+    SmsConversationsUpdated {
+        device_id: String,
+        conversations: Vec<SmsConversation>,
+    },
+    SmsMessagesUpdated {
+        device_id: String,
+        thread_key: String,
+        messages: Vec<SmsMessage>,
+    },
+    SmsCapabilitiesUpdated {
+        device_id: String,
+        capabilities: SmsDeviceCapabilities,
+    },
+    SmsReplyFinished {
+        device_id: String,
+        thread_key: String,
+        ok: bool,
+        error: Option<String>,
     },
     Toast(String),
 }
@@ -277,6 +358,24 @@ async fn run_online_session(
         });
         return true;
     };
+    let Ok(mut sms_convs_stream) = proxy.receive_sms_conversations_changed().await else {
+        let _ = ui_tx.send(UiEvent::DaemonOffline {
+            reason: "Lost D-Bus signal subscription".into(),
+        });
+        return true;
+    };
+    let Ok(mut sms_msgs_stream) = proxy.receive_sms_messages_changed().await else {
+        let _ = ui_tx.send(UiEvent::DaemonOffline {
+            reason: "Lost D-Bus signal subscription".into(),
+        });
+        return true;
+    };
+    let Ok(mut sms_caps_stream) = proxy.receive_sms_capabilities_changed().await else {
+        let _ = ui_tx.send(UiEvent::DaemonOffline {
+            reason: "Lost D-Bus signal subscription".into(),
+        });
+        return true;
+    };
 
     let mut owner_stream = match DBusProxy::new(conn).await {
         Ok(dbus_proxy) => dbus_proxy.receive_name_owner_changed().await.ok(),
@@ -386,6 +485,73 @@ async fn run_online_session(
                             title: args.title.to_string(),
                             body: args.body.to_string(),
                         });
+                    }
+                }
+            }
+            maybe_msg = sms_convs_stream.next() => {
+                match maybe_msg {
+                    Some(msg) => {
+                        if let Ok(args) = msg.args() {
+                            match serde_json::from_str::<Vec<SmsConversation>>(args.conversations_json) {
+                                Ok(conversations) => {
+                                    let _ = ui_tx.send(UiEvent::SmsConversationsUpdated {
+                                        device_id: args.device_id.to_string(),
+                                        conversations,
+                                    });
+                                }
+                                Err(e) => warn!("Failed to parse SmsConversationsChanged JSON: {e}"),
+                            }
+                        }
+                    }
+                    None => {
+                        let _ = ui_tx.send(UiEvent::DaemonOffline {
+                            reason: "D-Bus stream closed".into(),
+                        });
+                        return true;
+                    }
+                }
+            }
+            maybe_msg = sms_msgs_stream.next() => {
+                match maybe_msg {
+                    Some(msg) => {
+                        if let Ok(args) = msg.args() {
+                            match serde_json::from_str::<Vec<SmsMessage>>(args.messages_json) {
+                                Ok(messages) => {
+                                    let _ = ui_tx.send(UiEvent::SmsMessagesUpdated {
+                                        device_id: args.device_id.to_string(),
+                                        thread_key: args.thread_key.to_string(),
+                                        messages,
+                                    });
+                                }
+                                Err(e) => warn!("Failed to parse SmsMessagesChanged JSON: {e}"),
+                            }
+                        }
+                    }
+                    None => {
+                        let _ = ui_tx.send(UiEvent::DaemonOffline {
+                            reason: "D-Bus stream closed".into(),
+                        });
+                        return true;
+                    }
+                }
+            }
+            maybe_msg = sms_caps_stream.next() => {
+                match maybe_msg {
+                    Some(msg) => {
+                        if let Ok(args) = msg.args() {
+                            if let Ok(capabilities) = serde_json::from_str::<SmsDeviceCapabilities>(args.capabilities_json) {
+                                let _ = ui_tx.send(UiEvent::SmsCapabilitiesUpdated {
+                                    device_id: args.device_id.to_string(),
+                                    capabilities,
+                                });
+                            }
+                        }
+                    }
+                    None => {
+                        let _ = ui_tx.send(UiEvent::DaemonOffline {
+                            reason: "D-Bus stream closed".into(),
+                        });
+                        return true;
                     }
                 }
             }
@@ -732,6 +898,108 @@ async fn handle_command(
                     let _ = ui_tx.send(UiEvent::Toast(format!(
                         "Failed to clear messages: {e}"
                     )));
+                }
+            }
+        },
+        DaemonCommand::LoadSmsConversations { device_id, refresh } => {
+            if let Ok(json_str) = proxy.list_sms_conversations(&device_id).await {
+                if let Ok(conversations) = serde_json::from_str::<Vec<SmsConversation>>(&json_str) {
+                    let _ = ui_tx.send(UiEvent::SmsConversationsUpdated {
+                        device_id: device_id.clone(),
+                        conversations,
+                    });
+                }
+            }
+            if let Ok(caps_json) = proxy.get_sms_capabilities(&device_id).await {
+                if let Ok(capabilities) = serde_json::from_str::<SmsDeviceCapabilities>(&caps_json) {
+                    let _ = ui_tx.send(UiEvent::SmsCapabilitiesUpdated {
+                        device_id: device_id.clone(),
+                        capabilities,
+                    });
+                }
+            }
+            if refresh {
+                if let Err(e) = proxy.refresh_sms_conversations(&device_id).await {
+                    if is_service_gone(&e) {
+                        let _ = lost_tx.send(e.to_string());
+                    } else {
+                        debug!("refresh_sms_conversations({device_id}) skipped/failed: {e}");
+                    }
+                }
+            }
+        }
+        DaemonCommand::LoadSmsMessages {
+            device_id,
+            thread_key,
+            refresh,
+            before_ts_ms,
+        } => {
+            if let Ok(json_str) = proxy.list_sms_messages(&device_id, &thread_key).await {
+                if let Ok(messages) = serde_json::from_str::<Vec<SmsMessage>>(&json_str) {
+                    let _ = ui_tx.send(UiEvent::SmsMessagesUpdated {
+                        device_id: device_id.clone(),
+                        thread_key: thread_key.clone(),
+                        messages,
+                    });
+                }
+            }
+            if refresh {
+                if let Err(e) = proxy
+                    .refresh_sms_messages(&device_id, &thread_key, before_ts_ms.unwrap_or(0))
+                    .await
+                {
+                    if is_service_gone(&e) {
+                        let _ = lost_tx.send(e.to_string());
+                    } else {
+                        debug!("refresh_sms_messages({device_id}, {thread_key}) skipped/failed: {e}");
+                    }
+                }
+            }
+        }
+        DaemonCommand::MarkSmsRead {
+            device_id,
+            thread_key,
+        } => {
+            let _ = proxy.mark_sms_read(&device_id, &thread_key).await;
+        }
+        DaemonCommand::ReplySms {
+            device_id,
+            thread_key,
+            reply_key,
+            addresses,
+            body,
+        } => match proxy
+            .reply_sms(&device_id, &thread_key, &reply_key, addresses, &body)
+            .await
+        {
+            Ok(json_str) => match serde_json::from_str::<SmsReplyResult>(&json_str) {
+                Ok(res) => {
+                    let _ = ui_tx.send(UiEvent::SmsReplyFinished {
+                        device_id: device_id.clone(),
+                        thread_key: thread_key.clone(),
+                        ok: res.ok,
+                        error: res.error,
+                    });
+                }
+                Err(e) => {
+                    let _ = ui_tx.send(UiEvent::SmsReplyFinished {
+                        device_id,
+                        thread_key,
+                        ok: false,
+                        error: Some(format!("Invalid daemon response: {e}")),
+                    });
+                }
+            },
+            Err(e) => {
+                if is_service_gone(&e) {
+                    let _ = lost_tx.send(e.to_string());
+                } else {
+                    let _ = ui_tx.send(UiEvent::SmsReplyFinished {
+                        device_id,
+                        thread_key,
+                        ok: false,
+                        error: Some(e.to_string()),
+                    });
                 }
             }
         },

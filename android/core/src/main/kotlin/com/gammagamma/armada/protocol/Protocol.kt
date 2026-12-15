@@ -201,6 +201,166 @@ fun isValidMessageText(text: String): Boolean {
     return text.toByteArray(Charsets.UTF_8).size <= ProtocolConstants.MAX_TEXT_MESSAGE_BYTES
 }
 
+/** Returns true if [body] is a valid non-blank `sms_reply` body: 1..=16384 UTF-8 bytes. */
+fun isValidSmsReplyText(body: String): Boolean {
+    if (body.isBlank()) return false
+    return body.toByteArray(Charsets.UTF_8).size <= ProtocolConstants.MAX_TEXT_MESSAGE_BYTES
+}
+
+@Serializable
+enum class SmsTransport {
+    @SerialName("sms")
+    SMS,
+    @SerialName("mms")
+    MMS,
+    @SerialName("rcs")
+    RCS,
+    @SerialName("notification")
+    NOTIFICATION,
+}
+
+@Serializable
+enum class SmsStyleKind {
+    @SerialName("bold")
+    BOLD,
+    @SerialName("italic")
+    ITALIC,
+    @SerialName("underline")
+    UNDERLINE,
+    @SerialName("strikethrough")
+    STRIKETHROUGH,
+    @SerialName("monospace")
+    MONOSPACE,
+    @SerialName("link")
+    LINK,
+}
+
+@Serializable
+data class SmsStyleSpan(
+    val start: Int,
+    val end: Int,
+    val style: SmsStyleKind,
+    val url: String? = null,
+)
+
+@Serializable
+data class SmsAttachmentInfo(
+    @SerialName("part_id") val partId: String? = null,
+    @SerialName("mime_type") val mimeType: String,
+    @SerialName("file_name") val fileName: String? = null,
+    @SerialName("size_bytes") val sizeBytes: Long? = null,
+    @SerialName("thumbnail_base64") val thumbnailBase64: String? = null,
+)
+
+@Serializable
+data class SmsMessage(
+    val id: String,
+    @SerialName("thread_key") val threadKey: String,
+    @SerialName("sender_name") val senderName: String,
+    @SerialName("sender_address") val senderAddress: String? = null,
+    @SerialName("is_outgoing") val isOutgoing: Boolean,
+    val body: String,
+    val spans: List<SmsStyleSpan> = emptyList(),
+    val attachments: List<SmsAttachmentInfo> = emptyList(),
+    @SerialName("timestamp_ms") val timestampMs: Long,
+    val transport: SmsTransport = SmsTransport.NOTIFICATION,
+)
+
+@Serializable
+data class SmsConversationSummary(
+    @SerialName("thread_key") val threadKey: String,
+    val title: String,
+    val addresses: List<String> = emptyList(),
+    @SerialName("is_group") val isGroup: Boolean,
+    @SerialName("last_message_preview") val lastMessagePreview: String,
+    @SerialName("last_timestamp_ms") val lastTimestampMs: Long,
+    @SerialName("unread_count") val unreadCount: Int = 0,
+    val transport: SmsTransport = SmsTransport.NOTIFICATION,
+    @SerialName("avatar_hash") val avatarHash: String? = null,
+    @SerialName("avatar_png_base64") val avatarPngBase64: String? = null,
+    @SerialName("can_reply") val canReply: Boolean = false,
+    @SerialName("reply_key") val replyKey: String? = null,
+)
+
+@Serializable
+data class SmsNotificationPayload(
+    @SerialName("notification_key") val notificationKey: String,
+    @SerialName("thread_key") val threadKey: String,
+    @SerialName("sender_name") val senderName: String,
+    @SerialName("sender_address") val senderAddress: String? = null,
+    @SerialName("conversation_title") val conversationTitle: String,
+    val addresses: List<String> = emptyList(),
+    @SerialName("is_group") val isGroup: Boolean = false,
+    val body: String,
+    val spans: List<SmsStyleSpan> = emptyList(),
+    val attachments: List<SmsAttachmentInfo> = emptyList(),
+    @SerialName("timestamp_ms") val timestampMs: Long,
+    val transport: SmsTransport = SmsTransport.NOTIFICATION,
+    @SerialName("avatar_hash") val avatarHash: String? = null,
+    @SerialName("avatar_png_base64") val avatarPngBase64: String? = null,
+    @SerialName("can_reply") val canReply: Boolean = false,
+    @SerialName("reply_key") val replyKey: String? = null,
+    @SerialName("is_outgoing") val isOutgoing: Boolean = false,
+    val silent: Boolean = false,
+    @SerialName("recent_messages") val recentMessages: List<SmsMessage> = emptyList(),
+)
+
+@Serializable
+data class SmsNotificationDismissedPayload(
+    @SerialName("notification_key") val notificationKey: String,
+    @SerialName("thread_key") val threadKey: String? = null,
+)
+
+@Serializable
+data class SmsReplyPayload(
+    @SerialName("request_id") val requestId: String,
+    @SerialName("thread_key") val threadKey: String,
+    @SerialName("reply_key") val replyKey: String? = null,
+    val addresses: List<String> = emptyList(),
+    val body: String,
+)
+
+@Serializable
+data class SmsReplyResultPayload(
+    @SerialName("request_id") val requestId: String,
+    @SerialName("thread_key") val threadKey: String,
+    val ok: Boolean,
+    val error: String? = null,
+    val transport: SmsTransport? = null,
+    val message: SmsMessage? = null,
+)
+
+@Serializable
+data class SmsConversationsRequestPayload(
+    @SerialName("request_id") val requestId: String,
+    val limit: Int = 50,
+)
+
+@Serializable
+data class SmsConversationsResponsePayload(
+    @SerialName("request_id") val requestId: String,
+    val conversations: List<SmsConversationSummary> = emptyList(),
+    @SerialName("has_sms_history_permission") val hasSmsHistoryPermission: Boolean = false,
+    @SerialName("has_send_sms_permission") val hasSendSmsPermission: Boolean = false,
+    @SerialName("has_notification_access") val hasNotificationAccess: Boolean = false,
+)
+
+@Serializable
+data class SmsMessagesRequestPayload(
+    @SerialName("request_id") val requestId: String,
+    @SerialName("thread_key") val threadKey: String,
+    val limit: Int = 50,
+    @SerialName("before_ts_ms") val beforeTsMs: Long? = null,
+)
+
+@Serializable
+data class SmsMessagesResponsePayload(
+    @SerialName("request_id") val requestId: String,
+    @SerialName("thread_key") val threadKey: String,
+    val messages: List<SmsMessage> = emptyList(),
+    @SerialName("has_more") val hasMore: Boolean = false,
+)
+
 @Serializable
 data class ErrorPayload(
     val code: String,
@@ -276,6 +436,46 @@ sealed interface ControlMessage {
         override val requiresAuthentication = true
     }
 
+    data class SmsNotification(val payload: SmsNotificationPayload) : ControlMessage {
+        override val msgType = "sms_notification"
+        override val requiresAuthentication = true
+    }
+
+    data class SmsNotificationDismissed(val payload: SmsNotificationDismissedPayload) : ControlMessage {
+        override val msgType = "sms_notification_dismissed"
+        override val requiresAuthentication = true
+    }
+
+    data class SmsReply(val payload: SmsReplyPayload) : ControlMessage {
+        override val msgType = "sms_reply"
+        override val requiresAuthentication = true
+    }
+
+    data class SmsReplyResult(val payload: SmsReplyResultPayload) : ControlMessage {
+        override val msgType = "sms_reply_result"
+        override val requiresAuthentication = true
+    }
+
+    data class SmsConversationsRequest(val payload: SmsConversationsRequestPayload) : ControlMessage {
+        override val msgType = "sms_conversations_request"
+        override val requiresAuthentication = true
+    }
+
+    data class SmsConversationsResponse(val payload: SmsConversationsResponsePayload) : ControlMessage {
+        override val msgType = "sms_conversations_response"
+        override val requiresAuthentication = true
+    }
+
+    data class SmsMessagesRequest(val payload: SmsMessagesRequestPayload) : ControlMessage {
+        override val msgType = "sms_messages_request"
+        override val requiresAuthentication = true
+    }
+
+    data class SmsMessagesResponse(val payload: SmsMessagesResponsePayload) : ControlMessage {
+        override val msgType = "sms_messages_response"
+        override val requiresAuthentication = true
+    }
+
     data class Error(val payload: ErrorPayload) : ControlMessage {
         override val msgType = "error"
         override val requiresAuthentication = false
@@ -296,6 +496,14 @@ sealed interface ControlMessage {
             is FileCancel -> ArmadaJson.encodeToJsonElement(payload)
             is FileComplete -> ArmadaJson.encodeToJsonElement(payload)
             is TextMessage -> ArmadaJson.encodeToJsonElement(payload)
+            is SmsNotification -> ArmadaJson.encodeToJsonElement(payload)
+            is SmsNotificationDismissed -> ArmadaJson.encodeToJsonElement(payload)
+            is SmsReply -> ArmadaJson.encodeToJsonElement(payload)
+            is SmsReplyResult -> ArmadaJson.encodeToJsonElement(payload)
+            is SmsConversationsRequest -> ArmadaJson.encodeToJsonElement(payload)
+            is SmsConversationsResponse -> ArmadaJson.encodeToJsonElement(payload)
+            is SmsMessagesRequest -> ArmadaJson.encodeToJsonElement(payload)
+            is SmsMessagesResponse -> ArmadaJson.encodeToJsonElement(payload)
             is Error -> ArmadaJson.encodeToJsonElement(payload)
         }
         return Envelope(
@@ -326,6 +534,14 @@ sealed interface ControlMessage {
                 "file_cancel" -> FileCancel(ArmadaJson.decodeFromJsonElement(env.payload))
                 "file_complete" -> FileComplete(ArmadaJson.decodeFromJsonElement(env.payload))
                 "text_message" -> TextMessage(ArmadaJson.decodeFromJsonElement(env.payload))
+                "sms_notification" -> SmsNotification(ArmadaJson.decodeFromJsonElement(env.payload))
+                "sms_notification_dismissed" -> SmsNotificationDismissed(ArmadaJson.decodeFromJsonElement(env.payload))
+                "sms_reply" -> SmsReply(ArmadaJson.decodeFromJsonElement(env.payload))
+                "sms_reply_result" -> SmsReplyResult(ArmadaJson.decodeFromJsonElement(env.payload))
+                "sms_conversations_request" -> SmsConversationsRequest(ArmadaJson.decodeFromJsonElement(env.payload))
+                "sms_conversations_response" -> SmsConversationsResponse(ArmadaJson.decodeFromJsonElement(env.payload))
+                "sms_messages_request" -> SmsMessagesRequest(ArmadaJson.decodeFromJsonElement(env.payload))
+                "sms_messages_response" -> SmsMessagesResponse(ArmadaJson.decodeFromJsonElement(env.payload))
                 "error" -> Error(ArmadaJson.decodeFromJsonElement(env.payload))
                 else -> throw ProtocolException("unknown control message type: ${env.type}")
             }

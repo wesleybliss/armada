@@ -35,6 +35,11 @@ use crate::protocol::{
     TextMessagePayload, UnpairPayload, DEFAULT_TCP_PORT, DEFAULT_UDP_PORT, PROTOCOL_VERSION, STREAM_CONTROL,
     STREAM_DATA,
 };
+use crate::sms::{
+    validate_sms_reply_text, SmsConversationsRequestPayload, SmsConversationsResponsePayload,
+    SmsMessagesRequestPayload, SmsMessagesResponsePayload, SmsNotificationDismissedPayload,
+    SmsNotificationPayload, SmsReplyPayload, SmsReplyResultPayload,
+};
 use crate::store::{FilePairedDeviceStore, PairedDeviceRecord, PairedDeviceStore};
 use crate::tls::{peer_cert_fingerprint, ArmadaTlsContext};
 use crate::transfer::{
@@ -202,6 +207,38 @@ pub enum ArmadaEvent {
         message: MessageRecord,
     },
     MessagesChanged,
+    SmsNotificationReceived {
+        device_id: String,
+        notification: SmsNotificationPayload,
+    },
+    SmsNotificationDismissed {
+        device_id: String,
+        dismissed: SmsNotificationDismissedPayload,
+    },
+    SmsReplyRequested {
+        device_id: String,
+        request: SmsReplyPayload,
+    },
+    SmsReplyResult {
+        device_id: String,
+        result: SmsReplyResultPayload,
+    },
+    SmsConversationsRequested {
+        device_id: String,
+        request: SmsConversationsRequestPayload,
+    },
+    SmsConversationsReceived {
+        device_id: String,
+        response: SmsConversationsResponsePayload,
+    },
+    SmsMessagesRequested {
+        device_id: String,
+        request: SmsMessagesRequestPayload,
+    },
+    SmsMessagesReceived {
+        device_id: String,
+        response: SmsMessagesResponsePayload,
+    },
     SecurityError {
         device_id: Option<String>,
         addr: Option<SocketAddr>,
@@ -626,6 +663,103 @@ impl ArmadaNode {
     /// Recent messages (oldest first), optionally filtered to one device.
     pub async fn list_messages(&self, device_id: Option<&str>) -> Vec<MessageRecord> {
         self.inner.messages.lock().await.list(device_id)
+    }
+
+    pub async fn send_sms_notification(
+        &self,
+        device_id: &str,
+        payload: SmsNotificationPayload,
+    ) -> Result<()> {
+        self.inner
+            .send_authenticated_control(device_id, ControlMessage::SmsNotification(payload))
+            .await
+    }
+
+    pub async fn send_sms_notification_dismissed(
+        &self,
+        device_id: &str,
+        payload: SmsNotificationDismissedPayload,
+    ) -> Result<()> {
+        self.inner
+            .send_authenticated_control(device_id, ControlMessage::SmsNotificationDismissed(payload))
+            .await
+    }
+
+    pub async fn send_sms_reply(&self, device_id: &str, payload: SmsReplyPayload) -> Result<()> {
+        validate_sms_reply_text(&payload.body)?;
+        self.inner
+            .send_authenticated_control(device_id, ControlMessage::SmsReply(payload))
+            .await
+    }
+
+    pub async fn send_sms_reply_result(
+        &self,
+        device_id: &str,
+        payload: SmsReplyResultPayload,
+    ) -> Result<()> {
+        self.inner
+            .send_authenticated_control(device_id, ControlMessage::SmsReplyResult(payload))
+            .await
+    }
+
+    pub async fn request_sms_conversations(
+        &self,
+        device_id: &str,
+        limit: u32,
+    ) -> Result<String> {
+        let request_id = Uuid::new_v4().to_string();
+        self.inner
+            .send_authenticated_control(
+                device_id,
+                ControlMessage::SmsConversationsRequest(SmsConversationsRequestPayload {
+                    request_id: request_id.clone(),
+                    limit,
+                }),
+            )
+            .await?;
+        Ok(request_id)
+    }
+
+    pub async fn send_sms_conversations_response(
+        &self,
+        device_id: &str,
+        payload: SmsConversationsResponsePayload,
+    ) -> Result<()> {
+        self.inner
+            .send_authenticated_control(device_id, ControlMessage::SmsConversationsResponse(payload))
+            .await
+    }
+
+    pub async fn request_sms_messages(
+        &self,
+        device_id: &str,
+        thread_key: &str,
+        limit: u32,
+        before_ts_ms: Option<i64>,
+    ) -> Result<String> {
+        let request_id = Uuid::new_v4().to_string();
+        self.inner
+            .send_authenticated_control(
+                device_id,
+                ControlMessage::SmsMessagesRequest(SmsMessagesRequestPayload {
+                    request_id: request_id.clone(),
+                    thread_key: thread_key.to_string(),
+                    limit,
+                    before_ts_ms,
+                }),
+            )
+            .await?;
+        Ok(request_id)
+    }
+
+    pub async fn send_sms_messages_response(
+        &self,
+        device_id: &str,
+        payload: SmsMessagesResponsePayload,
+    ) -> Result<()> {
+        self.inner
+            .send_authenticated_control(device_id, ControlMessage::SmsMessagesResponse(payload))
+            .await
     }
 
     pub async fn shutdown(&self) {
@@ -1432,6 +1566,68 @@ impl NodeInner {
                 }
                 self.emit(ArmadaEvent::MessageReceived { message: record });
             }
+            ControlMessage::SmsNotification(notification) => {
+                self.emit(ArmadaEvent::SmsNotificationReceived {
+                    device_id: peer_id.to_string(),
+                    notification,
+                });
+            }
+            ControlMessage::SmsNotificationDismissed(dismissed) => {
+                self.emit(ArmadaEvent::SmsNotificationDismissed {
+                    device_id: peer_id.to_string(),
+                    dismissed,
+                });
+            }
+            ControlMessage::SmsReply(request) => {
+                if let Err(e) = validate_sms_reply_text(&request.body) {
+                    warn!("dropping invalid sms_reply from {peer_id}: {e}");
+                    let _ = outbound_tx
+                        .send(ControlMessage::SmsReplyResult(SmsReplyResultPayload {
+                            request_id: request.request_id,
+                            thread_key: request.thread_key,
+                            ok: false,
+                            error: Some(e.to_string()),
+                            transport: None,
+                            message: None,
+                        }))
+                        .await;
+                    return true;
+                }
+                self.emit(ArmadaEvent::SmsReplyRequested {
+                    device_id: peer_id.to_string(),
+                    request,
+                });
+            }
+            ControlMessage::SmsReplyResult(result) => {
+                self.emit(ArmadaEvent::SmsReplyResult {
+                    device_id: peer_id.to_string(),
+                    result,
+                });
+            }
+            ControlMessage::SmsConversationsRequest(request) => {
+                self.emit(ArmadaEvent::SmsConversationsRequested {
+                    device_id: peer_id.to_string(),
+                    request,
+                });
+            }
+            ControlMessage::SmsConversationsResponse(response) => {
+                self.emit(ArmadaEvent::SmsConversationsReceived {
+                    device_id: peer_id.to_string(),
+                    response,
+                });
+            }
+            ControlMessage::SmsMessagesRequest(request) => {
+                self.emit(ArmadaEvent::SmsMessagesRequested {
+                    device_id: peer_id.to_string(),
+                    request,
+                });
+            }
+            ControlMessage::SmsMessagesResponse(response) => {
+                self.emit(ArmadaEvent::SmsMessagesReceived {
+                    device_id: peer_id.to_string(),
+                    response,
+                });
+            }
             ControlMessage::FileOffer(offer) => {
                 let total_bytes: u64 = offer.items.iter().map(|i| i.size).sum();
                 info!(
@@ -2136,6 +2332,35 @@ impl NodeInner {
             message: record.clone(),
         });
         Ok(record)
+    }
+
+    async fn send_authenticated_control(
+        &self,
+        device_id: &str,
+        msg: ControlMessage,
+    ) -> Result<()> {
+        if !self.store.is_paired(device_id) {
+            return Err(ArmadaError::NotPaired(device_id.into()));
+        }
+        let outbound_tx = {
+            let peers = self.peers.read().await;
+            let p = peers
+                .get(device_id)
+                .ok_or_else(|| ArmadaError::DeviceNotFound(device_id.into()))?;
+            if p.state != ConnectionState::ConnectedAuthenticated {
+                return Err(ArmadaError::NotConnected(device_id.into()));
+            }
+            p.active_conn
+                .as_ref()
+                .ok_or_else(|| ArmadaError::NotConnected(device_id.into()))?
+                .outbound_tx
+                .clone()
+        };
+        outbound_tx
+            .send(msg)
+            .await
+            .map_err(|_| ArmadaError::NotConnected(device_id.into()))?;
+        Ok(())
     }
 
     async fn cancel_transfer(&self, transfer_id: &str, reason: &str) -> Result<()> {

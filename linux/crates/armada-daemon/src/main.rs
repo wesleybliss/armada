@@ -1,6 +1,7 @@
 mod dbus_api;
 mod notify;
 mod settings;
+mod sms_store;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,12 +9,14 @@ use std::sync::Arc;
 use armada_core::protocol::{DEFAULT_TCP_PORT, DEFAULT_UDP_PORT};
 use armada_core::{ArmadaConfig, ArmadaNode, BatteryProvider, UPowerBatteryProvider};
 use clap::Parser;
+use tokio::sync::OnceCell;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 use zbus::connection::Builder as ConnectionBuilder;
 
 use crate::dbus_api::{spawn_dbus_event_bridge, DaemonDbus, DBUS_BUS_NAME, DBUS_OBJECT_PATH};
 use crate::settings::SettingsStore;
+use crate::sms_store::SmsDaemonState;
 
 #[derive(Debug, Parser)]
 #[command(name = "armada-daemon", about = "Armada Linux background connectivity daemon")]
@@ -92,7 +95,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let download_dir = args.download_dir.unwrap_or(saved_settings.download_dir);
     let device_name = args.name.unwrap_or(saved_settings.device_name);
 
-    let mut config = ArmadaConfig::with_dirs(device_name, data_dir, download_dir);
+    let mut config = ArmadaConfig::with_dirs(device_name, data_dir.clone(), download_dir);
     config.tcp_port = args.port;
     config.udp_port = args.udp_port;
     config.enable_mdns = !args.no_mdns;
@@ -111,22 +114,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         local_info.device_id, local_info.device_name, local_info.tcp_port, local_info.udp_port
     );
 
-    let dbus_service = DaemonDbus::new(node.clone(), battery_provider, settings_store.clone());
+    let sms_state = Arc::new(SmsDaemonState::new(SmsDaemonState::default_avatar_dir(&data_dir)));
+    let conn_cell = Arc::new(OnceCell::new());
+    let notifier_cell = Arc::new(OnceCell::new());
+
+    let dbus_service = DaemonDbus::new(
+        conn_cell.clone(),
+        node.clone(),
+        battery_provider,
+        settings_store.clone(),
+        sms_state.clone(),
+        notifier_cell.clone(),
+    );
+
     let conn = ConnectionBuilder::session()?
         .name(DBUS_BUS_NAME)?
         .serve_at(DBUS_OBJECT_PATH, dbus_service)?
         .build()
         .await?;
+    let _ = conn_cell.set(conn.clone());
     info!("registered session D-Bus service {DBUS_BUS_NAME} at {DBUS_OBJECT_PATH}");
 
-    let notifier = match crate::notify::Notifier::start(conn.clone()).await {
-        Ok(n) => Some(n),
+    let notifier = match crate::notify::Notifier::start(
+        conn.clone(),
+        node.clone(),
+        sms_state.clone(),
+    )
+    .await
+    {
+        Ok(n) => {
+            let _ = notifier_cell.set(n.clone());
+            Some(n)
+        }
         Err(e) => {
             warn!("desktop notifications unavailable: {e}");
             None
         }
     };
-    spawn_dbus_event_bridge(conn, node.clone(), notifier, settings_store);
+    spawn_dbus_event_bridge(conn, node.clone(), notifier, settings_store, sms_state);
 
     #[cfg(unix)]
     {

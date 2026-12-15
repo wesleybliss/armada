@@ -18,6 +18,12 @@ use armada_core::protocol::{
     FileOfferPayload, HelloPayload, PairRequestPayload, PairResponsePayload, TextMessagePayload,
     MAX_FRAME_LEN, MAX_TEXT_MESSAGE_BYTES, PROTOCOL_VERSION, STREAM_CONTROL, STREAM_DATA,
 };
+use armada_core::sms::{
+    SmsAttachmentInfo, SmsConversationSummary, SmsConversationsRequestPayload,
+    SmsConversationsResponsePayload, SmsMessage, SmsMessagesRequestPayload,
+    SmsMessagesResponsePayload, SmsNotificationDismissedPayload, SmsNotificationPayload,
+    SmsReplyPayload, SmsReplyResultPayload, SmsStyleKind, SmsStyleSpan, SmsTransport,
+};
 use armada_core::tls::{peer_cert_fingerprint, ArmadaTlsContext};
 use armada_core::{
     ArmadaConfig, ArmadaEvent, ArmadaNode, MessageDirection, MessageStorageMode,
@@ -1274,4 +1280,172 @@ async fn message_storage_modes_persist_across_restart_and_clear() {
 
     node_a3.shutdown().await;
     node_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn sms_protocol_round_trip_and_auth_gate() {
+    let sample_msg = SmsMessage {
+        id: "m1".into(),
+        thread_key: "thread:42".into(),
+        sender_name: "Alice".into(),
+        sender_address: Some("+15551234567".into()),
+        is_outgoing: false,
+        body: "Hello bold!".into(),
+        spans: vec![SmsStyleSpan {
+            start: 6,
+            end: 10,
+            style: SmsStyleKind::Bold,
+            url: None,
+        }],
+        attachments: vec![SmsAttachmentInfo {
+            part_id: Some("p1".into()),
+            mime_type: "image/png".into(),
+            file_name: Some("pic.png".into()),
+            size_bytes: Some(1024),
+            thumbnail_base64: None,
+        }],
+        timestamp_ms: 1_700_000_000_000,
+        transport: SmsTransport::Rcs,
+    };
+    let all_sms_msgs = vec![
+        ControlMessage::SmsNotification(SmsNotificationPayload {
+            notification_key: "nk1".into(),
+            thread_key: "thread:42".into(),
+            sender_name: "Alice".into(),
+            sender_address: Some("+15551234567".into()),
+            conversation_title: "Alice".into(),
+            addresses: vec!["+15551234567".into()],
+            is_group: false,
+            body: "Hello bold!".into(),
+            spans: sample_msg.spans.clone(),
+            attachments: sample_msg.attachments.clone(),
+            timestamp_ms: 1_700_000_000_000,
+            transport: SmsTransport::Rcs,
+            avatar_hash: Some("deadbeef".into()),
+            avatar_png_base64: None,
+            can_reply: true,
+            reply_key: Some("rk1".into()),
+            is_outgoing: false,
+            silent: false,
+            recent_messages: vec![sample_msg.clone()],
+        }),
+        ControlMessage::SmsNotificationDismissed(SmsNotificationDismissedPayload {
+            notification_key: "nk1".into(),
+            thread_key: Some("thread:42".into()),
+        }),
+        ControlMessage::SmsReply(SmsReplyPayload {
+            request_id: "req1".into(),
+            thread_key: "thread:42".into(),
+            reply_key: Some("rk1".into()),
+            addresses: vec!["+15551234567".into()],
+            body: "Hi back!".into(),
+        }),
+        ControlMessage::SmsReplyResult(SmsReplyResultPayload {
+            request_id: "req1".into(),
+            thread_key: "thread:42".into(),
+            ok: true,
+            error: None,
+            transport: Some(SmsTransport::Rcs),
+            message: Some(sample_msg.clone()),
+        }),
+        ControlMessage::SmsConversationsRequest(SmsConversationsRequestPayload {
+            request_id: "req2".into(),
+            limit: 50,
+        }),
+        ControlMessage::SmsConversationsResponse(SmsConversationsResponsePayload {
+            request_id: "req2".into(),
+            conversations: vec![SmsConversationSummary {
+                thread_key: "thread:42".into(),
+                title: "Alice".into(),
+                addresses: vec!["+15551234567".into()],
+                is_group: false,
+                last_message_preview: "Hello bold!".into(),
+                last_timestamp_ms: 1_700_000_000_000,
+                unread_count: 1,
+                transport: SmsTransport::Rcs,
+                avatar_hash: Some("deadbeef".into()),
+                avatar_png_base64: None,
+                can_reply: true,
+                reply_key: Some("rk1".into()),
+            }],
+            has_sms_history_permission: true,
+            has_send_sms_permission: true,
+            has_notification_access: true,
+        }),
+        ControlMessage::SmsMessagesRequest(SmsMessagesRequestPayload {
+            request_id: "req3".into(),
+            thread_key: "thread:42".into(),
+            limit: 50,
+            before_ts_ms: None,
+        }),
+        ControlMessage::SmsMessagesResponse(SmsMessagesResponsePayload {
+            request_id: "req3".into(),
+            thread_key: "thread:42".into(),
+            messages: vec![sample_msg],
+            has_more: false,
+        }),
+    ];
+
+    for msg in &all_sms_msgs {
+        assert!(msg.requires_authentication());
+        let mut buf = Vec::new();
+        write_control_message(&mut buf, msg).await.unwrap();
+        let mut cursor = &buf[..];
+        let decoded = read_control_message(&mut cursor).await.unwrap();
+        assert_eq!(msg, &decoded);
+    }
+
+    // Auth gate rejects sms_notification and sms_reply on unpaired connection
+    let dir_a = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+    let node_a = ArmadaNode::start(test_config("node-a", dir_a.path()), None)
+        .await
+        .unwrap();
+    let info_a = node_a.local_info().await;
+    let id_b = DeviceIdentity::load_or_create(&dir_b.path().join("data")).unwrap();
+    let tls_b = ArmadaTlsContext::new(&id_b).unwrap();
+    let tcp = TcpStream::connect(SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        info_a.tcp_port,
+    ))
+    .await
+    .unwrap();
+    let mut stream = tls_b
+        .connector
+        .connect(ArmadaTlsContext::dummy_server_name(), tcp)
+        .await
+        .unwrap();
+    stream.write_all(&[STREAM_CONTROL]).await.unwrap();
+    write_control_message(
+        &mut stream,
+        &ControlMessage::Hello(HelloPayload {
+            device_id: id_b.device_id.clone(),
+            device_name: "raw-sms".into(),
+            device_type: DeviceType::Android,
+            protocol_version: PROTOCOL_VERSION,
+            tcp_port: 55556,
+            cert_fingerprint: id_b.cert_fingerprint.clone(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        read_control_message(&mut stream).await.unwrap(),
+        ControlMessage::Hello(_)
+    ));
+
+    for msg in &all_sms_msgs {
+        write_control_message(&mut stream, msg).await.unwrap();
+        loop {
+            match read_control_message(&mut stream).await.unwrap() {
+                ControlMessage::Ping(_) => continue,
+                ControlMessage::Error(e) => {
+                    assert_eq!(e.code, "UNAUTHENTICATED");
+                    break;
+                }
+                other => panic!("expected UNAUTHENTICATED, got {other:?}"),
+            }
+        }
+    }
+    node_a.shutdown().await;
 }

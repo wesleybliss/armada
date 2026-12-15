@@ -30,9 +30,18 @@ import com.gammagamma.armada.protocol.PairResponsePayload
 import com.gammagamma.armada.protocol.PingPayload
 import com.gammagamma.armada.protocol.PongPayload
 import com.gammagamma.armada.protocol.ProtocolConstants
+import com.gammagamma.armada.protocol.SmsConversationsRequestPayload
+import com.gammagamma.armada.protocol.SmsConversationsResponsePayload
+import com.gammagamma.armada.protocol.SmsMessagesRequestPayload
+import com.gammagamma.armada.protocol.SmsMessagesResponsePayload
+import com.gammagamma.armada.protocol.SmsNotificationDismissedPayload
+import com.gammagamma.armada.protocol.SmsNotificationPayload
+import com.gammagamma.armada.protocol.SmsReplyPayload
+import com.gammagamma.armada.protocol.SmsReplyResultPayload
 import com.gammagamma.armada.protocol.TextMessagePayload
 import com.gammagamma.armada.protocol.UnpairPayload
 import com.gammagamma.armada.protocol.isValidMessageText
+import com.gammagamma.armada.protocol.isValidSmsReplyText
 import com.gammagamma.armada.store.InMemoryMessageStore
 import com.gammagamma.armada.store.MessageStore
 import com.gammagamma.armada.store.PairedDeviceRecord
@@ -214,6 +223,14 @@ sealed interface ArmadaEvent {
     data class TransferFailed(val transfer: TransferSnapshot) : ArmadaEvent
     data class MessageReceived(val message: MessageRecord) : ArmadaEvent
     data class MessageSent(val message: MessageRecord) : ArmadaEvent
+    data class SmsNotificationReceived(val deviceId: String, val notification: SmsNotificationPayload) : ArmadaEvent
+    data class SmsNotificationDismissed(val deviceId: String, val dismissed: SmsNotificationDismissedPayload) : ArmadaEvent
+    data class SmsReplyRequested(val deviceId: String, val request: SmsReplyPayload) : ArmadaEvent
+    data class SmsReplyResult(val deviceId: String, val result: SmsReplyResultPayload) : ArmadaEvent
+    data class SmsConversationsRequested(val deviceId: String, val request: SmsConversationsRequestPayload) : ArmadaEvent
+    data class SmsConversationsReceived(val deviceId: String, val response: SmsConversationsResponsePayload) : ArmadaEvent
+    data class SmsMessagesRequested(val deviceId: String, val request: SmsMessagesRequestPayload) : ArmadaEvent
+    data class SmsMessagesReceived(val deviceId: String, val response: SmsMessagesResponsePayload) : ArmadaEvent
     data class SecurityError(
         val deviceId: String?,
         val addr: HostPort?,
@@ -695,6 +712,87 @@ class ArmadaManager(
         emit(ArmadaEvent.MessageSent(rec))
         refreshSnapshot()
         return rec
+    }
+
+    private suspend fun sendAuthenticatedControl(deviceId: String, msg: ControlMessage) {
+        if (!pairedStore.isPaired(deviceId)) throw IllegalStateException("device $deviceId is not paired")
+        val outbound = peersMutex.withLock {
+            val p = peers[deviceId] ?: throw IOException("device not found: $deviceId")
+            if (p.state != ConnectionState.CONNECTED_AUTHENTICATED) {
+                throw IOException("device $deviceId is not authenticated")
+            }
+            p.activeConn?.takeIf { !it.closed.get() }?.outboundChannel
+                ?: throw IOException("device $deviceId is not connected")
+        }
+        outbound.send(msg)
+    }
+
+    suspend fun authenticatedPeerIds(): List<String> = peersMutex.withLock {
+        peers.values
+            .filter { pairedStore.isPaired(it.deviceId) && it.state == ConnectionState.CONNECTED_AUTHENTICATED }
+            .map { it.deviceId }
+    }
+
+    suspend fun sendSmsNotification(deviceId: String, payload: SmsNotificationPayload) {
+        sendAuthenticatedControl(deviceId, ControlMessage.SmsNotification(payload))
+    }
+
+    suspend fun broadcastSmsNotification(payload: SmsNotificationPayload) {
+        for (peerId in authenticatedPeerIds()) {
+            runCatching { sendSmsNotification(peerId, payload) }
+        }
+    }
+
+    suspend fun sendSmsNotificationDismissed(deviceId: String, payload: SmsNotificationDismissedPayload) {
+        sendAuthenticatedControl(deviceId, ControlMessage.SmsNotificationDismissed(payload))
+    }
+
+    suspend fun broadcastSmsNotificationDismissed(payload: SmsNotificationDismissedPayload) {
+        for (peerId in authenticatedPeerIds()) {
+            runCatching { sendSmsNotificationDismissed(peerId, payload) }
+        }
+    }
+
+    suspend fun sendSmsReply(deviceId: String, payload: SmsReplyPayload) {
+        require(isValidSmsReplyText(payload.body)) {
+            "SMS reply text must be 1..=${ProtocolConstants.MAX_TEXT_MESSAGE_BYTES} UTF-8 bytes and non-blank"
+        }
+        sendAuthenticatedControl(deviceId, ControlMessage.SmsReply(payload))
+    }
+
+    suspend fun sendSmsReplyResult(deviceId: String, payload: SmsReplyResultPayload) {
+        sendAuthenticatedControl(deviceId, ControlMessage.SmsReplyResult(payload))
+    }
+
+    suspend fun requestSmsConversations(deviceId: String, limit: Int = 50): String {
+        val requestId = UUID.randomUUID().toString()
+        sendAuthenticatedControl(
+            deviceId,
+            ControlMessage.SmsConversationsRequest(SmsConversationsRequestPayload(requestId, limit)),
+        )
+        return requestId
+    }
+
+    suspend fun sendSmsConversationsResponse(deviceId: String, payload: SmsConversationsResponsePayload) {
+        sendAuthenticatedControl(deviceId, ControlMessage.SmsConversationsResponse(payload))
+    }
+
+    suspend fun requestSmsMessages(
+        deviceId: String,
+        threadKey: String,
+        limit: Int = 50,
+        beforeTsMs: Long? = null,
+    ): String {
+        val requestId = UUID.randomUUID().toString()
+        sendAuthenticatedControl(
+            deviceId,
+            ControlMessage.SmsMessagesRequest(SmsMessagesRequestPayload(requestId, threadKey, limit, beforeTsMs)),
+        )
+        return requestId
+    }
+
+    suspend fun sendSmsMessagesResponse(deviceId: String, payload: SmsMessagesResponsePayload) {
+        sendAuthenticatedControl(deviceId, ControlMessage.SmsMessagesResponse(payload))
     }
 
     suspend fun cancelTransfer(transferId: String) {
@@ -1231,6 +1329,45 @@ class ArmadaManager(
                 recordMessage(rec)
                 emit(ArmadaEvent.MessageReceived(rec))
                 refreshSnapshot()
+            }
+            is ControlMessage.SmsNotification -> {
+                emit(ArmadaEvent.SmsNotificationReceived(peerId, msg.payload))
+            }
+            is ControlMessage.SmsNotificationDismissed -> {
+                emit(ArmadaEvent.SmsNotificationDismissed(peerId, msg.payload))
+            }
+            is ControlMessage.SmsReply -> {
+                val req = msg.payload
+                if (!isValidSmsReplyText(req.body)) {
+                    System.err.println("armada: dropping invalid sms_reply from $peerId")
+                    outbound.trySend(
+                        ControlMessage.SmsReplyResult(
+                            SmsReplyResultPayload(
+                                requestId = req.requestId,
+                                threadKey = req.threadKey,
+                                ok = false,
+                                error = "SMS reply text must be non-blank and <= ${ProtocolConstants.MAX_TEXT_MESSAGE_BYTES} bytes",
+                            ),
+                        ),
+                    )
+                    return true
+                }
+                emit(ArmadaEvent.SmsReplyRequested(peerId, req))
+            }
+            is ControlMessage.SmsReplyResult -> {
+                emit(ArmadaEvent.SmsReplyResult(peerId, msg.payload))
+            }
+            is ControlMessage.SmsConversationsRequest -> {
+                emit(ArmadaEvent.SmsConversationsRequested(peerId, msg.payload))
+            }
+            is ControlMessage.SmsConversationsResponse -> {
+                emit(ArmadaEvent.SmsConversationsReceived(peerId, msg.payload))
+            }
+            is ControlMessage.SmsMessagesRequest -> {
+                emit(ArmadaEvent.SmsMessagesRequested(peerId, msg.payload))
+            }
+            is ControlMessage.SmsMessagesResponse -> {
+                emit(ArmadaEvent.SmsMessagesReceived(peerId, msg.payload))
             }
             is ControlMessage.FileOffer -> {
                 val offer = msg.payload

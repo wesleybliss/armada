@@ -10,10 +10,11 @@ use tokio::sync::mpsc;
 
 use crate::dbus_client::{DaemonCommand, UiEvent};
 use crate::models::{
-    format_bytes, ConnectionState, DaemonSettings, LocalInfo, MessageDirection, MessageRecord,
-    MessageStorageMode, PeerSnapshot, PendingPairInfo, TransferDirection, TransferSnapshot,
-    TransferStatus, MAX_TEXT_MESSAGE_BYTES,
+    format_bytes, ConnectionState, DaemonSettings, DeviceType, LocalInfo, MessageDirection,
+    MessageRecord, MessageStorageMode, PeerSnapshot, PendingPairInfo, TransferDirection,
+    TransferSnapshot, TransferStatus, MAX_TEXT_MESSAGE_BYTES,
 };
+use crate::sms_ui::{self, SmsUiStore};
 
 #[derive(Clone)]
 struct OpenMessagesDialog {
@@ -35,16 +36,17 @@ struct OpenSettingsDialog {
     stored_row: adw::ActionRow,
 }
 
-struct AppState {
-    online: bool,
-    local_info: Option<LocalInfo>,
-    settings: Option<DaemonSettings>,
-    devices: Vec<PeerSnapshot>,
-    transfers: Vec<TransferSnapshot>,
-    messages: Vec<MessageRecord>,
-    incoming_pairs: Vec<PendingPairInfo>,
+pub struct AppState {
+    pub online: bool,
+    pub local_info: Option<LocalInfo>,
+    pub settings: Option<DaemonSettings>,
+    pub devices: Vec<PeerSnapshot>,
+    pub transfers: Vec<TransferSnapshot>,
+    pub messages: Vec<MessageRecord>,
+    pub incoming_pairs: Vec<PendingPairInfo>,
     open_messages: Option<OpenMessagesDialog>,
     open_settings: Option<OpenSettingsDialog>,
+    pub sms: SmsUiStore,
 
     incoming_rows: Vec<gtk::Widget>,
     paired_rows: Vec<gtk::Widget>,
@@ -65,6 +67,7 @@ impl AppState {
             incoming_pairs: Vec::new(),
             open_messages: None,
             open_settings: None,
+            sms: SmsUiStore::default(),
             incoming_rows: Vec::new(),
             paired_rows: Vec::new(),
             recent_message_rows: Vec::new(),
@@ -73,7 +76,7 @@ impl AppState {
         }
     }
 
-    fn peer_name(&self, peer_id: &str) -> String {
+    pub fn peer_name(&self, peer_id: &str) -> String {
         self.devices
             .iter()
             .find(|d| d.device_id == peer_id)
@@ -81,7 +84,7 @@ impl AppState {
             .unwrap_or_else(|| peer_id.to_string())
     }
 
-    fn is_peer_authenticated(&self, peer_id: &str) -> bool {
+    pub fn is_peer_authenticated(&self, peer_id: &str) -> bool {
         self.devices
             .iter()
             .any(|d| d.device_id == peer_id && d.state == ConnectionState::ConnectedAuthenticated)
@@ -89,8 +92,7 @@ impl AppState {
 }
 
 #[derive(Clone)]
-struct UiHandles {
-    app: adw::Application,
+struct MainWindowHandles {
     window: adw::ApplicationWindow,
     toast_overlay: adw::ToastOverlay,
     window_title: adw::WindowTitle,
@@ -104,15 +106,47 @@ struct UiHandles {
     recent_messages_group: adw::PreferencesGroup,
     nearby_group: adw::PreferencesGroup,
     transfers_group: adw::PreferencesGroup,
-    cmd_tx: mpsc::UnboundedSender<DaemonCommand>,
-    state: Rc<RefCell<AppState>>,
 }
 
-pub fn build_ui(
+#[derive(Clone)]
+pub struct UiHandles {
+    pub app: adw::Application,
+    main_win: Rc<RefCell<Option<MainWindowHandles>>>,
+    pub cmd_tx: mpsc::UnboundedSender<DaemonCommand>,
+    pub state: Rc<RefCell<AppState>>,
+}
+
+pub fn init_app(
     app: &adw::Application,
     cmd_tx: mpsc::UnboundedSender<DaemonCommand>,
     mut ui_rx: mpsc::UnboundedReceiver<UiEvent>,
-) {
+) -> UiHandles {
+    let handles = UiHandles {
+        app: app.clone(),
+        main_win: Rc::new(RefCell::new(None)),
+        cmd_tx,
+        state: Rc::new(RefCell::new(AppState::new())),
+    };
+
+    let handles_loop = handles.clone();
+    glib::MainContext::default().spawn_local(async move {
+        while let Some(event) = ui_rx.recv().await {
+            handle_ui_event(&handles_loop, event);
+        }
+    });
+
+    handles
+}
+
+pub fn open_main_window(h: &UiHandles, startup_id: Option<String>) {
+    if let Some(existing) = h.main_win.borrow().clone() {
+        if let Some(ref tok) = startup_id {
+            existing.window.set_startup_id(tok);
+        }
+        existing.window.present();
+        return;
+    }
+
     let window_title = adw::WindowTitle::new("Armada", "Connecting…");
 
     let discover_btn = gtk::Button::builder()
@@ -209,15 +243,14 @@ pub fn build_ui(
     toast_overlay.set_child(Some(&toolbar_view));
 
     let window = adw::ApplicationWindow::builder()
-        .application(app)
+        .application(&h.app)
         .title("Armada")
         .default_width(680)
         .default_height(620)
         .content(&toast_overlay)
         .build();
 
-    let handles = UiHandles {
-        app: app.clone(),
+    let mw = MainWindowHandles {
         window: window.clone(),
         toast_overlay,
         window_title,
@@ -231,54 +264,85 @@ pub fn build_ui(
         recent_messages_group,
         nearby_group,
         transfers_group,
-        cmd_tx: cmd_tx.clone(),
-        state: Rc::new(RefCell::new(AppState::new())),
     };
 
-    // Initial empty-state rendering
-    render_all(&handles);
+    *h.main_win.borrow_mut() = Some(mw.clone());
 
-    // Header bar & banner callbacks
     {
-        let tx = cmd_tx.clone();
+        let tx = h.cmd_tx.clone();
         banner.connect_button_clicked(move |_| {
             let _ = tx.send(DaemonCommand::Reconnect);
         });
     }
     {
-        let tx = cmd_tx.clone();
+        let tx = h.cmd_tx.clone();
         discover_btn.connect_clicked(move |_| {
             let _ = tx.send(DaemonCommand::TriggerDiscovery);
         });
     }
     {
-        let h = handles.clone();
+        let h_c = h.clone();
         connect_ip_btn.connect_clicked(move |_| {
-            show_connect_by_ip_dialog(&h);
+            show_connect_by_ip_dialog(&h_c);
         });
     }
     {
-        let h = handles.clone();
+        let h_c = h.clone();
         info_btn.connect_clicked(move |_| {
-            show_local_info_dialog(&h);
+            show_local_info_dialog(&h_c);
         });
     }
     {
-        let h = handles.clone();
+        let h_c = h.clone();
         settings_btn.connect_clicked(move |_| {
-            show_settings_dialog(&h);
+            show_settings_dialog(&h_c);
+        });
+    }
+    {
+        let h_c = h.clone();
+        window.connect_close_request(move |_| {
+            let mut st = h_c.state.borrow_mut();
+            st.open_messages = None;
+            st.open_settings = None;
+            st.incoming_rows.clear();
+            st.paired_rows.clear();
+            st.recent_message_rows.clear();
+            st.nearby_rows.clear();
+            st.transfer_rows.clear();
+            *h_c.main_win.borrow_mut() = None;
+            glib::Propagation::Proceed
         });
     }
 
-    // Consume D-Bus events on the GTK main loop
-    let handles_loop = handles.clone();
-    glib::MainContext::default().spawn_local(async move {
-        while let Some(event) = ui_rx.recv().await {
-            handle_ui_event(&handles_loop, event);
-        }
-    });
+    sync_main_window_chrome(h);
+    render_all(h);
 
+    if let Some(ref tok) = startup_id {
+        window.set_startup_id(tok);
+    }
     window.present();
+}
+
+fn sync_main_window_chrome(h: &UiHandles) {
+    let Some(mw) = h.main_win.borrow().clone() else {
+        return;
+    };
+    let (online, dev_name) = {
+        let st = h.state.borrow();
+        (
+            st.online,
+            st.local_info
+                .as_ref()
+                .map(|i| i.device_name.clone())
+                .unwrap_or_else(|| "Offline".into()),
+        )
+    };
+    mw.banner.set_revealed(!online);
+    mw.window_title.set_subtitle(&dev_name);
+    mw.discover_btn.set_sensitive(online);
+    mw.connect_ip_btn.set_sensitive(online);
+    mw.info_btn.set_sensitive(online);
+    mw.settings_btn.set_sensitive(online);
 }
 
 fn handle_ui_event(h: &UiHandles, event: UiEvent) {
@@ -301,15 +365,11 @@ fn handle_ui_event(h: &UiHandles, event: UiEvent) {
                 st.messages = messages;
                 st.incoming_pairs = merge_incoming_pairs(&st.devices, Some(pending_pairs));
             }
-            h.banner.set_revealed(false);
-            h.window_title.set_subtitle(&local_info.device_name);
-            h.discover_btn.set_sensitive(true);
-            h.connect_ip_btn.set_sensitive(true);
-            h.info_btn.set_sensitive(true);
-            h.settings_btn.set_sensitive(true);
+            sync_main_window_chrome(h);
             render_all(h);
             sync_open_messages_dialog(h);
             sync_open_settings_dialog(h);
+            sms_ui::on_daemon_online(h);
         }
         UiEvent::DaemonOffline { reason } => {
             tracing::debug!("Daemon offline: {reason}");
@@ -330,16 +390,14 @@ fn handle_ui_event(h: &UiHandles, event: UiEvent) {
             if let Some(open) = open_settings {
                 open.dialog.force_close();
             }
-            h.banner.set_revealed(true);
-            h.window_title.set_subtitle("Offline");
-            h.discover_btn.set_sensitive(false);
-            h.connect_ip_btn.set_sensitive(false);
-            h.info_btn.set_sensitive(false);
-            h.settings_btn.set_sensitive(false);
+            sync_main_window_chrome(h);
             render_all(h);
+            sms_ui::sync_sms_ui(h, None);
         }
         UiEvent::LocalInfoUpdated(info) => {
-            h.window_title.set_subtitle(&info.device_name);
+            if let Some(mw) = h.main_win.borrow().as_ref() {
+                mw.window_title.set_subtitle(&info.device_name);
+            }
             h.state.borrow_mut().local_info = Some(info);
         }
         UiEvent::DevicesUpdated(devices) => {
@@ -354,6 +412,7 @@ fn handle_ui_event(h: &UiHandles, event: UiEvent) {
             render_nearby_devices(h);
             render_transfers(h);
             sync_open_messages_dialog(h);
+            sms_ui::sync_sms_ui(h, None);
         }
         UiEvent::TransfersUpdated(transfers) => {
             h.state.borrow_mut().transfers = transfers;
@@ -390,6 +449,48 @@ fn handle_ui_event(h: &UiHandles, event: UiEvent) {
             h.app.send_notification(None, &notif);
             show_toast(h, &format!("{title}: {body}"));
         }
+        UiEvent::SmsConversationsUpdated {
+            device_id,
+            conversations,
+        } => {
+            h.state
+                .borrow_mut()
+                .sms
+                .conversations_by_device
+                .insert(device_id, conversations);
+            sms_ui::sync_sms_ui(h, None);
+        }
+        UiEvent::SmsMessagesUpdated {
+            device_id,
+            thread_key,
+            messages,
+        } => {
+            h.state
+                .borrow_mut()
+                .sms
+                .messages_by_thread
+                .insert((device_id, thread_key), messages);
+            sms_ui::sync_sms_ui(h, None);
+        }
+        UiEvent::SmsCapabilitiesUpdated {
+            device_id,
+            capabilities,
+        } => {
+            h.state
+                .borrow_mut()
+                .sms
+                .capabilities_by_device
+                .insert(device_id, capabilities);
+            sms_ui::sync_sms_ui(h, None);
+        }
+        UiEvent::SmsReplyFinished {
+            device_id,
+            thread_key,
+            ok,
+            error,
+        } => {
+            sms_ui::sync_sms_ui(h, Some((device_id, thread_key, ok, error)));
+        }
         UiEvent::Toast(msg) => {
             show_toast(h, &msg);
         }
@@ -416,10 +517,26 @@ fn merge_incoming_pairs(
     result
 }
 
-fn show_toast(h: &UiHandles, msg: &str) {
-    let toast = adw::Toast::new(msg);
-    toast.set_timeout(4);
-    h.toast_overlay.add_toast(toast);
+pub fn show_toast(h: &UiHandles, msg: &str) {
+    if let Some(mw) = h.main_win.borrow().as_ref() {
+        let toast = adw::Toast::new(msg);
+        toast.set_timeout(4);
+        mw.toast_overlay.add_toast(toast);
+    } else if let Some(sms) = h.state.borrow().sms.open_window.as_ref() {
+        let toast = adw::Toast::new(msg);
+        toast.set_timeout(4);
+        sms.toast_overlay.add_toast(toast);
+    } else if let Some(qr) = h.state.borrow().sms.open_quick_reply.as_ref() {
+        let toast = adw::Toast::new(msg);
+        toast.set_timeout(4);
+        qr.toast_overlay.add_toast(toast);
+    }
+}
+
+pub fn copy_text_to_clipboard(text: &str) {
+    if let Some(display) = gtk::gdk::Display::default() {
+        display.clipboard().set_text(text);
+    }
 }
 
 fn clear_group(group: &adw::PreferencesGroup, rows: &mut Vec<gtk::Widget>) {
@@ -437,6 +554,9 @@ fn render_all(h: &UiHandles) {
 }
 
 fn render_incoming_pairs(h: &UiHandles) {
+    let Some(mw) = h.main_win.borrow().clone() else {
+        return;
+    };
     let incoming = {
         let st = h.state.borrow();
         st.incoming_pairs.clone()
@@ -444,10 +564,10 @@ fn render_incoming_pairs(h: &UiHandles) {
 
     {
         let mut st = h.state.borrow_mut();
-        clear_group(&h.incoming_group, &mut st.incoming_rows);
+        clear_group(&mw.incoming_group, &mut st.incoming_rows);
     }
 
-    h.incoming_group.set_visible(!incoming.is_empty());
+    mw.incoming_group.set_visible(!incoming.is_empty());
     if incoming.is_empty() {
         return;
     }
@@ -519,7 +639,7 @@ fn render_incoming_pairs(h: &UiHandles) {
         row.add_suffix(&actions_box);
 
         let w: gtk::Widget = row.upcast();
-        h.incoming_group.add(&w);
+        mw.incoming_group.add(&w);
         added.push(w);
     }
 
@@ -527,6 +647,9 @@ fn render_incoming_pairs(h: &UiHandles) {
 }
 
 fn render_paired_devices(h: &UiHandles) {
+    let Some(mw) = h.main_win.borrow().clone() else {
+        return;
+    };
     let (online, paired) = {
         let st = h.state.borrow();
         let paired: Vec<PeerSnapshot> = st.devices.iter().filter(|d| d.paired).cloned().collect();
@@ -535,7 +658,7 @@ fn render_paired_devices(h: &UiHandles) {
 
     {
         let mut st = h.state.borrow_mut();
-        clear_group(&h.paired_group, &mut st.paired_rows);
+        clear_group(&mw.paired_group, &mut st.paired_rows);
     }
 
     let mut added = Vec::new();
@@ -551,7 +674,7 @@ fn render_paired_devices(h: &UiHandles) {
             .activatable(false)
             .build();
         let w: gtk::Widget = empty_row.upcast();
-        h.paired_group.add(&w);
+        mw.paired_group.add(&w);
         added.push(w);
         h.state.borrow_mut().paired_rows = added;
         return;
@@ -638,20 +761,35 @@ fn render_paired_devices(h: &UiHandles) {
             });
         }
 
+        if peer.device_type == DeviceType::Android {
+            let sms_btn = gtk::Button::builder()
+                .label("SMS")
+                .valign(gtk::Align::Center)
+                .tooltip_text("Open SMS & RCS chat window")
+                .build();
+            {
+                let h_clone = h.clone();
+                let id = peer.device_id.clone();
+                sms_btn.connect_clicked(move |_| {
+                    sms_ui::open_sms_window(&h_clone, Some(id.clone()), None, None);
+                });
+            }
+            suffix_box.append(&sms_btn);
+        }
         suffix_box.append(&messages_btn);
         suffix_box.append(&send_btn);
         suffix_box.append(&unpair_btn);
         row.add_suffix(&suffix_box);
 
         let w: gtk::Widget = row.upcast();
-        h.paired_group.add(&w);
+        mw.paired_group.add(&w);
         added.push(w);
     }
 
     h.state.borrow_mut().paired_rows = added;
 }
 
-fn format_timestamp_hhmm(ts_ms: i64) -> String {
+pub fn format_timestamp_hhmm(ts_ms: i64) -> String {
     glib::DateTime::from_unix_utc(ts_ms / 1000)
         .and_then(|dt| dt.to_local())
         .and_then(|dt| dt.format("%H:%M"))
@@ -660,6 +798,9 @@ fn format_timestamp_hhmm(ts_ms: i64) -> String {
 }
 
 fn render_recent_messages(h: &UiHandles) {
+    let Some(mw) = h.main_win.borrow().clone() else {
+        return;
+    };
     let (recent, peer_names) = {
         let st = h.state.borrow();
         let rec: Vec<MessageRecord> = st.messages.iter().rev().take(5).cloned().collect();
@@ -672,10 +813,10 @@ fn render_recent_messages(h: &UiHandles) {
 
     {
         let mut st = h.state.borrow_mut();
-        clear_group(&h.recent_messages_group, &mut st.recent_message_rows);
+        clear_group(&mw.recent_messages_group, &mut st.recent_message_rows);
     }
 
-    h.recent_messages_group.set_visible(!recent.is_empty());
+    mw.recent_messages_group.set_visible(!recent.is_empty());
     if recent.is_empty() {
         return;
     }
@@ -728,14 +869,14 @@ fn render_recent_messages(h: &UiHandles) {
             let h_clone = h.clone();
             let text = msg.text.clone();
             copy_btn.connect_clicked(move |_| {
-                h_clone.window.clipboard().set_text(&text);
+                copy_text_to_clipboard(&text);
                 show_toast(&h_clone, "Copied to clipboard");
             });
         }
         row.add_suffix(&copy_btn);
 
         let w: gtk::Widget = row.upcast();
-        h.recent_messages_group.add(&w);
+        mw.recent_messages_group.add(&w);
         added.push(w);
     }
 
@@ -746,15 +887,18 @@ fn can_send_draft(text: &str, is_authenticated: bool) -> bool {
     is_authenticated && !text.trim().is_empty() && text.len() <= MAX_TEXT_MESSAGE_BYTES
 }
 
-fn buffer_text(buffer: &gtk::TextBuffer) -> String {
+pub fn buffer_text(buffer: &gtk::TextBuffer) -> String {
     let (start, end) = buffer.bounds();
     buffer.text(&start, &end, false).to_string()
 }
 
 fn open_messages_dialog(h: &UiHandles, device_id: &str) {
+    let Some(mw) = h.main_win.borrow().clone() else {
+        return;
+    };
     if let Some(existing) = h.state.borrow().open_messages.clone() {
         if existing.device_id == device_id {
-            existing.dialog.present(Some(&h.window));
+            existing.dialog.present(Some(&mw.window));
             return;
         }
         existing.dialog.force_close();
@@ -853,16 +997,17 @@ fn open_messages_dialog(h: &UiHandles, device_id: &str) {
         paste_btn.connect_clicked(move |_| {
             let buf_cb = buf.clone();
             let h_cb = h_clone.clone();
-            h_clone
-                .window
-                .clipboard()
-                .read_text_async(gio::Cancellable::NONE, move |res| {
-                    if let Ok(Some(text)) = res {
-                        buf_cb.insert_at_cursor(&text);
-                    } else {
-                        show_toast(&h_cb, "Clipboard has no text");
-                    }
-                });
+            if let Some(display) = gtk::gdk::Display::default() {
+                display
+                    .clipboard()
+                    .read_text_async(gio::Cancellable::NONE, move |res| {
+                        if let Ok(Some(text)) = res {
+                            buf_cb.insert_at_cursor(&text);
+                        } else {
+                            show_toast(&h_cb, "Clipboard has no text");
+                        }
+                    });
+            }
         });
     }
 
@@ -961,7 +1106,7 @@ fn open_messages_dialog(h: &UiHandles, device_id: &str) {
     });
 
     sync_open_messages_dialog(h);
-    dialog.present(Some(&h.window));
+    dialog.present(Some(&mw.window));
     text_view.grab_focus();
 }
 
@@ -1055,7 +1200,7 @@ fn sync_open_messages_dialog(h: &UiHandles) {
                 let h_clone = h.clone();
                 let text = msg.text.clone();
                 copy_btn.connect_clicked(move |_| {
-                    h_clone.window.clipboard().set_text(&text);
+                    copy_text_to_clipboard(&text);
                     show_toast(&h_clone, "Copied to clipboard");
                 });
             }
@@ -1094,6 +1239,9 @@ fn sync_open_messages_dialog(h: &UiHandles) {
 }
 
 fn render_nearby_devices(h: &UiHandles) {
+    let Some(mw) = h.main_win.borrow().clone() else {
+        return;
+    };
     let (online, nearby) = {
         let st = h.state.borrow();
         let nearby: Vec<PeerSnapshot> = st.devices.iter().filter(|d| !d.paired).cloned().collect();
@@ -1102,7 +1250,7 @@ fn render_nearby_devices(h: &UiHandles) {
 
     {
         let mut st = h.state.borrow_mut();
-        clear_group(&h.nearby_group, &mut st.nearby_rows);
+        clear_group(&mw.nearby_group, &mut st.nearby_rows);
     }
 
     let mut added = Vec::new();
@@ -1118,7 +1266,7 @@ fn render_nearby_devices(h: &UiHandles) {
             .activatable(false)
             .build();
         let w: gtk::Widget = empty_row.upcast();
-        h.nearby_group.add(&w);
+        mw.nearby_group.add(&w);
         added.push(w);
         h.state.borrow_mut().nearby_rows = added;
         return;
@@ -1179,7 +1327,7 @@ fn render_nearby_devices(h: &UiHandles) {
 
         row.add_suffix(&pair_btn);
         let w: gtk::Widget = row.upcast();
-        h.nearby_group.add(&w);
+        mw.nearby_group.add(&w);
         added.push(w);
     }
 
@@ -1187,6 +1335,9 @@ fn render_nearby_devices(h: &UiHandles) {
 }
 
 fn render_transfers(h: &UiHandles) {
+    let Some(mw) = h.main_win.borrow().clone() else {
+        return;
+    };
     let (transfers, peer_names) = {
         let st = h.state.borrow();
         let names: Vec<(String, String)> = st
@@ -1199,7 +1350,7 @@ fn render_transfers(h: &UiHandles) {
 
     {
         let mut st = h.state.borrow_mut();
-        clear_group(&h.transfers_group, &mut st.transfer_rows);
+        clear_group(&mw.transfers_group, &mut st.transfer_rows);
     }
 
     let mut added = Vec::new();
@@ -1210,7 +1361,7 @@ fn render_transfers(h: &UiHandles) {
             .activatable(false)
             .build();
         let w: gtk::Widget = empty_row.upcast();
-        h.transfers_group.add(&w);
+        mw.transfers_group.add(&w);
         added.push(w);
         h.state.borrow_mut().transfer_rows = added;
         return;
@@ -1341,7 +1492,7 @@ fn render_transfers(h: &UiHandles) {
             .build();
 
         let w: gtk::Widget = pref_row.upcast();
-        h.transfers_group.add(&w);
+        mw.transfers_group.add(&w);
         added.push(w);
     }
 
@@ -1349,6 +1500,9 @@ fn render_transfers(h: &UiHandles) {
 }
 
 fn open_send_files_dialog(h: &UiHandles, device_id: &str, device_name: &str) {
+    let Some(mw) = h.main_win.borrow().clone() else {
+        return;
+    };
     let dialog = gtk::FileDialog::builder()
         .title(format!("Send Files to {device_name}"))
         .modal(true)
@@ -1359,7 +1513,7 @@ fn open_send_files_dialog(h: &UiHandles, device_id: &str, device_name: &str) {
     let name = device_name.to_string();
     let h_clone = h.clone();
 
-    dialog.open_multiple(Some(&h.window), gio::Cancellable::NONE, move |res| {
+    dialog.open_multiple(Some(&mw.window), gio::Cancellable::NONE, move |res| {
         let Ok(model) = res else {
             return;
         };
@@ -1386,6 +1540,9 @@ fn open_send_files_dialog(h: &UiHandles, device_id: &str, device_name: &str) {
 }
 
 fn show_unpair_confirmation(h: &UiHandles, device_id: &str, device_name: &str) {
+    let Some(mw) = h.main_win.borrow().clone() else {
+        return;
+    };
     let dialog = adw::AlertDialog::builder()
         .heading(format!("Unpair {device_name}?"))
         .body("You will need to verify a new pairing code before sending files to this device again.")
@@ -1399,7 +1556,7 @@ fn show_unpair_confirmation(h: &UiHandles, device_id: &str, device_name: &str) {
     let id = device_id.to_string();
     let name = device_name.to_string();
 
-    dialog.choose(Some(&h.window), gio::Cancellable::NONE, move |response| {
+    dialog.choose(Some(&mw.window), gio::Cancellable::NONE, move |response| {
         if response == "unpair" {
             let _ = tx.send(DaemonCommand::UnpairDevice {
                 device_id: id.clone(),
@@ -1410,6 +1567,9 @@ fn show_unpair_confirmation(h: &UiHandles, device_id: &str, device_name: &str) {
 }
 
 fn show_connect_by_ip_dialog(h: &UiHandles) {
+    let Some(mw) = h.main_win.borrow().clone() else {
+        return;
+    };
     let dialog = adw::AlertDialog::builder()
         .heading("Connect by IP")
         .body("Enter the remote device's IP address and TCP port (e.g. 192.168.1.42:7420).")
@@ -1427,7 +1587,7 @@ fn show_connect_by_ip_dialog(h: &UiHandles) {
     dialog.set_extra_child(Some(&entry));
 
     let h_clone = h.clone();
-    dialog.choose(Some(&h.window), gio::Cancellable::NONE, move |response| {
+    dialog.choose(Some(&mw.window), gio::Cancellable::NONE, move |response| {
         if response == "connect" {
             let addr = entry.text().trim().to_string();
             if addr.is_empty() {
@@ -1442,6 +1602,9 @@ fn show_connect_by_ip_dialog(h: &UiHandles) {
 }
 
 fn show_local_info_dialog(h: &UiHandles) {
+    let Some(mw) = h.main_win.borrow().clone() else {
+        return;
+    };
     let Some(info) = h.state.borrow().local_info.clone() else {
         show_toast(h, "Local device info is unavailable while offline");
         return;
@@ -1505,7 +1668,7 @@ fn show_local_info_dialog(h: &UiHandles) {
         .build();
 
     dialog.set_extra_child(Some(&scroll));
-    dialog.choose(Some(&h.window), gio::Cancellable::NONE, |_| {});
+    dialog.choose(Some(&mw.window), gio::Cancellable::NONE, |_| {});
 }
 
 fn info_row(title: &str, value: &str) -> adw::ActionRow {
@@ -1518,13 +1681,16 @@ fn info_row(title: &str, value: &str) -> adw::ActionRow {
 }
 
 fn open_download_dir_dialog(h: &UiHandles) {
+    let Some(mw) = h.main_win.borrow().clone() else {
+        return;
+    };
     let dialog = gtk::FileDialog::builder()
         .title("Select Download Directory")
         .modal(true)
         .build();
 
     let tx = h.cmd_tx.clone();
-    dialog.select_folder(Some(&h.window), gio::Cancellable::NONE, move |res| {
+    dialog.select_folder(Some(&mw.window), gio::Cancellable::NONE, move |res| {
         if let Ok(folder) = res {
             if let Some(path) = folder.path() {
                 let _ = tx.send(DaemonCommand::SetDownloadDir {
@@ -1585,8 +1751,11 @@ fn sync_open_settings_dialog(h: &UiHandles) {
 }
 
 fn show_settings_dialog(h: &UiHandles) {
+    let Some(mw) = h.main_win.borrow().clone() else {
+        return;
+    };
     if let Some(existing) = h.state.borrow().open_settings.clone() {
-        existing.dialog.present(Some(&h.window));
+        existing.dialog.present(Some(&mw.window));
         return;
     }
     let Some(initial) = h.state.borrow().settings.clone() else {
@@ -1711,6 +1880,12 @@ fn show_settings_dialog(h: &UiHandles) {
         .build();
     msg_notif_row.set_active(initial.notify_message_received);
 
+    let sms_notif_row = adw::SwitchRow::builder()
+        .title("Incoming SMS Notifications")
+        .subtitle("Mirror Android SMS & RCS alerts to Linux")
+        .build();
+    sms_notif_row.set_active(initial.notify_sms_received);
+
     let enter_send_row = adw::SwitchRow::builder()
         .title("Press Enter to Send")
         .subtitle("When off, press Ctrl+Enter to send")
@@ -1718,6 +1893,7 @@ fn show_settings_dialog(h: &UiHandles) {
     enter_send_row.set_active(initial.enter_to_send);
 
     msg_behavior_group.add(&msg_notif_row);
+    msg_behavior_group.add(&sms_notif_row);
     msg_behavior_group.add(&enter_send_row);
     messages_page.add(&msg_behavior_group);
 
@@ -1761,7 +1937,8 @@ fn show_settings_dialog(h: &UiHandles) {
                 .build();
             let h_cb = h_clone.clone();
             let row_cb = dl_row_clone.clone();
-            picker.select_folder(Some(&h_clone.window), gio::Cancellable::NONE, move |res| {
+            let win_parent = h_clone.main_win.borrow().as_ref().map(|m| m.window.clone());
+            picker.select_folder(win_parent.as_ref(), gio::Cancellable::NONE, move |res| {
                 if let Ok(folder) = res {
                     if let Some(path) = folder.path() {
                         let path_str = path.display().to_string();
@@ -1839,7 +2016,8 @@ fn show_settings_dialog(h: &UiHandles) {
                 .build();
             let h_cb = h_clone.clone();
             let row_cb = md_row_clone.clone();
-            picker.select_folder(Some(&h_clone.window), gio::Cancellable::NONE, move |res| {
+            let win_parent = h_clone.main_win.borrow().as_ref().map(|m| m.window.clone());
+            picker.select_folder(win_parent.as_ref(), gio::Cancellable::NONE, move |res| {
                 if let Ok(folder) = res {
                     if let Some(path) = folder.path() {
                         let path_str = path.display().to_string();
@@ -1908,7 +2086,8 @@ fn show_settings_dialog(h: &UiHandles) {
             confirm.set_default_response(Some("cancel"));
             confirm.set_close_response("cancel");
             let tx = h_clone.cmd_tx.clone();
-            confirm.choose(Some(&h_clone.window), gio::Cancellable::NONE, move |resp| {
+            let win_parent = h_clone.main_win.borrow().as_ref().map(|m| m.window.clone());
+            confirm.choose(win_parent.as_ref(), gio::Cancellable::NONE, move |resp| {
                 if resp == "clear" {
                     let _ = tx.send(DaemonCommand::ClearMessages);
                 }
@@ -1924,6 +2103,25 @@ fn show_settings_dialog(h: &UiHandles) {
                 let mut st = h_clone.state.borrow_mut();
                 if let Some(s) = st.settings.as_mut() {
                     s.notify_message_received = active;
+                    Some(s.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(next) = maybe_next {
+                let _ = h_clone.cmd_tx.send(DaemonCommand::UpdateSettings(next));
+            }
+        });
+    }
+
+    {
+        let h_clone = h.clone();
+        sms_notif_row.connect_active_notify(move |row| {
+            let active = row.is_active();
+            let maybe_next = {
+                let mut st = h_clone.state.borrow_mut();
+                if let Some(s) = st.settings.as_mut() {
+                    s.notify_sms_received = active;
                     Some(s.clone())
                 } else {
                     None
@@ -1976,5 +2174,5 @@ fn show_settings_dialog(h: &UiHandles) {
         stored_row,
     });
 
-    dialog.present(Some(&h.window));
+    dialog.present(Some(&mw.window));
 }

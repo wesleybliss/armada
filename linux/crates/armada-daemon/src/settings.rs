@@ -22,6 +22,8 @@ pub struct DaemonSettings {
     #[serde(default = "default_true")]
     pub notify_message_received: bool,
     #[serde(default = "default_true")]
+    pub notify_sms_received: bool,
+    #[serde(default = "default_true")]
     pub enter_to_send: bool,
 }
 
@@ -33,6 +35,7 @@ struct PartialDaemonSettings {
     markdown_dir: Option<PathBuf>,
     notify_file_received: Option<bool>,
     notify_message_received: Option<bool>,
+    notify_sms_received: Option<bool>,
     enter_to_send: Option<bool>,
 }
 
@@ -63,6 +66,7 @@ impl SettingsStore {
             markdown_dir: default_markdown_dir(data_dir),
             notify_file_received: true,
             notify_message_received: true,
+            notify_sms_received: true,
             enter_to_send: true,
         };
 
@@ -89,6 +93,9 @@ impl SettingsStore {
                 notify_message_received: partial
                     .notify_message_received
                     .unwrap_or(defaults.notify_message_received),
+                notify_sms_received: partial
+                    .notify_sms_received
+                    .unwrap_or(defaults.notify_sms_received),
                 enter_to_send: partial.enter_to_send.unwrap_or(defaults.enter_to_send),
             }
         } else {
@@ -143,6 +150,7 @@ mod tests {
         assert_eq!(initial.message_storage, MessageStorageMode::Ephemeral);
         assert!(initial.notify_file_received);
         assert!(initial.notify_message_received);
+        assert!(initial.notify_sms_received);
         assert!(initial.enter_to_send);
 
         // Save updated settings -> persists across reload
@@ -168,6 +176,7 @@ mod tests {
         assert_eq!(p.download_dir, dl);
         assert_eq!(p.message_storage, MessageStorageMode::Database);
         assert!(!p.notify_message_received);
+        assert!(p.notify_sms_received);
         assert!(p.notify_file_received);
         assert!(p.enter_to_send);
     }

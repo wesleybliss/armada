@@ -41,6 +41,7 @@ interface ArmadaController {
     fun setNotifyMessages(enabled: Boolean)
     fun setShowMessagePreview(enabled: Boolean)
     fun setNotifyTransfers(enabled: Boolean)
+    fun setMirrorSmsNotifications(enabled: Boolean)
     fun setDownloadLocation(location: DownloadLocation)
     fun setCustomDownloadTree(treeUri: Uri)
     fun reportError(message: String)

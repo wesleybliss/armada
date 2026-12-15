@@ -211,9 +211,124 @@ If `accepted == true`, receiver generates a single-use or transfer-scoped `auth_
 ```
 Receivers MUST drop (and MAY log) messages with empty `text` or `text` longer than `16384` UTF-8 bytes, without closing the connection. Senders MUST reject such text locally. The message timestamp is the envelope `ts` (receivers may record local receive time for display). Messages are not persisted on the wire; each side keeps its own recent history (in memory) and may surface a notification for incoming messages.
 
+14. `sms_notification` (authenticated only, Android → Linux): mirrors an incoming SMS/MMS/RCS notification (and optional recent conversation context).
+- `SmsTransport`: `"sms" | "mms" | "rcs" | "notification"`
+- `SmsStyleSpan`: `{ "start": <u32 code-point index>, "end": <u32 code-point index>, "style": "bold" | "italic" | "underline" | "strikethrough" | "monospace" | "link", "url": <string|null> }`
+- `SmsAttachmentInfo`: `{ "part_id": <string|null>, "mime_type": <string>, "file_name": <string|null>, "size_bytes": <u64|null>, "thumbnail_base64": <string|null> }`
+```json
+{
+  "notification_key": "0|com.google.android.apps.messaging|...",
+  "thread_key": "thread:42",
+  "sender_name": "Alice",
+  "sender_address": "+15551234567",
+  "conversation_title": "Alice",
+  "addresses": ["+15551234567"],
+  "is_group": false,
+  "body": "Hey, are you free?",
+  "spans": [],
+  "attachments": [],
+  "timestamp_ms": 1700000000000,
+  "transport": "rcs",
+  "avatar_hash": "a1b2c3d4e5f60708",
+  "avatar_png_base64": "<base64-or-null>",
+  "can_reply": true,
+  "reply_key": "rk-uuid-or-null",
+  "is_outgoing": false,
+  "silent": false,
+  "recent_messages": []
+}
+```
+`recent_messages` is an array of `SmsMessage` objects (`id`, `thread_key`, `sender_name`, `sender_address`, `is_outgoing`, `body`, `spans`, `attachments`, `timestamp_ms`, `transport`). `spans` offsets are always Unicode scalar (code-point) indices into `body`.
+
+15. `sms_notification_dismissed` (authenticated only, bidirectional): notifies the peer that an SMS/RCS notification was dismissed.
+```json
+{
+  "notification_key": "0|com.google.android.apps.messaging|...",
+  "thread_key": "thread:42"
+}
+```
+
+16. `sms_reply` (authenticated only, Linux → Android): dispatches a reply to a mirrored thread or notification.
+```json
+{
+  "request_id": "uuid-v4",
+  "thread_key": "thread:42",
+  "reply_key": "rk-uuid-or-null",
+  "addresses": ["+15551234567"],
+  "body": "On my way!"
+}
+```
+`body` MUST be non-empty (`1..=16384` UTF-8 bytes) and non-blank; invalid `sms_reply` payloads are rejected with `sms_reply_result(ok=false)` or dropped without closing the connection.
+
+17. `sms_reply_result` (authenticated only, Android → Linux): reports the outcome of an `sms_reply`.
+```json
+{
+  "request_id": "uuid-v4",
+  "thread_key": "thread:42",
+  "ok": true,
+  "error": null,
+  "transport": "rcs",
+  "message": { ... }
+}
+```
+
+18. `sms_conversations_request` (authenticated only, Linux → Android): requests conversation summaries and Android permission capabilities.
+```json
+{
+  "request_id": "uuid-v4",
+  "limit": 50
+}
+```
+
+19. `sms_conversations_response` (authenticated only, Android → Linux):
+```json
+{
+  "request_id": "uuid-v4",
+  "conversations": [
+    {
+      "thread_key": "thread:42",
+      "title": "Alice",
+      "addresses": ["+15551234567"],
+      "is_group": false,
+      "last_message_preview": "Hey!",
+      "last_timestamp_ms": 1700000000000,
+      "unread_count": 1,
+      "transport": "rcs",
+      "avatar_hash": "a1b2c3d4e5f60708",
+      "avatar_png_base64": null,
+      "can_reply": true,
+      "reply_key": "rk-uuid-or-null"
+    }
+  ],
+  "has_sms_history_permission": true,
+  "has_send_sms_permission": true,
+  "has_notification_access": true
+}
+```
+
+20. `sms_messages_request` (authenticated only, Linux → Android): requests messages for a conversation thread.
+```json
+{
+  "request_id": "uuid-v4",
+  "thread_key": "thread:42",
+  "limit": 50,
+  "before_ts_ms": null
+}
+```
+
+21. `sms_messages_response` (authenticated only, Android → Linux):
+```json
+{
+  "request_id": "uuid-v4",
+  "thread_key": "thread:42",
+  "messages": [ ... ],
+  "has_more": false
+}
+```
+
 ### Strict Auth Gate
 On a connection in `ConnectedUnpaired` state, ONLY `hello`, `pair_request`, `pair_response`, `ping`, `pong`, and `error` are permitted.
-Receiving ANY other message (`unpair`, `battery_status`, `file_offer`, `file_accept`, `file_progress`, `file_cancel`, `file_complete`, `text_message`, etc.) on an unpaired connection MUST reply with `error(code="UNAUTHENTICATED")` and MUST NOT execute the action.
+Receiving ANY other message (`unpair`, `battery_status`, `file_offer`, `file_accept`, `file_progress`, `file_cancel`, `file_complete`, `text_message`, `sms_*`, etc.) on an unpaired connection MUST reply with `error(code="UNAUTHENTICATED")` and MUST NOT execute the action.
 
 ### Simultaneous-Connect Tie-Breaker
 If Peer A and Peer B open control connections to each other simultaneously:

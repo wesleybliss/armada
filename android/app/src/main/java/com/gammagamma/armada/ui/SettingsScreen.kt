@@ -68,11 +68,16 @@ fun SettingsScreen(
     state: ArmadaUiState,
     notificationsGranted: Boolean,
     batteryOptIgnored: Boolean,
+    notificationAccessGranted: Boolean,
+    smsPermissionsGranted: Boolean,
     snackbarHostState: SnackbarHostState,
     onBack: () -> Unit,
     onOpenMessagesSettings: () -> Unit,
     onUpdateDeviceName: (String) -> Unit,
     onSetNotifyTransfers: (Boolean) -> Unit,
+    onSetMirrorSmsNotifications: (Boolean) -> Unit,
+    onOpenNotificationAccessSettings: () -> Unit,
+    onRequestSmsPermissions: () -> Unit,
     onSetDownloadLocation: (DownloadLocation) -> Unit,
     onPickCustomDownloadFolder: () -> Unit,
     onRequestNotifications: () -> Unit,
@@ -145,6 +150,63 @@ fun SettingsScreen(
                         )
                     },
                     modifier = Modifier.clickable(onClick = onOpenMessagesSettings),
+                )
+            }
+
+            item(key = "div_sms") { HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp)) }
+
+            item(key = "sec_sms") {
+                SettingsSectionHeader("SMS & RCS Mirroring")
+            }
+            item(key = "sms_mirror_switch") {
+                ListItem(
+                    leadingContent = {
+                        Icon(Icons.Default.Sms, contentDescription = null)
+                    },
+                    headlineContent = { Text("Mirror SMS & RCS Notifications") },
+                    supportingContent = { Text("Forward incoming texts and reply from Linux") },
+                    trailingContent = {
+                        Switch(
+                            checked = state.settings.mirrorSmsNotifications,
+                            onCheckedChange = onSetMirrorSmsNotifications,
+                        )
+                    },
+                )
+            }
+            item(key = "sms_notif_access") {
+                ListItem(
+                    leadingContent = {
+                        Icon(Icons.Default.Notifications, contentDescription = null)
+                    },
+                    headlineContent = { Text("Notification Access") },
+                    supportingContent = {
+                        Text(
+                            if (notificationAccessGranted) {
+                                "Granted (captures RCS, group chats & inline reply)"
+                            } else {
+                                "Tap to enable in Android settings (needed for RCS & quick reply). On sideloaded APKs, allow restricted settings in App info first."
+                            },
+                        )
+                    },
+                    modifier = Modifier.clickable(onClick = onOpenNotificationAccessSettings),
+                )
+            }
+            item(key = "sms_perms") {
+                ListItem(
+                    leadingContent = {
+                        Icon(Icons.Default.Sms, contentDescription = null)
+                    },
+                    headlineContent = { Text("SMS & Contacts Access") },
+                    supportingContent = {
+                        Text(
+                            if (smsPermissionsGranted) {
+                                "Granted (full chat history, contact avatars & SMS fallback)"
+                            } else {
+                                "Tap to grant SMS & Contacts permissions for history and fallback send"
+                            },
+                        )
+                    },
+                    modifier = Modifier.clickable(onClick = onRequestSmsPermissions),
                 )
             }
 

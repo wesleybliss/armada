@@ -21,6 +21,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
 import com.gammagamma.armada.data.DownloadLocation
@@ -28,6 +29,7 @@ import com.gammagamma.armada.protocol.ConnectionState
 import com.gammagamma.armada.service.ArmadaController
 import com.gammagamma.armada.service.ArmadaForegroundService
 import com.gammagamma.armada.service.ArmadaUiState
+import com.gammagamma.armada.sms.SmsNotificationBridge
 import com.gammagamma.armada.ui.ArmadaScreen
 import com.gammagamma.armada.ui.ArmadaTheme
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -36,6 +38,8 @@ class MainActivity : ComponentActivity() {
     private var controller by mutableStateOf<ArmadaController?>(null)
     private var notificationsGranted by mutableStateOf(true)
     private var batteryOptIgnored by mutableStateOf(true)
+    private var notificationAccessGranted by mutableStateOf(false)
+    private var smsPermissionsGranted by mutableStateOf(false)
     private var pendingShareUris by mutableStateOf<List<Uri>>(emptyList())
     private var pendingShareText by mutableStateOf<String?>(null)
     private var openMessagesDeviceId by mutableStateOf<String?>(null)
@@ -66,6 +70,12 @@ class MainActivity : ComponentActivity() {
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
+    ) {
+        refreshPermissionState()
+    }
+
+    private val smsPermissionsLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
     ) {
         refreshPermissionState()
     }
@@ -129,6 +139,8 @@ class MainActivity : ComponentActivity() {
                     state = state,
                     notificationsGranted = notificationsGranted,
                     batteryOptIgnored = batteryOptIgnored,
+                    notificationAccessGranted = notificationAccessGranted,
+                    smsPermissionsGranted = smsPermissionsGranted,
                     onRefresh = { controller?.triggerDiscovery() },
                     onConnectByAddress = { addr -> controller?.requestPairByAddress(addr) },
                     onApprovePair = { id -> controller?.approvePair(id) },
@@ -171,6 +183,9 @@ class MainActivity : ComponentActivity() {
                     onSetNotifyMessages = { enabled -> controller?.setNotifyMessages(enabled) },
                     onSetShowMessagePreview = { enabled -> controller?.setShowMessagePreview(enabled) },
                     onSetNotifyTransfers = { enabled -> controller?.setNotifyTransfers(enabled) },
+                    onSetMirrorSmsNotifications = { enabled -> controller?.setMirrorSmsNotifications(enabled) },
+                    onOpenNotificationAccessSettings = { openNotificationListenerSettings() },
+                    onRequestSmsPermissions = { requestSmsPermissions() },
                     onSetDownloadLocation = { loc -> controller?.setDownloadLocation(loc) },
                     onPickCustomDownloadFolder = { launchCustomDownloadFolderPicker() },
                     onClearMessages = { controller?.clearMessages() },
@@ -197,6 +212,11 @@ class MainActivity : ComponentActivity() {
         refreshPermissionState()
     }
 
+    override fun onResume() {
+        super.onResume()
+        refreshPermissionState()
+    }
+
     override fun onStop() {
         activityStarted = false
         controller?.setUiVisible(false)
@@ -213,6 +233,37 @@ class MainActivity : ComponentActivity() {
         }
         val pm = getSystemService(PowerManager::class.java)
         batteryOptIgnored = pm?.isIgnoringBatteryOptimizations(packageName) == true
+        notificationAccessGranted = SmsNotificationBridge.listenerConnected.get() ||
+            NotificationManagerCompat.getEnabledListenerPackages(this).contains(packageName)
+        smsPermissionsGranted = listOf(
+            Manifest.permission.READ_SMS,
+            Manifest.permission.SEND_SMS,
+            Manifest.permission.RECEIVE_SMS,
+            Manifest.permission.READ_CONTACTS,
+        ).all { perm ->
+            ContextCompat.checkSelfPermission(this, perm) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    private fun openNotificationListenerSettings() {
+        runCatching {
+            startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+        }.onFailure { err ->
+            val msg = err.message ?: "Unable to open Notification Access settings"
+            val active = controller
+            if (active != null) active.reportError(msg) else pendingError = msg
+        }
+    }
+
+    private fun requestSmsPermissions() {
+        smsPermissionsLauncher.launch(
+            arrayOf(
+                Manifest.permission.READ_SMS,
+                Manifest.permission.SEND_SMS,
+                Manifest.permission.RECEIVE_SMS,
+                Manifest.permission.READ_CONTACTS,
+            ),
+        )
     }
 
     private fun requestNotificationPermission() {

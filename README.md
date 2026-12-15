@@ -129,3 +129,25 @@ Covered scenarios:
 9. Key-mismatch spoof rejection (`KEY_MISMATCH`)
 10. Unpairing & trust revocation
 11. Bidirectional text snippet messages & validation
+12. Android → Linux SMS/RCS notification mirroring & quick reply
+
+---
+
+## SMS & RCS Notification Mirroring
+
+Armada can mirror incoming Android SMS, MMS, and RCS notifications to Linux with sender names, avatars, rich formatting, one-click OTP code copy, quick inline reply, and a dedicated **Armada SMS** chat window (`armada-ui --sms`).
+
+### Android Setup
+1. Open **Settings → SMS & RCS Mirroring** in the Armada Android app.
+2. Enable **Mirror SMS & RCS Notifications**.
+3. Tap **Notification Access** and enable Armada *(required to capture RCS, group chats, avatars, and RCS-preserving inline replies via Google Messages; on sideloaded APKs, tap App Info → ⋮ → Allow restricted settings first if blocked)*.
+4. Optionally tap **SMS & Contacts Access** to view full SMS/MMS thread history, contact photos, and enable `SmsManager` fallback when no notification is active.
+
+### Linux Desktop & Optional GNOME Shell Inline-Reply Extension
+- **Out of the box**: `armada-daemon` posts `org.freedesktop.Notifications` alerts with sender avatars, rich markup, `"Copy <code>"` OTP actions, native `inline-reply` (KDE/SwayNC), or a `"Reply"` action opening a focused GTK4 quick-reply popup (GNOME). Clicking any notification opens the standalone **Armada SMS** split-view window.
+- **GNOME Shell Inline Reply Extension (optional, GNOME 47–50)**: adds a native text input directly inside GNOME Shell's notification banner:
+  ```bash
+  ./linux/packaging/install-gnome-extension.sh
+  # Log out and back in on Wayland, then:
+  gnome-extensions enable armada-sms-reply@gammagamma.co
+  ```

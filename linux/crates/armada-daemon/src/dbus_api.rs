@@ -1,35 +1,51 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
-use armada_core::{ArmadaEvent, ArmadaNode, BatteryProvider, TransferDirection};
-
-use crate::notify::{message_preview, Notifier};
-use crate::settings::{DaemonSettings, SettingsStore};
+use armada_core::{
+    validate_sms_reply_text, ArmadaEvent, ArmadaNode, BatteryProvider, SmsNotificationDismissedPayload,
+    SmsReplyPayload, SmsReplyResultPayload, TransferDirection,
+};
 use serde_json::json;
+use tokio::sync::OnceCell;
 use tracing::{debug, warn};
+use uuid::Uuid;
 use zbus::object_server::SignalEmitter;
 use zbus::{fdo, interface, Connection};
+
+use crate::notify::{message_preview, spawn_armada_ui, Notifier};
+use crate::settings::{DaemonSettings, SettingsStore};
+use crate::sms_store::SmsDaemonState;
 
 pub const DBUS_BUS_NAME: &str = "com.gammagamma.armada.Daemon";
 pub const DBUS_OBJECT_PATH: &str = "/com/gammagamma/armada/Daemon";
 
 pub struct DaemonDbus {
+    conn: Arc<OnceCell<Connection>>,
     node: Arc<ArmadaNode>,
     battery: Arc<dyn BatteryProvider>,
     settings: Arc<SettingsStore>,
+    sms_state: Arc<SmsDaemonState>,
+    notifier: Arc<OnceCell<Notifier>>,
 }
 
 impl DaemonDbus {
     pub fn new(
+        conn: Arc<OnceCell<Connection>>,
         node: Arc<ArmadaNode>,
         battery: Arc<dyn BatteryProvider>,
         settings: Arc<SettingsStore>,
+        sms_state: Arc<SmsDaemonState>,
+        notifier: Arc<OnceCell<Notifier>>,
     ) -> Self {
         Self {
+            conn,
             node,
             battery,
             settings,
+            sms_state,
+            notifier,
         }
     }
 }
@@ -230,6 +246,140 @@ impl DaemonDbus {
         serde_json::to_string(&rec).map_err(to_fdo_err)
     }
 
+    async fn list_sms_conversations(&self, device_id: String) -> fdo::Result<String> {
+        let convs = self.sms_state.list_conversations(&device_id).await;
+        serde_json::to_string(&convs).map_err(to_fdo_err)
+    }
+
+    async fn list_sms_messages(
+        &self,
+        device_id: String,
+        thread_key: String,
+    ) -> fdo::Result<String> {
+        let msgs = self.sms_state.list_messages(&device_id, &thread_key).await;
+        serde_json::to_string(&msgs).map_err(to_fdo_err)
+    }
+
+    async fn get_sms_capabilities(&self, device_id: String) -> fdo::Result<String> {
+        let caps = self.sms_state.get_capabilities(&device_id).await;
+        serde_json::to_string(&caps).map_err(to_fdo_err)
+    }
+
+    async fn refresh_sms_conversations(&self, device_id: String) -> fdo::Result<()> {
+        self.node
+            .request_sms_conversations(&device_id, 50)
+            .await
+            .map(|_| ())
+            .map_err(to_fdo_err)
+    }
+
+    async fn refresh_sms_messages(
+        &self,
+        device_id: String,
+        thread_key: String,
+        before_ts_ms: i64,
+    ) -> fdo::Result<()> {
+        let before = if before_ts_ms > 0 {
+            Some(before_ts_ms)
+        } else {
+            None
+        };
+        self.node
+            .request_sms_messages(&device_id, &thread_key, 50, before)
+            .await
+            .map(|_| ())
+            .map_err(to_fdo_err)
+    }
+
+    async fn mark_sms_read(
+        &self,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+        device_id: String,
+        thread_key: String,
+    ) -> fdo::Result<()> {
+        if self.sms_state.mark_thread_read(&device_id, &thread_key).await {
+            let convs = self.sms_state.list_conversations(&device_id).await;
+            if let Ok(json_str) = serde_json::to_string(&convs) {
+                let _ = DaemonDbus::sms_conversations_changed(&emitter, &device_id, &json_str).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn reply_sms(
+        &self,
+        device_id: String,
+        thread_key: String,
+        reply_key: String,
+        addresses: Vec<String>,
+        body: String,
+    ) -> fdo::Result<String> {
+        let conn = self
+            .conn
+            .get()
+            .ok_or_else(|| fdo::Error::Failed("Daemon D-Bus connection not ready".into()))?;
+        let res = dispatch_sms_reply(
+            conn,
+            &self.node,
+            &self.sms_state,
+            self.notifier.get(),
+            device_id,
+            thread_key,
+            reply_key,
+            addresses,
+            body,
+        )
+        .await
+        .map_err(fdo::Error::Failed)?;
+        serde_json::to_string(&res).map_err(to_fdo_err)
+    }
+
+    async fn open_sms_chat(
+        &self,
+        device_id: String,
+        thread_key: String,
+        activation_token: String,
+    ) -> fdo::Result<()> {
+        let tok = if activation_token.trim().is_empty() {
+            None
+        } else {
+            Some(activation_token.as_str())
+        };
+        if thread_key.trim().is_empty() {
+            spawn_armada_ui(&["--sms", &device_id], tok);
+        } else {
+            spawn_armada_ui(&["--open-sms", &device_id, &thread_key], tok);
+        }
+        Ok(())
+    }
+
+    async fn dismiss_sms_notification(
+        &self,
+        device_id: String,
+        notification_key: String,
+        thread_key: String,
+    ) -> fdo::Result<()> {
+        if let Some(n) = self.notifier.get() {
+            n.close_sms_notification(&notification_key).await;
+        }
+        let tk = if thread_key.trim().is_empty() {
+            None
+        } else {
+            Some(thread_key)
+        };
+        let _ = self
+            .node
+            .send_sms_notification_dismissed(
+                &device_id,
+                SmsNotificationDismissedPayload {
+                    notification_key,
+                    thread_key: tk,
+                },
+            )
+            .await;
+        Ok(())
+    }
+
     #[zbus(signal)]
     pub async fn devices_changed(
         emitter: &SignalEmitter<'_>,
@@ -255,6 +405,28 @@ impl DaemonDbus {
     ) -> zbus::Result<()>;
 
     #[zbus(signal)]
+    pub async fn sms_conversations_changed(
+        emitter: &SignalEmitter<'_>,
+        device_id: &str,
+        conversations_json: &str,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    pub async fn sms_messages_changed(
+        emitter: &SignalEmitter<'_>,
+        device_id: &str,
+        thread_key: &str,
+        messages_json: &str,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    pub async fn sms_capabilities_changed(
+        emitter: &SignalEmitter<'_>,
+        device_id: &str,
+        capabilities_json: &str,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
     pub async fn settings_changed(
         emitter: &SignalEmitter<'_>,
         settings_json: &str,
@@ -268,11 +440,101 @@ impl DaemonDbus {
     ) -> zbus::Result<()>;
 }
 
+#[allow(clippy::too_many_arguments)]
+pub async fn dispatch_sms_reply(
+    conn: &Connection,
+    node: &Arc<ArmadaNode>,
+    sms_state: &Arc<SmsDaemonState>,
+    notifier: Option<&Notifier>,
+    device_id: String,
+    thread_key: String,
+    reply_key: String,
+    addresses: Vec<String>,
+    body: String,
+) -> Result<SmsReplyResultPayload, String> {
+    validate_sms_reply_text(&body).map_err(|e| e.to_string())?;
+    let conv_opt = sms_state.get_conversation(&device_id, &thread_key).await;
+    let resolved_reply_key = if !reply_key.trim().is_empty() {
+        Some(reply_key)
+    } else {
+        conv_opt.as_ref().and_then(|c| c.reply_key.clone())
+    };
+    let resolved_addresses = if !addresses.is_empty() {
+        addresses
+    } else {
+        conv_opt
+            .as_ref()
+            .map(|c| c.addresses.clone())
+            .unwrap_or_default()
+    };
+
+    let request_id = Uuid::new_v4().to_string();
+    let rx = sms_state.register_pending_reply(&request_id).await;
+
+    let payload = SmsReplyPayload {
+        request_id: request_id.clone(),
+        thread_key: thread_key.clone(),
+        reply_key: resolved_reply_key,
+        addresses: resolved_addresses,
+        body,
+    };
+
+    if let Err(e) = node.send_sms_reply(&device_id, payload).await {
+        sms_state.drop_pending_reply(&request_id).await;
+        return Err(e.to_string());
+    }
+
+    match tokio::time::timeout(Duration::from_secs(10), rx).await {
+        Ok(Ok(res)) => {
+            if res.ok {
+                if let Some(n) = notifier {
+                    n.close_sms_thread(&device_id, &thread_key).await;
+                }
+                emit_sms_thread_and_convs(conn, sms_state, &device_id, &thread_key).await;
+            }
+            Ok(res)
+        }
+        Ok(Err(_)) => {
+            sms_state.drop_pending_reply(&request_id).await;
+            Err("Reply channel closed before phone responded".into())
+        }
+        Err(_) => {
+            sms_state.drop_pending_reply(&request_id).await;
+            Err("Timed out waiting for phone to confirm reply".into())
+        }
+    }
+}
+
+async fn emit_sms_thread_and_convs(
+    conn: &Connection,
+    sms_state: &Arc<SmsDaemonState>,
+    device_id: &str,
+    thread_key: &str,
+) {
+    let Ok(iface_ref) = conn
+        .object_server()
+        .interface::<_, DaemonDbus>(DBUS_OBJECT_PATH)
+        .await
+    else {
+        return;
+    };
+    let emitter = iface_ref.signal_emitter();
+    let msgs = sms_state.list_messages(device_id, thread_key).await;
+    if let Ok(json_str) = serde_json::to_string(&msgs) {
+        let _ = DaemonDbus::sms_messages_changed(emitter, device_id, thread_key, &json_str).await;
+    }
+    let convs = sms_state.list_conversations(device_id).await;
+    if let Ok(json_str) = serde_json::to_string(&convs) {
+        let _ = DaemonDbus::sms_conversations_changed(emitter, device_id, &json_str).await;
+    }
+}
+
 pub fn spawn_dbus_event_bridge(
     conn: Connection,
     node: Arc<ArmadaNode>,
     notifier: Option<Notifier>,
     settings: Arc<SettingsStore>,
+    sms_state: Arc<SmsDaemonState>,
 ) {
     let mut rx = node.subscribe();
     tokio::spawn(async move {
@@ -430,6 +692,108 @@ pub fn spawn_dbus_event_bridge(
                         .await;
                     }
                 }
+                ArmadaEvent::SmsNotificationReceived {
+                    device_id,
+                    notification,
+                } => {
+                    let thread_key = notification.thread_key.clone();
+                    let (_, avatar_path, should_notify) = sms_state
+                        .record_notification(&device_id, notification.clone())
+                        .await;
+
+                    let convs = sms_state.list_conversations(&device_id).await;
+                    if let Ok(json_str) = serde_json::to_string(&convs) {
+                        let _ = DaemonDbus::sms_conversations_changed(emitter, &device_id, &json_str).await;
+                    }
+                    let msgs = sms_state.list_messages(&device_id, &thread_key).await;
+                    if let Ok(json_str) = serde_json::to_string(&msgs) {
+                        let _ = DaemonDbus::sms_messages_changed(
+                            emitter,
+                            &device_id,
+                            &thread_key,
+                            &json_str,
+                        )
+                        .await;
+                    }
+
+                    if should_notify && settings.get().notify_sms_received {
+                        if let Some(n) = notifier.as_ref() {
+                            n.sms_received(&device_id, &notification, avatar_path.as_deref())
+                                .await;
+                        }
+                    }
+                }
+                ArmadaEvent::SmsNotificationDismissed {
+                    dismissed, ..
+                } => {
+                    if let Some(n) = notifier.as_ref() {
+                        n.close_sms_notification(&dismissed.notification_key).await;
+                    }
+                }
+                ArmadaEvent::SmsReplyResult { device_id, result } => {
+                    let thread_key = result.thread_key.clone();
+                    let (msgs_up, convs_up) = sms_state
+                        .complete_pending_reply(&device_id, result)
+                        .await;
+                    if msgs_up {
+                        let msgs = sms_state.list_messages(&device_id, &thread_key).await;
+                        if let Ok(json_str) = serde_json::to_string(&msgs) {
+                            let _ = DaemonDbus::sms_messages_changed(
+                                emitter,
+                                &device_id,
+                                &thread_key,
+                                &json_str,
+                            )
+                            .await;
+                        }
+                    }
+                    if convs_up {
+                        let convs = sms_state.list_conversations(&device_id).await;
+                        if let Ok(json_str) = serde_json::to_string(&convs) {
+                            let _ = DaemonDbus::sms_conversations_changed(
+                                emitter,
+                                &device_id,
+                                &json_str,
+                            )
+                            .await;
+                        }
+                    }
+                }
+                ArmadaEvent::SmsConversationsReceived {
+                    device_id,
+                    response,
+                } => {
+                    let (convs, caps) = sms_state
+                        .apply_conversations_response(&device_id, response)
+                        .await;
+                    if let Ok(json_str) = serde_json::to_string(&convs) {
+                        let _ = DaemonDbus::sms_conversations_changed(emitter, &device_id, &json_str)
+                            .await;
+                    }
+                    if let Ok(caps_str) = serde_json::to_string(&caps) {
+                        let _ = DaemonDbus::sms_capabilities_changed(emitter, &device_id, &caps_str)
+                            .await;
+                    }
+                }
+                ArmadaEvent::SmsMessagesReceived {
+                    device_id,
+                    response,
+                } => {
+                    let thread_key = response.thread_key.clone();
+                    let msgs = sms_state.apply_messages_response(&device_id, response).await;
+                    if let Ok(json_str) = serde_json::to_string(&msgs) {
+                        let _ = DaemonDbus::sms_messages_changed(
+                            emitter,
+                            &device_id,
+                            &thread_key,
+                            &json_str,
+                        )
+                        .await;
+                    }
+                }
+                ArmadaEvent::SmsReplyRequested { .. }
+                | ArmadaEvent::SmsConversationsRequested { .. }
+                | ArmadaEvent::SmsMessagesRequested { .. } => {}
                 ArmadaEvent::SecurityError { code, message, .. } => {
                     let _ = DaemonDbus::notification(
                         emitter,

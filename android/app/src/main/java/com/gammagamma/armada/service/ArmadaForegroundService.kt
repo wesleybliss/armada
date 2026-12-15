@@ -10,11 +10,14 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.database.ContentObserver
 import android.net.Uri
 import android.os.Binder
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
@@ -43,6 +46,14 @@ import com.gammagamma.armada.platform.NsdMdnsProvider
 import com.gammagamma.armada.protocol.ConnectionState
 import com.gammagamma.armada.protocol.DeviceType
 import com.gammagamma.armada.protocol.HostPort
+import com.gammagamma.armada.protocol.SmsConversationsResponsePayload
+import com.gammagamma.armada.protocol.SmsMessagesResponsePayload
+import com.gammagamma.armada.sms.ArmadaNotificationListenerService
+import com.gammagamma.armada.sms.SmsAvatarHelper
+import com.gammagamma.armada.sms.SmsBridgeEvent
+import com.gammagamma.armada.sms.SmsContentRepository
+import com.gammagamma.armada.sms.SmsNotificationBridge
+import com.gammagamma.armada.sms.SmsReplyDispatcher
 import com.gammagamma.armada.store.EPHEMERAL_MAX_MESSAGES
 import com.gammagamma.armada.store.InMemoryMessageStore
 import com.gammagamma.armada.store.MessageStorageMode
@@ -51,8 +62,10 @@ import com.gammagamma.armada.transfer.FileOutputSink
 import com.gammagamma.armada.transfer.OutputFileSession
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -73,6 +86,12 @@ class ArmadaForegroundService : Service(), ArmadaController {
     private lateinit var networkMonitor: AndroidNetworkMonitor
     private lateinit var nm: NotificationManager
     private lateinit var settingsRepo: SettingsRepository
+    private lateinit var smsRepo: SmsContentRepository
+    private lateinit var smsDispatcher: SmsReplyDispatcher
+    private var smsObserver: ContentObserver? = null
+    private var smsObserverDebounceJob: Job? = null
+    @Volatile
+    private var activeSmsWatchedThread: Pair<String, String>? = null
     private var messageDb: ArmadaMessageDatabase? = null
 
     private val _uiState = MutableStateFlow(ArmadaUiState())
@@ -112,6 +131,8 @@ class ArmadaForegroundService : Service(), ArmadaController {
         val deviceName = defaultAndroidDeviceName()
         settingsRepo = SettingsRepository(applicationContext, deviceName)
         latestSettings = AndroidSettings(deviceName = deviceName)
+        smsRepo = SmsContentRepository(applicationContext, SmsAvatarHelper(applicationContext))
+        smsDispatcher = SmsReplyDispatcher(applicationContext, smsRepo)
         manager = ArmadaManager(
             config = ArmadaConfig(
                 deviceName = deviceName,
@@ -178,6 +199,50 @@ class ArmadaForegroundService : Service(), ArmadaController {
                 handleManagerEvent(evt)
             }
         }
+
+        scope.launch {
+            SmsNotificationBridge.events.collect { evt ->
+                if (!managerStarted || !latestSettings.mirrorSmsNotifications) return@collect
+                when (evt) {
+                    is SmsBridgeEvent.Posted -> manager.broadcastSmsNotification(evt.payload)
+                    is SmsBridgeEvent.Dismissed -> manager.broadcastSmsNotificationDismissed(evt.payload)
+                }
+            }
+        }
+
+        registerSmsContentObserverIfPermitted()
+    }
+
+    private fun registerSmsContentObserverIfPermitted() {
+        if (smsObserver != null || !smsRepo.hasReadSms()) return
+        val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) {
+                if (!managerStarted || !latestSettings.mirrorSmsNotifications) return
+                smsObserverDebounceJob?.cancel()
+                smsObserverDebounceJob = scope.launch {
+                    delay(450L)
+                    val watched = activeSmsWatchedThread ?: return@launch
+                    val (peerId, threadKey) = watched
+                    if (peerId !in manager.authenticatedPeerIds()) return@launch
+                    runCatching {
+                        val (msgs, hasMore) = smsRepo.loadThreadMessages(threadKey, limit = 50, beforeTsMs = null)
+                        manager.sendSmsMessagesResponse(
+                            peerId,
+                            SmsMessagesResponsePayload(
+                                requestId = "observer-${System.currentTimeMillis()}",
+                                threadKey = threadKey,
+                                messages = msgs,
+                                hasMore = hasMore,
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+        runCatching {
+            contentResolver.registerContentObserver(Uri.parse("content://mms-sms/"), true, observer)
+            smsObserver = observer
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -201,6 +266,8 @@ class ArmadaForegroundService : Service(), ArmadaController {
     }
 
     override fun onDestroy() {
+        smsObserver?.let { obs -> runCatching { contentResolver.unregisterContentObserver(obs) } }
+        smsObserver = null
         networkMonitor.stop()
         scope.launch {
             if (managerStarted) {
@@ -350,6 +417,14 @@ class ArmadaForegroundService : Service(), ArmadaController {
         }
     }
 
+    override fun setMirrorSmsNotifications(enabled: Boolean) {
+        scope.launch {
+            runCatching {
+                settingsRepo.update { it.copy(mirrorSmsNotifications = enabled) }
+            }.onFailure { setError(it.message ?: "Failed to update settings") }
+        }
+    }
+
     override fun setDownloadLocation(location: DownloadLocation) {
         scope.launch {
             runCatching {
@@ -449,6 +524,47 @@ class ArmadaForegroundService : Service(), ArmadaController {
             is ArmadaEvent.MessageReceived -> {
                 if (!uiVisible && latestSettings.notifyMessages) {
                     showMessageNotification(evt)
+                }
+            }
+            is ArmadaEvent.SmsNotificationDismissed -> {
+                ArmadaNotificationListenerService.cancelPhoneNotification(evt.dismissed.notificationKey)
+            }
+            is ArmadaEvent.SmsReplyRequested -> {
+                scope.launch {
+                    val result = smsDispatcher.dispatchReply(evt.request)
+                    runCatching { manager.sendSmsReplyResult(evt.deviceId, result) }
+                }
+            }
+            is ArmadaEvent.SmsConversationsRequested -> {
+                registerSmsContentObserverIfPermitted()
+                scope.launch {
+                    val convs = smsRepo.loadConversations(evt.request.limit.coerceIn(1, 200))
+                    val resp = SmsConversationsResponsePayload(
+                        requestId = evt.request.requestId,
+                        conversations = convs,
+                        hasSmsHistoryPermission = smsRepo.hasReadSms(),
+                        hasSendSmsPermission = smsRepo.hasSendSms(),
+                        hasNotificationAccess = smsRepo.hasNotificationAccess(),
+                    )
+                    runCatching { manager.sendSmsConversationsResponse(evt.deviceId, resp) }
+                }
+            }
+            is ArmadaEvent.SmsMessagesRequested -> {
+                registerSmsContentObserverIfPermitted()
+                activeSmsWatchedThread = evt.deviceId to evt.request.threadKey
+                scope.launch {
+                    val (msgs, hasMore) = smsRepo.loadThreadMessages(
+                        threadKey = evt.request.threadKey,
+                        limit = evt.request.limit.coerceIn(1, 200),
+                        beforeTsMs = evt.request.beforeTsMs,
+                    )
+                    val resp = SmsMessagesResponsePayload(
+                        requestId = evt.request.requestId,
+                        threadKey = evt.request.threadKey,
+                        messages = msgs,
+                        hasMore = hasMore,
+                    )
+                    runCatching { manager.sendSmsMessagesResponse(evt.deviceId, resp) }
                 }
             }
             is ArmadaEvent.SecurityError -> {
