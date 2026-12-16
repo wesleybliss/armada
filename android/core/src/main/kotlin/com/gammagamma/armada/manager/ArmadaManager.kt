@@ -50,6 +50,16 @@ import com.gammagamma.armada.store.InMemoryMessageStore
 import com.gammagamma.armada.store.MessageStore
 import com.gammagamma.armada.store.PairedDeviceRecord
 import com.gammagamma.armada.store.PairedDeviceStore
+import com.gammagamma.armada.tailscale.ConnectionTransport
+import com.gammagamma.armada.tailscale.NoopTailscaleProvider
+import com.gammagamma.armada.tailscale.TailscaleProvider
+import com.gammagamma.armada.tailscale.TailscaleSnapshot
+import com.gammagamma.armada.tailscale.TailscaleStatus
+import com.gammagamma.armada.tailscale.isTailscaleHost
+import com.gammagamma.armada.tailscale.parseNumericIp
+import com.gammagamma.armada.tailscale.isTailscaleIp
+import com.gammagamma.armada.tailscale.resolveConnectTarget
+import com.gammagamma.armada.tailscale.sortCandidateAddresses
 import com.gammagamma.armada.transfer.DataStreamIo
 import com.gammagamma.armada.transfer.FileInputSource
 import com.gammagamma.armada.transfer.FileOutputSink
@@ -108,8 +118,12 @@ data class ArmadaConfig(
     val baseBackoffMs: Long = 1_000L,
     val maxBackoffMs: Long = 30_000L,
     val transferIdleTimeoutMs: Long = 20_000L,
-    val discoveryStaleTimeoutMs: Long = 65_000L,
+    val discoveryStaleTimeoutMs: Long = 75_000L,
     val mdnsLostGraceMs: Long = 5_000L,
+    val enableTailscale: Boolean = true,
+    val tailscaleProbeIntervalMs: Long = 30_000L,
+    val tailscalePollIntervalMs: Long = 30_000L,
+    val lanUpgradeCooldownMs: Long = 15_000L,
 )
 
 @Serializable
@@ -121,6 +135,7 @@ data class LocalInfo(
     @SerialName("udp_port") val udpPort: Int?,
     @SerialName("cert_fingerprint") val certFingerprint: String,
     @SerialName("spki_fingerprint") val spkiFingerprint: String,
+    @SerialName("tailscale") val tailscale: TailscaleStatus = TailscaleStatus(),
 )
 
 @Serializable
@@ -145,6 +160,9 @@ data class PeerSnapshot(
     @SerialName("cert_fingerprint") val certFingerprint: String?,
     val battery: BatteryState?,
     @SerialName("pending_pairing") val pendingPairing: PendingPairInfo?,
+    @SerialName("tailscale_address") val tailscaleAddress: HostPort? = null,
+    @SerialName("active_address") val activeAddress: HostPort? = null,
+    @SerialName("active_transport") val activeTransport: ConnectionTransport? = null,
 )
 
 @Serializable
@@ -245,12 +263,14 @@ sealed interface ArmadaEvent {
         val code: String,
         val message: String,
     ) : ArmadaEvent
+    data class TailscaleStatusChanged(val status: TailscaleStatus) : ArmadaEvent
 }
 
 private class ActiveConnHandle(
     val connId: Long,
     val isOutbound: Boolean,
     val remoteListenAddr: HostPort,
+    val transport: ConnectionTransport,
     val tlsPeerFp: String,
     val socket: SSLSocket,
     val outboundChannel: Channel<ControlMessage>,
@@ -273,6 +293,7 @@ private class PeerRuntime(
     var deviceType: DeviceType,
     var state: ConnectionState = ConnectionState.DISCONNECTED,
     val discoveredAddrs: MutableList<HostPort> = mutableListOf(),
+    var tailscaleAddress: HostPort? = null,
     var certFingerprint: String? = null,
     var battery: BatteryState? = null,
     var pendingPairing: PendingPairInfo? = null,
@@ -283,12 +304,26 @@ private class PeerRuntime(
     var lastMdnsSeenMs: Long = 0L,
     var lastMdnsLostMs: Long = 0L,
     var lastUdpSeenMs: Long = 0L,
+    var lastTailscaleSeenMs: Long = 0L,
     var lastDiscoverySeenMs: Long = 0L,
+    var lastLanUpgradeMs: Long = 0L,
 ) {
     fun pushDiscoveredAddr(addr: HostPort) {
         discoveredAddrs.removeAll { it == addr }
-        discoveredAddrs.add(0, addr)
-        while (discoveredAddrs.size > 5) discoveredAddrs.removeAt(discoveredAddrs.size - 1)
+        val lan = discoveredAddrs.filter { !isTailscaleHost(it.host) }.toMutableList()
+        val ts = discoveredAddrs.filter { isTailscaleHost(it.host) }.toMutableList()
+        if (isTailscaleHost(addr.host)) {
+            tailscaleAddress = addr
+            ts.add(0, addr)
+        } else {
+            lan.add(0, addr)
+        }
+        if (ts.isNotEmpty() && lan.size > 4) {
+            while (lan.size > 4) lan.removeAt(lan.size - 1)
+        }
+        val merged = (lan + ts).take(5)
+        discoveredAddrs.clear()
+        discoveredAddrs.addAll(merged)
     }
 
     fun recordDiscovery(source: DiscoverySource, nowMs: Long) {
@@ -302,6 +337,9 @@ private class PeerRuntime(
             DiscoverySource.UDP -> {
                 lastUdpSeenMs = nowMs
             }
+            DiscoverySource.TAILSCALE -> {
+                lastTailscaleSeenMs = nowMs
+            }
         }
     }
 
@@ -314,6 +352,7 @@ private class PeerRuntime(
         val effectiveGraceMs = min(mdnsLostGraceMs, staleTimeoutMs)
         if (mdnsActive) return true
         if (lastUdpSeenMs > 0L && (nowMs - lastUdpSeenMs) < staleTimeoutMs) return true
+        if (lastTailscaleSeenMs > 0L && (nowMs - lastTailscaleSeenMs) < staleTimeoutMs) return true
         if (lastMdnsLostMs > 0L && effectiveGraceMs > 0L && (nowMs - lastMdnsLostMs) < effectiveGraceMs) {
             return true
         }
@@ -321,8 +360,10 @@ private class PeerRuntime(
     }
 
     fun primaryDiscoverySource(): DiscoverySource =
-        if (mdnsActive || (lastMdnsSeenMs > 0L && lastMdnsSeenMs >= lastUdpSeenMs)) {
+        if (mdnsActive || (lastMdnsSeenMs > 0L && lastMdnsSeenMs >= lastUdpSeenMs && lastMdnsSeenMs >= lastTailscaleSeenMs)) {
             DiscoverySource.MDNS
+        } else if (lastTailscaleSeenMs > lastUdpSeenMs) {
+            DiscoverySource.TAILSCALE
         } else {
             DiscoverySource.UDP
         }
@@ -336,6 +377,7 @@ class ArmadaManager(
     private val mdnsProvider: MdnsDiscoveryProvider = NoopMdnsProvider,
     private val batteryProvider: BatteryProvider = StaticBatteryProvider(),
     messageStore: MessageStore = InMemoryMessageStore(),
+    private val tailscaleProvider: TailscaleProvider = NoopTailscaleProvider,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var identity: DeviceIdentity
@@ -355,6 +397,18 @@ class ArmadaManager(
 
     @Volatile
     private var currentDeviceName: String = config.deviceName
+
+    @Volatile
+    private var enableTailscale: Boolean = config.enableTailscale
+
+    @Volatile
+    private var currentTailscaleSnapshot: TailscaleSnapshot = TailscaleSnapshot()
+
+    @Volatile
+    private var currentTailscaleTargets: List<HostPort> = emptyList()
+
+    private val tailscaleRefreshChannel = Channel<Unit>(Channel.CONFLATED)
+    private val tailscaleRefreshMutex = Mutex()
 
     private val messagesMutex = Mutex()
     private var currentMessageStore: MessageStore = messageStore
@@ -382,10 +436,22 @@ class ArmadaManager(
                     deviceName = rec.deviceName,
                     deviceType = rec.deviceType,
                     state = ConnectionState.RECONNECTING,
+                    tailscaleAddress = rec.tailscaleAddress,
                     certFingerprint = rec.certFingerprint,
                 )
             }
         }
+
+        tailscaleProvider.start {
+            tailscaleRefreshChannel.trySend(Unit)
+        }
+        val initialTsSnap = if (enableTailscale) {
+            runCatching { tailscaleProvider.query() }.getOrDefault(TailscaleSnapshot())
+        } else {
+            TailscaleSnapshot()
+        }
+        currentTailscaleSnapshot = initialTsSnap
+        currentTailscaleTargets = computeTailscaleUdpTargets(initialTsSnap, initialPaired)
 
         if (config.enableUdp) {
             val engine = UdpDiscoveryEngine(
@@ -397,6 +463,8 @@ class ArmadaManager(
                 fpPrefix = identity.fpPrefix(),
                 broadcastIntervalMs = config.udpBroadcastIntervalMs,
                 unicastTargets = config.udpUnicastTargets,
+                tailscaleProbeIntervalMs = minOf(config.tailscaleProbeIntervalMs, config.tailscalePollIntervalMs),
+                tailscaleTargetsProvider = { currentTailscaleTargets },
             ) { evt ->
                 scope.launch { handleDiscoveryEvent(evt) }
             }
@@ -455,6 +523,18 @@ class ArmadaManager(
             }
         }
 
+        // Tailscale status & peer target monitor
+        val tsPollMs = maxOf(200L, config.tailscalePollIntervalMs)
+        scope.launch(Dispatchers.IO) {
+            while (isActive && !stopped.get()) {
+                val res = kotlinx.coroutines.withTimeoutOrNull(tsPollMs) {
+                    tailscaleRefreshChannel.receiveCatching()
+                }
+                if (res?.isClosed == true || !isActive || stopped.get()) break
+                refreshTailscaleState()
+            }
+        }
+
         refreshSnapshot()
 
         for (rec in initialPaired) {
@@ -470,7 +550,119 @@ class ArmadaManager(
         udpPort = actualUdpPort,
         certFingerprint = identity.certFingerprint,
         spkiFingerprint = identity.spkiFingerprint,
+        tailscale = tailscaleStatus(),
     )
+
+    fun tailscaleStatus(): TailscaleStatus = currentTailscaleSnapshot.toStatus(enableTailscale)
+
+    suspend fun setTailscaleEnabled(enabled: Boolean) {
+        if (enableTailscale == enabled) return
+        enableTailscale = enabled
+        if (!started.get()) return
+        if (!enabled) {
+            currentTailscaleTargets = emptyList()
+            currentTailscaleSnapshot = TailscaleSnapshot()
+            val toClose = peersMutex.withLock {
+                peers.values.mapNotNull { p ->
+                    p.activeConn?.takeIf { !it.closed.get() && it.transport == ConnectionTransport.TAILSCALE }
+                }
+            }
+            for (conn in toClose) {
+                conn.closeNow()
+            }
+            val status = TailscaleStatus(enabled = false)
+            emit(ArmadaEvent.TailscaleStatusChanged(status))
+            refreshSnapshot()
+        } else {
+            emit(ArmadaEvent.TailscaleStatusChanged(tailscaleStatus()))
+            refreshSnapshot()
+            refreshTailscaleState()
+        }
+    }
+
+    private fun computeTailscaleUdpTargets(
+        snap: TailscaleSnapshot,
+        paired: List<PairedDeviceRecord>,
+    ): List<HostPort> {
+        if (!enableTailscale) return emptyList()
+        val targets = snap.effectiveProbeTargets(ProtocolConstants.DEFAULT_UDP_PORT).toMutableList()
+        if (snap.available && config.udpPort != 0) {
+            for (rec in paired) {
+                val tsAddr = rec.tailscaleAddress ?: continue
+                if (isTailscaleHost(tsAddr.host)) {
+                    val probe = HostPort(tsAddr.host, ProtocolConstants.DEFAULT_UDP_PORT)
+                    if (!targets.contains(probe)) {
+                        targets.add(probe)
+                    }
+                }
+            }
+        }
+        return targets
+    }
+
+    private suspend fun refreshTailscaleState() {
+        tailscaleRefreshMutex.withLock {
+            if (!enableTailscale) {
+                val prevAvailable = currentTailscaleSnapshot.available
+                if (prevAvailable || currentTailscaleTargets.isNotEmpty()) {
+                    currentTailscaleTargets = emptyList()
+                    currentTailscaleSnapshot = TailscaleSnapshot()
+                    emit(ArmadaEvent.TailscaleStatusChanged(TailscaleStatus(enabled = false)))
+                    refreshSnapshot()
+                }
+                return@withLock
+            }
+
+            val newSnap = runCatching { tailscaleProvider.query() }.getOrDefault(TailscaleSnapshot())
+            val prevSnap = currentTailscaleSnapshot
+            val prevStatus = prevSnap.toStatus(true)
+            val newStatus = newSnap.toStatus(true)
+
+            val paired = pairedStore.list()
+            val targets = computeTailscaleUdpTargets(newSnap, paired)
+            val prevTargets = computeTailscaleUdpTargets(prevSnap, paired)
+
+            currentTailscaleSnapshot = newSnap
+            currentTailscaleTargets = targets
+
+            if (newStatus != prevStatus) {
+                emit(ArmadaEvent.TailscaleStatusChanged(newStatus))
+                refreshSnapshot()
+            }
+
+            val newlyAvailable = newSnap.available && !prevSnap.available
+            val ipChanged = newSnap.selfIp != prevSnap.selfIp && newSnap.available
+            val targetsChanged = targets != prevTargets && targets.isNotEmpty()
+            if (newlyAvailable || ipChanged || targetsChanged) {
+                udpEngine?.triggerTailscaleProbe()
+                val toWake = peersMutex.withLock {
+                    peers.values.mapNotNull { peer ->
+                        if (pairedStore.isPaired(peer.deviceId) &&
+                            !peer.keyMismatchBlocked &&
+                            peer.state != ConnectionState.CONNECTED_AUTHENTICATED
+                        ) {
+                            peer.reconnectWake.trySend(Unit)
+                            peer.deviceId
+                        } else {
+                            null
+                        }
+                    }
+                }
+                for (id in toWake) {
+                    spawnReconnectLoop(id)
+                }
+            }
+        }
+    }
+
+    suspend fun resolveAddress(raw: String): HostPort =
+        resolveConnectTarget(raw, ProtocolConstants.DEFAULT_TCP_PORT, currentTailscaleSnapshot.magicDnsSuffix)
+
+    suspend fun connectByAddressString(raw: String): String =
+        connectByAddress(resolveAddress(raw))
+
+    suspend fun requestPairByAddressString(raw: String): Pair<String, String> =
+        requestPairByAddress(resolveAddress(raw))
 
     suspend fun setDeviceName(name: String) {
         val trimmed = name.trim()
@@ -484,6 +676,7 @@ class ArmadaManager(
         return peersMutex.withLock {
             peers.values.map { p ->
                 val rec = pairedMap[p.deviceId]
+                val active = p.activeConn?.takeIf { !it.closed.get() }
                 PeerSnapshot(
                     deviceId = p.deviceId,
                     deviceName = p.deviceName,
@@ -495,6 +688,9 @@ class ArmadaManager(
                     certFingerprint = p.certFingerprint,
                     battery = p.battery,
                     pendingPairing = p.pendingPairing,
+                    tailscaleAddress = p.tailscaleAddress ?: rec?.tailscaleAddress,
+                    activeAddress = active?.remoteListenAddr,
+                    activeTransport = active?.transport,
                 )
             }.sortedWith(compareBy<PeerSnapshot> { it.deviceName }.thenBy { it.deviceId })
         }
@@ -528,6 +724,7 @@ class ArmadaManager(
     }
 
     fun triggerDiscovery() {
+        tailscaleRefreshChannel.trySend(Unit)
         udpEngine?.triggerProbe()
         if (mdnsProvider !is NoopMdnsProvider) {
             scope.launch {
@@ -563,11 +760,19 @@ class ArmadaManager(
     suspend fun connectByAddress(addr: HostPort): String = connectOutboundAndHello(addr)
 
     suspend fun connectPeer(deviceId: String) {
-        val candidates = linkedSetOf<HostPort>()
-        pairedStore.get(deviceId)?.knownAddresses?.let { candidates.addAll(it) }
-        peersMutex.withLock {
-            peers[deviceId]?.discoveredAddrs?.let { candidates.addAll(it) }
+        val rec = pairedStore.get(deviceId)
+        val known = rec?.knownAddresses ?: emptyList()
+        val storedTs = rec?.tailscaleAddress
+        val (discovered, runtimeTs) = peersMutex.withLock {
+            val p = peers[deviceId]
+            (p?.discoveredAddrs?.toList() ?: emptyList()) to p?.tailscaleAddress
         }
+        val candidates = sortCandidateAddresses(
+            discovered = discovered,
+            known = known,
+            tailscaleAddr = runtimeTs ?: storedTs,
+            allowTailscale = enableTailscale,
+        )
         if (candidates.isEmpty()) {
             throw IOException("no known or discovered addresses for $deviceId")
         }
@@ -640,7 +845,7 @@ class ArmadaManager(
     }
 
     private suspend fun respondPair(deviceId: String, accepted: Boolean, reason: String?) {
-        val (outbound, listenAddr, remoteFp, devName, devType) = peersMutex.withLock {
+        val (outbound, listenAddr, remoteFp, devName, devType, tsAddr) = peersMutex.withLock {
             val p = peers[deviceId] ?: throw IOException("device not found: $deviceId")
             val pending = p.pendingPairing ?: throw IllegalStateException("no pending pair request for $deviceId")
             p.pendingPairing = null
@@ -648,7 +853,7 @@ class ArmadaManager(
             if (accepted) {
                 p.state = ConnectionState.CONNECTED_AUTHENTICATED
             }
-            Tuple5(c.outboundChannel, c.remoteListenAddr, pending.certFingerprint, p.deviceName, p.deviceType)
+            Tuple6(c.outboundChannel, c.remoteListenAddr, pending.certFingerprint, p.deviceName, p.deviceType, p.tailscaleAddress)
         }
 
         if (accepted) {
@@ -662,6 +867,7 @@ class ArmadaManager(
                     knownAddresses = listOf(listenAddr),
                     pairedAtMs = now,
                     lastSeenMs = now,
+                    tailscaleAddress = tsAddr ?: listenAddr.takeIf { isTailscaleHost(it.host) },
                 ),
             )
         }
@@ -921,6 +1127,8 @@ class ArmadaManager(
     suspend fun shutdown() {
         if (!stopped.compareAndSet(false, true)) return
         udpEngine?.stop()
+        tailscaleRefreshChannel.close()
+        runCatching { tailscaleProvider.stop() }
         runCatching { mdnsProvider.stop() }
         batteryProvider.stop()
         runCatching { serverSocket?.close() }
@@ -1018,8 +1226,16 @@ class ArmadaManager(
             is DiscoveryEvent.Found -> {
                 val dev = evt.device
                 if (dev.deviceId == identity.deviceId) return
+                val isTsDiscovery = dev.source == DiscoverySource.TAILSCALE || isTailscaleHost(dev.addr.host)
+                if (isTsDiscovery && !enableTailscale) return
                 val isPaired = pairedStore.isPaired(dev.deviceId)
+                val hasActiveXfer = if (isPaired && !isTsDiscovery) {
+                    transfers.hasActiveForPeer(dev.deviceId)
+                } else {
+                    false
+                }
                 val now = System.currentTimeMillis()
+                var lanUpgradeAddr: HostPort? = null
                 val outcome = peersMutex.withLock {
                     val conflictConn = peers.entries
                         .firstOrNull { (otherId, other) ->
@@ -1047,9 +1263,18 @@ class ArmadaManager(
                     val evicted = supersedeEndpointLocked(dev.deviceId, dev.addr)
                     val blocked = entry.keyMismatchBlocked
                     var wakeReconnect = false
-                    if (isPaired && !blocked && entry.state != ConnectionState.CONNECTED_AUTHENTICATED) {
-                        wakeReconnect = true
-                        entry.reconnectWake.trySend(Unit)
+                    if (isPaired && !blocked) {
+                        if (entry.state != ConnectionState.CONNECTED_AUTHENTICATED) {
+                            wakeReconnect = true
+                            entry.reconnectWake.trySend(Unit)
+                        } else if (!isTsDiscovery &&
+                            !hasActiveXfer &&
+                            entry.activeConn?.let { !it.closed.get() && it.transport == ConnectionTransport.TAILSCALE } == true &&
+                            (now - entry.lastLanUpgradeMs) >= config.lanUpgradeCooldownMs
+                        ) {
+                            entry.lastLanUpgradeMs = now
+                            lanUpgradeAddr = dev.addr
+                        }
                     }
                     Triple(wakeReconnect, blocked, evicted)
                 } ?: return
@@ -1065,6 +1290,12 @@ class ArmadaManager(
                 refreshSnapshot()
                 if (wakeReconnect && !blocked) {
                     spawnReconnectLoop(dev.deviceId)
+                }
+                val upgradeTarget = lanUpgradeAddr
+                if (upgradeTarget != null) {
+                    scope.launch(Dispatchers.IO) {
+                        runCatching { connectOutboundAndHello(upgradeTarget) }
+                    }
                 }
             }
             is DiscoveryEvent.Lost -> {
@@ -1178,6 +1409,7 @@ class ArmadaManager(
         var connHandle: ActiveConnHandle? = null
 
         try {
+            val localTsIp = if (enableTailscale) currentTailscaleSnapshot.selfIp else null
             val hello = ControlMessage.Hello(
                 HelloPayload(
                     deviceId = identity.deviceId,
@@ -1186,6 +1418,7 @@ class ArmadaManager(
                     protocolVersion = ProtocolConstants.PROTOCOL_VERSION,
                     tcpPort = actualTcpPort,
                     certFingerprint = identity.certFingerprint,
+                    tailscaleIp = localTsIp,
                 ),
             )
             FrameCodec.writeControlMessage(out, hello)
@@ -1222,6 +1455,16 @@ class ArmadaManager(
             val rId = remoteHello.deviceId
             peerId = rId
             val remoteListenAddr = HostPort(peerSocketAddr.host, remoteHello.tcpPort)
+            val connTransport = ConnectionTransport.fromHost(peerSocketAddr.host)
+            val helloTsAddr = remoteHello.tailscaleIp
+                ?.trim()
+                ?.let { rawTs -> parseNumericIp(rawTs)?.takeIf { isTailscaleIp(it) }?.hostAddress }
+                ?.let { cleanIp -> HostPort(cleanIp, remoteHello.tcpPort) }
+            val inferredTsAddr = if (isTailscaleHost(remoteListenAddr.host)) {
+                remoteListenAddr
+            } else {
+                helloTsAddr
+            }
 
             val pairedRec = pairedStore.get(rId)
             val isPaired = if (pairedRec != null) {
@@ -1258,6 +1501,7 @@ class ArmadaManager(
                 connId = connId,
                 isOutbound = isOutbound,
                 remoteListenAddr = remoteListenAddr,
+                transport = connTransport,
                 tlsPeerFp = tlsPeerFp,
                 socket = socket,
                 outboundChannel = outboundChan,
@@ -1278,19 +1522,44 @@ class ArmadaManager(
                 entry.certFingerprint = tlsPeerFp
                 entry.keyMismatchBlocked = false
                 entry.pushDiscoveredAddr(remoteListenAddr)
+                if (inferredTsAddr != null) {
+                    entry.tailscaleAddress = inferredTsAddr
+                    if (inferredTsAddr != remoteListenAddr) {
+                        entry.pushDiscoveredAddr(inferredTsAddr)
+                    }
+                }
                 val superseded = supersedeEndpointLocked(rId, remoteListenAddr)
 
                 val existing = entry.activeConn
                 if (existing != null && !existing.closed.get()) {
-                    if (existing.isOutbound != isOutbound) {
-                        val preferOutbound = identity.deviceId < rId
-                        if (isOutbound != preferOutbound) {
-                            keepThisConn = false
-                        } else {
+                    when {
+                        existing.transport == ConnectionTransport.TAILSCALE &&
+                            connTransport == ConnectionTransport.LAN -> {
+                            // LAN always supersedes an active Tailscale connection.
                             existing.closeNow()
                         }
-                    } else {
-                        existing.closeNow()
+                        existing.transport == ConnectionTransport.LAN &&
+                            connTransport == ConnectionTransport.TAILSCALE -> {
+                            if (existing.probeDeadlineMs.get() > 0L) {
+                                existing.closeNow()
+                            } else {
+                                keepThisConn = false
+                                val probeWindow = min(2500L, maxOf(400L, config.heartbeatIntervalMs * 2))
+                                existing.probeDeadlineMs.compareAndSet(0L, System.currentTimeMillis() + probeWindow)
+                                existing.probeTrigger.trySend(Unit)
+                            }
+                        }
+                        existing.isOutbound != isOutbound -> {
+                            val preferOutbound = identity.deviceId < rId
+                            if (isOutbound != preferOutbound) {
+                                keepThisConn = false
+                            } else {
+                                existing.closeNow()
+                            }
+                        }
+                        else -> {
+                            existing.closeNow()
+                        }
                     }
                 }
 
@@ -1303,6 +1572,10 @@ class ArmadaManager(
 
             for ((evId, evSrc) in evicted) {
                 emit(ArmadaEvent.DiscoveryLost(evId, evSrc))
+            }
+
+            if (isPaired && inferredTsAddr != null && (inferredTsAddr != remoteListenAddr || !keepThisConn)) {
+                pairedStore.recordTailscaleAddress(rId, inferredTsAddr)
             }
 
             if (!keepThisConn) {
@@ -1504,11 +1777,11 @@ class ArmadaManager(
             is ControlMessage.PairResponse -> {
                 val resp = msg.payload
                 if (resp.accepted) {
-                    val (devName, devType) = peersMutex.withLock {
+                    val (devName, devType, tsAddr) = peersMutex.withLock {
                         val entry = peers[peerId] ?: return true
                         entry.pendingPairing = null
                         entry.state = ConnectionState.CONNECTED_AUTHENTICATED
-                        entry.deviceName to entry.deviceType
+                        Triple(entry.deviceName, entry.deviceType, entry.tailscaleAddress)
                     }
                     val now = System.currentTimeMillis()
                     pairedStore.upsert(
@@ -1520,6 +1793,7 @@ class ArmadaManager(
                             knownAddresses = listOf(remoteListenAddr),
                             pairedAtMs = now,
                             lastSeenMs = now,
+                            tailscaleAddress = tsAddr ?: remoteListenAddr.takeIf { isTailscaleHost(it.host) },
                         ),
                     )
                     emit(ArmadaEvent.Paired(peerId, devName, devType, tlsPeerFp))
@@ -1849,16 +2123,20 @@ class ArmadaManager(
             try {
                 var attempt = 0
                 while (isActive && !stopped.get() && pairedStore.isPaired(deviceId)) {
+                    val rec = pairedStore.get(deviceId)
                     val (alreadyConn, blocked, wakeChan, candidates) = peersMutex.withLock {
                         val p = peers[deviceId] ?: return@withLock null
-                        val cands = linkedSetOf<HostPort>()
-                        pairedStore.get(deviceId)?.knownAddresses?.let { cands.addAll(it) }
-                        cands.addAll(p.discoveredAddrs)
+                        val cands = sortCandidateAddresses(
+                            discovered = p.discoveredAddrs,
+                            known = rec?.knownAddresses ?: emptyList(),
+                            tailscaleAddr = p.tailscaleAddress ?: rec?.tailscaleAddress,
+                            allowTailscale = enableTailscale,
+                        )
                         Tuple4(
                             p.state == ConnectionState.CONNECTED_AUTHENTICATED,
                             p.keyMismatchBlocked,
                             p.reconnectWake,
-                            cands.toList(),
+                            cands,
                         )
                     } ?: break
 
@@ -1898,3 +2176,11 @@ class ArmadaManager(
 
 private data class Tuple4<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 private data class Tuple5<A, B, C, D, E>(val first: A, val second: B, val third: C, val fourth: D, val fifth: E)
+private data class Tuple6<A, B, C, D, E, F>(
+    val first: A,
+    val second: B,
+    val third: C,
+    val fourth: D,
+    val fifth: E,
+    val sixth: F,
+)

@@ -8,6 +8,7 @@ pub mod network;
 pub mod protocol;
 pub mod sms;
 pub mod store;
+pub mod tailscale;
 pub mod tls;
 pub mod transfer;
 
@@ -35,4 +36,9 @@ pub use sms::{
     SmsReplyPayload, SmsReplyResultPayload, SmsStyleKind, SmsStyleSpan, SmsTransport,
 };
 pub use store::{FilePairedDeviceStore, PairedDeviceRecord, PairedDeviceStore};
+pub use tailscale::{
+    is_tailscale_ip, is_tailscale_ipv4, is_tailscale_ipv6, resolve_connect_target,
+    sort_candidate_addresses, ConnectionTransport, NoopTailscaleProvider, StaticTailscaleProvider,
+    SystemTailscaleProvider, TailscalePeer, TailscaleProvider, TailscaleSnapshot, TailscaleStatus,
+};
 pub use transfer::{TransferDirection, TransferItemInfo, TransferSnapshot, TransferStatus};

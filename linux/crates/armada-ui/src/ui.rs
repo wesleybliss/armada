@@ -15,9 +15,9 @@ use tokio::sync::mpsc;
 
 use crate::dbus_client::{DaemonCommand, UiEvent};
 use crate::models::{
-    format_bytes, ConnectionState, DaemonSettings, DeviceType, LocalInfo, MessageDirection,
-    MessageRecord, MessageStorageMode, PeerSnapshot, PendingPairInfo, TransferDirection,
-    TransferSnapshot, TransferStatus, MAX_TEXT_MESSAGE_BYTES,
+    format_bytes, ConnectionState, ConnectionTransport, DaemonSettings, DeviceType, LocalInfo,
+    MessageDirection, MessageRecord, MessageStorageMode, PeerSnapshot, PendingPairInfo,
+    TransferDirection, TransferSnapshot, TransferStatus, MAX_TEXT_MESSAGE_BYTES,
 };
 use crate::sms_ui::{self, SmsUiStore};
 use crate::updater_worker::UpdateCommand;
@@ -48,6 +48,7 @@ struct OpenSettingsDialog {
     md_dir_row: adw::ActionRow,
     stored_row: adw::ActionRow,
     update_row: adw::ActionRow,
+    tailscale_row: adw::SwitchRow,
     check_updates_btn: gtk::Button,
     install_update_btn: gtk::Button,
 }
@@ -530,6 +531,7 @@ fn handle_ui_event(h: &UiHandles, event: UiEvent) {
                 mw.window_title.set_subtitle(&info.device_name);
             }
             h.state.borrow_mut().local_info = Some(info);
+            sync_open_settings_dialog(h);
         }
         UiEvent::DevicesUpdated(devices) => {
             {
@@ -1001,6 +1003,11 @@ fn render_paired_devices(h: &UiHandles) {
 
     for peer in paired {
         let mut subtitle = peer.state.label().to_string();
+        if peer.state == ConnectionState::ConnectedAuthenticated
+            && peer.active_transport == Some(ConnectionTransport::Tailscale)
+        {
+            subtitle.push_str(" • Tailscale");
+        }
         if let Some(bat) = &peer.battery {
             if let Some(bat_str) = bat.summary() {
                 subtitle.push_str(&format!(" • {bat_str}"));
@@ -1599,6 +1606,7 @@ fn render_nearby_devices(h: &UiHandles) {
             .cloned()
             .unwrap_or_else(|| peer.device_type.label().to_string());
 
+        let is_ts_addr = is_tailscale_addr_str(&addr_text);
         let outgoing_pending = peer
             .pending_pairing
             .as_ref()
@@ -1609,6 +1617,8 @@ fn render_nearby_devices(h: &UiHandles) {
                 "Pairing pending (code {}) • {}",
                 pending.verification_code, addr_text
             )
+        } else if is_ts_addr {
+            format!("Tailscale • {addr_text}")
         } else {
             addr_text
         };
@@ -1890,8 +1900,8 @@ fn show_connect_by_ip_dialog(h: &UiHandles) {
         return;
     };
     let dialog = adw::AlertDialog::builder()
-        .heading("Connect by IP")
-        .body("Enter the remote device's IP address and TCP port (e.g. 192.168.1.42:7420).")
+        .heading("Connect by Address")
+        .body("Enter an IP address (with optional port) or Tailscale hostname (e.g. 192.168.1.42:51716, 100.80.34.26, or my-phone).")
         .build();
     dialog.add_responses(&[("cancel", "Cancel"), ("connect", "Connect")]);
     dialog.set_response_appearance("connect", adw::ResponseAppearance::Suggested);
@@ -1899,7 +1909,7 @@ fn show_connect_by_ip_dialog(h: &UiHandles) {
     dialog.set_close_response("cancel");
 
     let entry = gtk::Entry::builder()
-        .placeholder_text("192.168.1.42:7420")
+        .placeholder_text("192.168.1.42:51716, 100.x.y.z, or hostname")
         .activates_default(true)
         .margin_top(6)
         .build();
@@ -1910,7 +1920,7 @@ fn show_connect_by_ip_dialog(h: &UiHandles) {
         if response == "connect" {
             let addr = entry.text().trim().to_string();
             if addr.is_empty() {
-                show_toast(&h_clone, "Please enter an ip:port address");
+                show_toast(&h_clone, "Please enter an IP address or hostname");
                 return;
             }
             let _ = h_clone
@@ -1918,6 +1928,51 @@ fn show_connect_by_ip_dialog(h: &UiHandles) {
                 .send(DaemonCommand::RequestPairByAddress { address: addr });
         }
     });
+}
+
+fn is_tailscale_addr_str(addr: &str) -> bool {
+    let host = if let Some(inner) = addr.strip_prefix('[') {
+        inner.split(']').next().unwrap_or(addr)
+    } else {
+        addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(addr)
+    };
+    let Ok(ip) = host.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 100 && (b & 0xC0) == 64 && v4 != std::net::Ipv4Addr::new(100, 100, 100, 100)
+        }
+        std::net::IpAddr::V6(v6) => {
+            let s = v6.segments();
+            s[0] == 0xfd7a
+                && s[1] == 0x115c
+                && s[2] == 0xa1e0
+                && v6 != "fd7a:115c:a1e0::53".parse::<std::net::Ipv6Addr>().unwrap()
+        }
+    }
+}
+
+fn tailscale_status_summary(info: Option<&LocalInfo>, enabled: bool) -> String {
+    if !enabled {
+        return "Disabled".to_string();
+    }
+    let Some(ts) = info.map(|i| &i.tailscale) else {
+        return "Checking…".to_string();
+    };
+    if !ts.enabled {
+        return "Disabled".to_string();
+    }
+    if !ts.available {
+        return "Not detected".to_string();
+    }
+    match (&ts.self_ip, &ts.dns_name) {
+        (Some(ip), Some(dns)) => format!("Connected ({ip} • {dns})"),
+        (Some(ip), None) => format!("Connected ({ip})"),
+        (None, Some(dns)) => format!("Connected ({dns})"),
+        (None, None) => "Connected".to_string(),
+    }
 }
 
 fn show_local_info_dialog(h: &UiHandles) {
@@ -1950,10 +2005,19 @@ fn show_local_info_dialog(h: &UiHandles) {
         .summary()
         .unwrap_or_else(|| "Not present".to_string());
 
+    let ts_enabled = h
+        .state
+        .borrow()
+        .settings
+        .as_ref()
+        .map_or(info.tailscale.enabled, |s| s.enable_tailscale);
+    let ts_text = tailscale_status_summary(Some(&info), ts_enabled);
+
     list_box.append(&info_row("Version", &format!("v{CURRENT_VERSION}")));
     list_box.append(&info_row("Device Name", &format!("{} ({})", info.device_name, info.device_type.label())));
     list_box.append(&info_row("Device UUID", &info.device_id));
     list_box.append(&info_row("Ports", &ports));
+    list_box.append(&info_row("Tailscale", &ts_text));
     list_box.append(&info_row("Cert Fingerprint (SHA-256)", &info.cert_fingerprint));
     list_box.append(&info_row("Battery", &battery_text));
 
@@ -2074,10 +2138,11 @@ fn sync_open_settings_dialog(h: &UiHandles) {
     let Some(open) = h.state.borrow().open_settings.clone() else {
         return;
     };
-    let (settings_opt, count, install_kind, app_update) = {
+    let (settings_opt, local_info_opt, count, install_kind, app_update) = {
         let st = h.state.borrow();
         (
             st.settings.clone(),
+            st.local_info.clone(),
             st.messages.len(),
             st.install_kind,
             st.app_update.clone(),
@@ -2091,6 +2156,13 @@ fn sync_open_settings_dialog(h: &UiHandles) {
             .set_visible(s.message_storage == MessageStorageMode::Markdown);
         open.stored_row
             .set_subtitle(&format!("{count} / {}", s.message_storage.max_messages()));
+        let ts_sub = tailscale_status_summary(local_info_opt.as_ref(), s.enable_tailscale);
+        open.tailscale_row.set_subtitle(&glib::markup_escape_text(&format!(
+            "Discover and pair over your tailnet when away from LAN • {ts_sub}"
+        )));
+        if open.tailscale_row.is_active() != s.enable_tailscale {
+            open.tailscale_row.set_active(s.enable_tailscale);
+        }
     }
     let subtitle = update_row_subtitle(install_kind, app_update.as_ref());
     open.update_row
@@ -2141,6 +2213,23 @@ fn show_settings_dialog(h: &UiHandles) {
     device_name_row.set_text(&initial.device_name);
     device_group.add(&device_name_row);
     general_page.add(&device_group);
+
+    let networking_group = adw::PreferencesGroup::builder()
+        .title("Networking")
+        .build();
+    let initial_ts_sub = {
+        let st = h.state.borrow();
+        tailscale_status_summary(st.local_info.as_ref(), initial.enable_tailscale)
+    };
+    let tailscale_row = adw::SwitchRow::builder()
+        .title("Tailscale Support")
+        .subtitle(glib::markup_escape_text(&format!(
+            "Discover and pair over your tailnet when away from LAN • {initial_ts_sub}"
+        )))
+        .build();
+    tailscale_row.set_active(initial.enable_tailscale);
+    networking_group.add(&tailscale_row);
+    general_page.add(&networking_group);
 
     let files_group = adw::PreferencesGroup::builder()
         .title("Files & Transfers")
@@ -2332,6 +2421,29 @@ fn show_settings_dialog(h: &UiHandles) {
                 if let Some(s) = st.settings.as_mut() {
                     s.device_name = trimmed;
                     Some(s.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(next) = maybe_next {
+                let _ = h_clone.cmd_tx.send(DaemonCommand::UpdateSettings(next));
+            }
+        });
+    }
+
+    {
+        let h_clone = h.clone();
+        tailscale_row.connect_active_notify(move |row| {
+            let active = row.is_active();
+            let maybe_next = {
+                let mut st = h_clone.state.borrow_mut();
+                if let Some(s) = st.settings.as_mut() {
+                    if s.enable_tailscale == active {
+                        None
+                    } else {
+                        s.enable_tailscale = active;
+                        Some(s.clone())
+                    }
                 } else {
                     None
                 }
@@ -2641,6 +2753,7 @@ fn show_settings_dialog(h: &UiHandles) {
         md_dir_row,
         stored_row,
         update_row,
+        tailscale_row,
         check_updates_btn,
         install_update_btn,
     });

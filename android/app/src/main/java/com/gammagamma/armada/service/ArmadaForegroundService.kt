@@ -42,10 +42,10 @@ import com.gammagamma.armada.manager.ArmadaEvent
 import com.gammagamma.armada.manager.ArmadaManager
 import com.gammagamma.armada.platform.AndroidBatteryProvider
 import com.gammagamma.armada.platform.AndroidNetworkMonitor
+import com.gammagamma.armada.platform.AndroidTailscaleProvider
 import com.gammagamma.armada.platform.NsdMdnsProvider
 import com.gammagamma.armada.protocol.ConnectionState
 import com.gammagamma.armada.protocol.DeviceType
-import com.gammagamma.armada.protocol.HostPort
 import com.gammagamma.armada.protocol.SmsConversationsResponsePayload
 import com.gammagamma.armada.protocol.SmsMessagesResponsePayload
 import com.gammagamma.armada.protocol.validateAndNormalizeShareUrl
@@ -127,6 +127,7 @@ class ArmadaForegroundService : Service(), ArmadaController {
         val pairedStore = DataStorePairedDeviceStore(applicationContext)
         batteryProvider = AndroidBatteryProvider(applicationContext)
         val nsdProvider = NsdMdnsProvider(applicationContext)
+        val tailscaleProvider = AndroidTailscaleProvider(applicationContext)
         val outputSink = AndroidDownloadsOutputSink(applicationContext) { latestSettings.downloadLocation }
 
         val deviceName = defaultAndroidDeviceName()
@@ -144,6 +145,7 @@ class ArmadaForegroundService : Service(), ArmadaController {
             outputSink = outputSink,
             mdnsProvider = nsdProvider,
             batteryProvider = batteryProvider,
+            tailscaleProvider = tailscaleProvider,
         )
 
         networkMonitor = AndroidNetworkMonitor(applicationContext) {
@@ -162,6 +164,7 @@ class ArmadaForegroundService : Service(), ArmadaController {
                 if (initial.messageStorage == MessageStorageMode.DATABASE) {
                     manager.setMessageStore(RoomMessageStore(getOrCreateDb().messageDao()))
                 }
+                manager.setTailscaleEnabled(initial.enableTailscale)
                 manager.start()
                 managerStarted = true
                 networkMonitor.start()
@@ -288,7 +291,7 @@ class ArmadaForegroundService : Service(), ArmadaController {
     override fun connectByAddress(address: String) {
         scope.launch {
             runCatching {
-                manager.connectByAddress(HostPort.parse(address))
+                manager.connectByAddressString(address)
             }.onFailure { setError(it.message ?: "Connection failed") }
         }
     }
@@ -304,7 +307,7 @@ class ArmadaForegroundService : Service(), ArmadaController {
     override fun requestPairByAddress(address: String) {
         scope.launch {
             runCatching {
-                manager.requestPairByAddress(HostPort.parse(address))
+                manager.requestPairByAddressString(address)
             }.onFailure { setError(it.message ?: "Pairing failed") }
         }
     }
@@ -434,6 +437,15 @@ class ArmadaForegroundService : Service(), ArmadaController {
             runCatching {
                 settingsRepo.update { it.copy(mirrorSmsNotifications = enabled) }
             }.onFailure { setError(it.message ?: "Failed to update settings") }
+        }
+    }
+
+    override fun setEnableTailscale(enabled: Boolean) {
+        scope.launch {
+            runCatching {
+                settingsRepo.update { it.copy(enableTailscale = enabled) }
+                manager.setTailscaleEnabled(enabled)
+            }.onFailure { setError(it.message ?: "Failed to update Tailscale setting") }
         }
     }
 

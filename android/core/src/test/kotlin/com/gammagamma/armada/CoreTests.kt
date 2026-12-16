@@ -57,6 +57,20 @@ import com.gammagamma.armada.store.AtomicFilePairedDeviceStore
 import com.gammagamma.armada.store.InMemoryMessageStore
 import com.gammagamma.armada.store.MessageStore
 import com.gammagamma.armada.store.PERSISTENT_MAX_MESSAGES
+import com.gammagamma.armada.tailscale.ConnectionTransport
+import com.gammagamma.armada.tailscale.NoopTailscaleProvider
+import com.gammagamma.armada.tailscale.StaticTailscaleProvider
+import com.gammagamma.armada.tailscale.TailscalePeer
+import com.gammagamma.armada.tailscale.TailscaleProvider
+import com.gammagamma.armada.tailscale.TailscaleSnapshot
+import com.gammagamma.armada.tailscale.isTailscaleDnsIp
+import com.gammagamma.armada.tailscale.isTailscaleHost
+import com.gammagamma.armada.tailscale.isTailscaleIp
+import com.gammagamma.armada.tailscale.isTailscaleIpv4
+import com.gammagamma.armada.tailscale.isTailscaleIpv6
+import com.gammagamma.armada.tailscale.parseNumericIp
+import com.gammagamma.armada.tailscale.resolveConnectTarget
+import com.gammagamma.armada.tailscale.sortCandidateAddresses
 import com.gammagamma.armada.transfer.DirectoryFileOutputSink
 import com.gammagamma.armada.transfer.LocalFileInputSource
 import com.gammagamma.armada.transfer.TransferStatus
@@ -100,6 +114,7 @@ class CoreTests {
         heartbeatIntervalMs = 250L,
         baseBackoffMs = 80L,
         maxBackoffMs = 400L,
+        enableTailscale = false,
     )
 
     private class FakeMdnsProvider(
@@ -158,6 +173,7 @@ class CoreTests {
         name: String,
         bat: StaticBatteryProvider = StaticBatteryProvider(),
         mdnsProvider: MdnsDiscoveryProvider = NoopMdnsProvider,
+        tailscaleProvider: TailscaleProvider = NoopTailscaleProvider,
         configOverride: (ArmadaConfig) -> ArmadaConfig = { it },
     ): ArmadaManager {
         val dataDir = File(dir, "data").apply { mkdirs() }
@@ -169,6 +185,7 @@ class CoreTests {
             outputSink = DirectoryFileOutputSink(dlDir),
             mdnsProvider = mdnsProvider,
             batteryProvider = bat,
+            tailscaleProvider = tailscaleProvider,
         )
     }
 
@@ -1507,5 +1524,132 @@ class CoreTests {
 
         sock.close()
         mgrSrv.shutdown()
+    }
+
+    @Test
+    fun tailscaleIpClassificationSortingAndResolve() = runBlocking {
+        assertFalse(isTailscaleIpv4(requireNotNull(parseNumericIp("100.63.255.255"))))
+        assertTrue(isTailscaleIpv4(requireNotNull(parseNumericIp("100.64.0.0"))))
+        assertTrue(isTailscaleIpv4(requireNotNull(parseNumericIp("100.80.34.26"))))
+        assertTrue(isTailscaleIpv4(requireNotNull(parseNumericIp("100.127.255.254"))))
+        assertFalse(isTailscaleIpv4(requireNotNull(parseNumericIp("100.128.0.0"))))
+
+        val dnsV4 = requireNotNull(parseNumericIp("100.100.100.100"))
+        assertFalse(isTailscaleIp(dnsV4))
+        assertTrue(isTailscaleDnsIp(dnsV4))
+
+        val dnsV6 = requireNotNull(parseNumericIp("fd7a:115c:a1e0::53"))
+        assertFalse(isTailscaleIp(dnsV6))
+        assertTrue(isTailscaleDnsIp(dnsV6))
+
+        val ulaV6 = requireNotNull(parseNumericIp("fd7a:115c:a1e0::1501:ed37"))
+        assertTrue(isTailscaleIpv6(ulaV6))
+        assertTrue(isTailscaleIp(ulaV6))
+        assertTrue(isTailscaleHost("fd7a:115c:a1e0::1501:ed37"))
+        assertFalse(isTailscaleHost("192.168.1.10"))
+
+        val lan1 = HostPort("192.168.1.10", 51716)
+        val lan2 = HostPort("192.168.1.11", 51716)
+        val ts1 = HostPort("100.70.189.105", 51716)
+        val ts2 = HostPort("100.73.237.55", 51716)
+        assertEquals(
+            listOf(lan1, lan2, ts1, ts2),
+            sortCandidateAddresses(
+                discovered = listOf(ts1, lan1),
+                known = listOf(lan1, lan2, ts1),
+                tailscaleAddr = ts2,
+                allowTailscale = true,
+            ),
+        )
+        assertEquals(
+            listOf(lan1, lan2),
+            sortCandidateAddresses(
+                discovered = listOf(ts1, lan1),
+                known = listOf(lan1, lan2, ts1),
+                tailscaleAddr = ts2,
+                allowTailscale = false,
+            ),
+        )
+
+        assertEquals(HostPort("100.80.34.26", 51716), resolveConnectTarget("100.80.34.26"))
+        assertEquals(HostPort("100.80.34.26", 51800), resolveConnectTarget("100.80.34.26:51800"))
+        val v6 = resolveConnectTarget("[fd7a:115c:a1e0::1]:51800")
+        assertEquals(51800, v6.port)
+        assertEquals(parseNumericIp("fd7a:115c:a1e0::1"), parseNumericIp(v6.host))
+        assertTrue(runCatching { resolveConnectTarget("") }.isFailure)
+    }
+
+    @Test
+    fun tailscaleHelloExchangeUdpProbeAndToggle() = runBlocking {
+        val provB = StaticTailscaleProvider(
+            TailscaleSnapshot(
+                available = true,
+                selfIp = "100.73.237.55",
+                magicDnsSuffix = "ide-cherimoya.ts.net",
+            ),
+        )
+        val mgrB = createManager(tmp.newFolder("ts_b"), "ts-b", tailscaleProvider = provB) {
+            it.copy(enableUdp = true, udpBroadcastIntervalMs = 60_000L, enableTailscale = true)
+        }
+        mgrB.start()
+        val infoB = mgrB.localInfo()
+        val udpB = requireNotNull(infoB.udpPort)
+
+        val provA = StaticTailscaleProvider(TailscaleSnapshot())
+        val mgrA = createManager(tmp.newFolder("ts_a"), "ts-a", tailscaleProvider = provA) {
+            it.copy(
+                enableUdp = true,
+                udpBroadcastIntervalMs = 60_000L,
+                enableTailscale = true,
+                tailscaleProbeIntervalMs = 150L,
+                tailscalePollIntervalMs = 150L,
+            )
+        }
+        mgrA.start()
+        try {
+            val statusUpJob = launch(start = CoroutineStart.UNDISPATCHED) {
+                waitForEvent<ArmadaEvent.TailscaleStatusChanged>(mgrA) {
+                    it.status.enabled && it.status.available && it.status.selfIp == "100.80.34.26"
+                }
+            }
+            val foundJob = launch(start = CoroutineStart.UNDISPATCHED) {
+                waitForEvent<ArmadaEvent.DiscoveryFound>(mgrA) {
+                    it.deviceId == infoB.deviceId && it.source == DiscoverySource.TAILSCALE
+                }
+            }
+
+            provA.set(
+                TailscaleSnapshot(
+                    available = true,
+                    selfIp = "100.80.34.26",
+                    magicDnsSuffix = "ide-cherimoya.ts.net",
+                    peers = listOf(TailscalePeer("100.73.237.55", "ts-b", online = true)),
+                    probeTargets = listOf(HostPort("127.0.0.1", udpB)),
+                ),
+            )
+            statusUpJob.join()
+            foundJob.join()
+
+            pairManagers(mgrA, mgrB)
+            val infoA = mgrA.localInfo()
+
+            val peerBonA = mgrA.listPeers().first { it.deviceId == infoB.deviceId }
+            val peerAonB = mgrB.listPeers().first { it.deviceId == infoA.deviceId }
+            assertEquals(ConnectionTransport.LAN, peerBonA.activeTransport)
+            assertEquals(HostPort("100.73.237.55", infoB.tcpPort), peerBonA.tailscaleAddress)
+            assertEquals(HostPort("100.80.34.26", infoA.tcpPort), peerAonB.tailscaleAddress)
+
+            val offJob = launch(start = CoroutineStart.UNDISPATCHED) {
+                waitForEvent<ArmadaEvent.TailscaleStatusChanged>(mgrA) {
+                    !it.status.enabled && !it.status.available && it.status.selfIp == null
+                }
+            }
+            mgrA.setTailscaleEnabled(false)
+            offJob.join()
+            assertFalse(mgrA.tailscaleStatus().enabled)
+        } finally {
+            mgrA.shutdown()
+            mgrB.shutdown()
+        }
     }
 }

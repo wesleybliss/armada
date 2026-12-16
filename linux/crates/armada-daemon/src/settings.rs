@@ -29,6 +29,8 @@ pub struct DaemonSettings {
     pub notify_link_received: bool,
     #[serde(default = "default_true")]
     pub enter_to_send: bool,
+    #[serde(default = "default_true")]
+    pub enable_tailscale: bool,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -43,6 +45,7 @@ struct PartialDaemonSettings {
     auto_open_shared_links: Option<bool>,
     notify_link_received: Option<bool>,
     enter_to_send: Option<bool>,
+    enable_tailscale: Option<bool>,
 }
 
 pub fn default_markdown_dir(data_dir: &Path) -> PathBuf {
@@ -76,6 +79,7 @@ impl SettingsStore {
             auto_open_shared_links: true,
             notify_link_received: true,
             enter_to_send: true,
+            enable_tailscale: true,
         };
 
         let resolved = if path.exists() {
@@ -111,6 +115,9 @@ impl SettingsStore {
                     .notify_link_received
                     .unwrap_or(defaults.notify_link_received),
                 enter_to_send: partial.enter_to_send.unwrap_or(defaults.enter_to_send),
+                enable_tailscale: partial
+                    .enable_tailscale
+                    .unwrap_or(defaults.enable_tailscale),
             }
         } else {
             defaults
@@ -168,6 +175,7 @@ mod tests {
         assert!(initial.auto_open_shared_links);
         assert!(initial.notify_link_received);
         assert!(initial.enter_to_send);
+        assert!(initial.enable_tailscale);
 
         // Save updated settings -> persists across reload
         let mut updated = initial.clone();
@@ -177,6 +185,7 @@ mod tests {
         updated.auto_open_shared_links = false;
         updated.notify_link_received = false;
         updated.enter_to_send = false;
+        updated.enable_tailscale = false;
         store.save(updated.clone()).unwrap();
 
         let reloaded = SettingsStore::load_or_default(dir.path(), "ignored".into(), dl.clone()).unwrap();
@@ -199,5 +208,6 @@ mod tests {
         assert!(p.auto_open_shared_links);
         assert!(p.notify_link_received);
         assert!(p.enter_to_send);
+        assert!(p.enable_tailscale);
     }
 }

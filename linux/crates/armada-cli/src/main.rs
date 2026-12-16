@@ -1,12 +1,14 @@
 use std::io::{self, Write};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use armada_core::protocol::DEFAULT_UDP_PORT;
 use armada_core::{
-    ArmadaConfig, ArmadaEvent, ArmadaNode, BatteryState, DiscoverySource, SmsReplyPayload,
-    StaticBatteryProvider, TransferDirection, TransferSnapshot,
+    ArmadaConfig, ArmadaEvent, ArmadaNode, BatteryState, DiscoverySource, NoopTailscaleProvider,
+    SmsReplyPayload, StaticBatteryProvider, StaticTailscaleProvider, TailscaleProvider,
+    TailscaleSnapshot, TransferDirection, TransferSnapshot,
 };
 use clap::Parser;
 use serde_json::{json, Value};
@@ -48,6 +50,18 @@ struct Args {
     /// Disable mDNS (Avahi) discovery
     #[arg(long, default_value_t = false)]
     no_mdns: bool,
+
+    /// Disable Tailscale support
+    #[arg(long, default_value_t = false)]
+    no_tailscale: bool,
+
+    /// Explicit Tailscale discovery peer target (<ip> or <ip:port>, repeatable)
+    #[arg(long = "tailscale-peer", action = clap::ArgAction::Append)]
+    tailscale_peers: Vec<String>,
+
+    /// Explicit local Tailscale IP advertised in Hello (useful for testing)
+    #[arg(long)]
+    tailscale_self_ip: Option<IpAddr>,
 
     /// Heartbeat interval in milliseconds
     #[arg(long, default_value_t = 10_000)]
@@ -156,6 +170,7 @@ fn source_str(source: DiscoverySource) -> &'static str {
     match source {
         DiscoverySource::Udp => "udp",
         DiscoverySource::Mdns => "mdns",
+        DiscoverySource::Tailscale => "tailscale",
     }
 }
 
@@ -249,6 +264,10 @@ fn event_to_json(event: &ArmadaEvent) -> Value {
             "device_id": device_id.clone().unwrap_or_default(),
             "code": code,
             "message": message,
+        }),
+        ArmadaEvent::TailscaleStatusChanged { status } => json!({
+            "event": "tailscale_status_changed",
+            "status": status,
         }),
         ArmadaEvent::BatteryUpdated { device_id, battery } => json!({
             "event": "battery_updated",
@@ -384,8 +403,20 @@ async fn handle_command(
                 "tcp_port": info.tcp_port,
                 "udp_port": info.udp_port,
                 "cert_fingerprint": info.cert_fingerprint,
+                "tailscale": info.tailscale,
             });
             writer.command_result(cmd, true, data, None).await;
+        }
+        "tailscale" => {
+            let status = node.tailscale_status().await;
+            match serde_json::to_value(&status) {
+                Ok(data) => writer.command_result(cmd, true, data, None).await,
+                Err(e) => {
+                    writer
+                        .command_result(cmd, false, Value::Null, Some(e.to_string()))
+                        .await
+                }
+            }
         }
         "peers" => {
             let peers = node.list_peers().await;
@@ -409,27 +440,20 @@ async fn handle_command(
                         cmd,
                         false,
                         Value::Null,
-                        Some("usage: connect <ip:port>".into()),
+                        Some("usage: connect <ip[:port]|host[:port]>".into()),
                     )
                     .await;
                 return false;
             }
-            match rest[0].parse::<SocketAddr>() {
-                Ok(addr) => match node.connect_by_address(addr).await {
-                    Ok(device_id) => {
-                        writer
-                            .command_result(cmd, true, json!({ "device_id": device_id }), None)
-                            .await;
-                    }
-                    Err(e) => {
-                        writer
-                            .command_result(cmd, false, Value::Null, Some(e.to_string()))
-                            .await;
-                    }
-                },
+            match node.connect_by_address_str(&rest[0]).await {
+                Ok(device_id) => {
+                    writer
+                        .command_result(cmd, true, json!({ "device_id": device_id }), None)
+                        .await;
+                }
                 Err(e) => {
                     writer
-                        .command_result(cmd, false, Value::Null, Some(format!("invalid address: {e}")))
+                        .command_result(cmd, false, Value::Null, Some(e.to_string()))
                         .await;
                 }
             }
@@ -441,20 +465,24 @@ async fn handle_command(
                         cmd,
                         false,
                         Value::Null,
-                        Some("usage: pair <ip:port|device_id>".into()),
+                        Some("usage: pair <ip[:port]|host[:port]|device_id>".into()),
                     )
                     .await;
                 return false;
             }
             let target = &rest[0];
-            let result = if let Ok(addr) = target.parse::<SocketAddr>() {
-                node.request_pair_by_address(addr)
-                    .await
-                    .map(|(device_id, verification_code)| (device_id, verification_code))
-            } else {
+            let known_peer_id = node
+                .list_peers()
+                .await
+                .iter()
+                .any(|p| p.device_id == *target)
+                || uuid::Uuid::parse_str(target).is_ok();
+            let result = if known_peer_id {
                 node.request_pair(target)
                     .await
                     .map(|verification_code| (target.clone(), verification_code))
+            } else {
+                node.request_pair_by_address_str(target).await
             };
             match result {
                 Ok((device_id, verification_code)) => {
@@ -867,39 +895,54 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let data_dir = args.data_dir;
-    let markdown_dir = data_dir.join("messages");
     let download_dir = args
         .download_dir
         .unwrap_or_else(|| data_dir.join("downloads"));
 
     let max_backoff_ms = (args.backoff_ms.saturating_mul(16)).min(30_000).max(2_000);
 
-    let config = ArmadaConfig {
-        device_name: args.name,
-        device_type: armada_core::DeviceType::Linux,
-        data_dir,
-        download_dir,
-        tcp_port: args.port,
-        udp_port: args.udp_port,
-        enable_udp: !args.no_udp,
-        udp_broadcast_interval: Duration::from_secs(20),
-        udp_unicast_targets: args.udp_targets,
-        enable_mdns: !args.no_mdns,
-        enable_netlink: true,
-        heartbeat_interval: Duration::from_millis(args.heartbeat_ms),
-        base_backoff: Duration::from_millis(args.backoff_ms),
-        max_backoff: Duration::from_millis(max_backoff_ms),
-        transfer_idle_timeout: Duration::from_secs(20),
-        discovery_stale_timeout: Duration::from_secs(65),
-        mdns_lost_grace: Duration::from_secs(5),
-        message_storage: armada_core::MessageStorageMode::Ephemeral,
-        markdown_dir,
+    let mut ts_probe_targets = Vec::new();
+    for raw in &args.tailscale_peers {
+        if let Ok(addr) = raw.parse::<SocketAddr>() {
+            ts_probe_targets.push(addr);
+        } else if let Ok(ip) = raw.parse::<IpAddr>() {
+            ts_probe_targets.push(SocketAddr::new(ip, DEFAULT_UDP_PORT));
+        } else {
+            return Err(format!("invalid --tailscale-peer '{raw}': expected <ip> or <ip:port>").into());
+        }
+    }
+
+    let mut config = ArmadaConfig::with_dirs(args.name, data_dir, download_dir);
+    config.device_type = armada_core::DeviceType::Linux;
+    config.tcp_port = args.port;
+    config.udp_port = args.udp_port;
+    config.enable_udp = !args.no_udp;
+    config.udp_unicast_targets = args.udp_targets;
+    config.enable_mdns = !args.no_mdns;
+    config.enable_netlink = true;
+    config.enable_tailscale = !args.no_tailscale;
+    config.heartbeat_interval = Duration::from_millis(args.heartbeat_ms);
+    config.base_backoff = Duration::from_millis(args.backoff_ms);
+    config.max_backoff = Duration::from_millis(max_backoff_ms);
+
+    let ts_provider: Option<Arc<dyn TailscaleProvider>> = if args.no_tailscale {
+        Some(Arc::new(NoopTailscaleProvider))
+    } else if !ts_probe_targets.is_empty() || args.tailscale_self_ip.is_some() {
+        Some(Arc::new(StaticTailscaleProvider::new(TailscaleSnapshot {
+            available: true,
+            self_ip: args.tailscale_self_ip,
+            probe_targets: ts_probe_targets,
+            ..Default::default()
+        })))
+    } else {
+        None
     };
 
     let bat_provider = Arc::new(StaticBatteryProvider::new(BatteryState::default()));
-    let node = ArmadaNode::start(
+    let node = ArmadaNode::start_with_providers(
         config,
         Some(bat_provider.clone() as Arc<dyn armada_core::BatteryProvider>),
+        ts_provider,
     )
     .await?;
 
@@ -931,6 +974,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "tcp_port": info.tcp_port,
             "udp_port": info.udp_port,
             "cert_fingerprint": info.cert_fingerprint,
+            "tailscale": info.tailscale,
         }))
         .await;
 

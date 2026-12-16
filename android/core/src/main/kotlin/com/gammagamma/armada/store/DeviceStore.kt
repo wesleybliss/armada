@@ -4,6 +4,7 @@ import com.gammagamma.armada.crypto.atomicWrite
 import com.gammagamma.armada.protocol.ArmadaJson
 import com.gammagamma.armada.protocol.DeviceType
 import com.gammagamma.armada.protocol.HostPort
+import com.gammagamma.armada.tailscale.isTailscaleHost
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.SerialName
@@ -22,14 +23,21 @@ data class PairedDeviceRecord(
     @SerialName("known_addresses") val knownAddresses: List<HostPort> = emptyList(),
     @SerialName("paired_at_ms") val pairedAtMs: Long,
     @SerialName("last_seen_ms") val lastSeenMs: Long? = null,
+    @SerialName("tailscale_address") val tailscaleAddress: HostPort? = null,
 ) {
     fun withRecordedAddress(addr: HostPort): PairedDeviceRecord {
         val updated = listOf(addr) + knownAddresses.filterNot { it == addr }
         return copy(
             knownAddresses = updated.take(MAX_KNOWN_ADDRESSES),
             lastSeenMs = System.currentTimeMillis(),
+            tailscaleAddress = if (isTailscaleHost(addr.host)) addr else tailscaleAddress,
         )
     }
+
+    fun withTailscaleAddress(addr: HostPort): PairedDeviceRecord = copy(
+        tailscaleAddress = addr,
+        lastSeenMs = System.currentTimeMillis(),
+    )
 }
 
 interface PairedDeviceStore {
@@ -38,6 +46,7 @@ interface PairedDeviceStore {
     suspend fun isPaired(deviceId: String): Boolean = get(deviceId) != null
     suspend fun upsert(record: PairedDeviceRecord)
     suspend fun recordAddress(deviceId: String, addr: HostPort)
+    suspend fun recordTailscaleAddress(deviceId: String, addr: HostPort)
     suspend fun remove(deviceId: String): PairedDeviceRecord?
 }
 
@@ -93,6 +102,15 @@ class AtomicFilePairedDeviceStore(private val dataDir: File) : PairedDeviceStore
             ensureLoadedLocked()
             val cur = records[deviceId] ?: return@withLock
             records[deviceId] = cur.withRecordedAddress(addr)
+            persistLocked()
+        }
+    }
+
+    override suspend fun recordTailscaleAddress(deviceId: String, addr: HostPort) {
+        mutex.withLock {
+            ensureLoadedLocked()
+            val cur = records[deviceId] ?: return@withLock
+            records[deviceId] = cur.withTailscaleAddress(addr)
             persistLocked()
         }
     }

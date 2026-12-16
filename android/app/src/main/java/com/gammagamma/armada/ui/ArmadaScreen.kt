@@ -104,6 +104,8 @@ import com.gammagamma.armada.protocol.DeviceType
 import com.gammagamma.armada.protocol.ProtocolConstants
 import com.gammagamma.armada.service.ArmadaUiState
 import com.gammagamma.armada.store.MessageStorageMode
+import com.gammagamma.armada.tailscale.ConnectionTransport
+import com.gammagamma.armada.tailscale.isTailscaleHost
 import com.gammagamma.armada.transfer.TransferDirection
 import com.gammagamma.armada.transfer.TransferSnapshot
 import com.gammagamma.armada.transfer.TransferStatus
@@ -173,6 +175,7 @@ fun ArmadaScreen(
     onSetShowMessagePreview: (Boolean) -> Unit = {},
     onSetNotifyTransfers: (Boolean) -> Unit = {},
     onSetMirrorSmsNotifications: (Boolean) -> Unit = {},
+    onSetEnableTailscale: (Boolean) -> Unit = {},
     onOpenNotificationAccessSettings: () -> Unit = {},
     onRequestSmsPermissions: () -> Unit = {},
     onSetDownloadLocation: (DownloadLocation) -> Unit = {},
@@ -246,6 +249,7 @@ fun ArmadaScreen(
                 onUpdateDeviceName = onUpdateDeviceName,
                 onSetNotifyTransfers = onSetNotifyTransfers,
                 onSetMirrorSmsNotifications = onSetMirrorSmsNotifications,
+                onSetEnableTailscale = onSetEnableTailscale,
                 onOpenNotificationAccessSettings = onOpenNotificationAccessSettings,
                 onRequestSmsPermissions = onRequestSmsPermissions,
                 onSetDownloadLocation = onSetDownloadLocation,
@@ -708,6 +712,15 @@ private fun PairedDeviceCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    if (online && peer.activeTransport == ConnectionTransport.TAILSCALE) {
+                        Text(
+                            text = "Via Tailscale",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                     peer.battery?.takeIf { it.isPresent }?.let { bat ->
                         BatteryRow(bat)
                     }
@@ -827,11 +840,16 @@ private fun NearbyDeviceCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    val addr = peer.discoveredAddrs.firstOrNull()?.toString()
-                        ?: peer.knownAddresses.firstOrNull()?.toString()
-                    if (addr != null) {
+                    val addrHp = peer.discoveredAddrs.firstOrNull()
+                        ?: peer.knownAddresses.firstOrNull()
+                    if (addrHp != null) {
+                        val addrText = if (isTailscaleHost(addrHp.host)) {
+                            "Tailscale • $addrHp"
+                        } else {
+                            addrHp.toString()
+                        }
                         Text(
-                            text = addr,
+                            text = addrText,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -1020,13 +1038,13 @@ private fun ConnectByIpDialog(
     }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Connect by IP") },
+        title = { Text("Connect by Address") },
         text = {
             OutlinedTextField(
                 value = address,
                 onValueChange = { address = it },
-                label = { Text("ip:port") },
-                placeholder = { Text("192.168.1.10:51716") },
+                label = { Text("Address") },
+                placeholder = { Text("192.168.1.10:51716, 100.x.y.z, or hostname") },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                 keyboardActions = KeyboardActions(onDone = { submit() }),
@@ -1060,6 +1078,15 @@ private fun DeviceInfoDialog(
                     InfoRow("Name", localInfo?.deviceName ?: "—")
                     InfoRow("Device ID", localInfo?.deviceId ?: "—")
                     InfoRow("TCP port", localInfo?.tcpPort?.toString() ?: "—")
+                    val ts = localInfo?.tailscale
+                    val tsText = when {
+                        ts == null -> "—"
+                        !ts.enabled -> "Disabled"
+                        ts.available && !ts.selfIp.isNullOrBlank() -> "${ts.selfIp} (${ts.onlinePeerCount} peers)"
+                        ts.available -> "Connected (${ts.onlinePeerCount} peers)"
+                        else -> "Not active"
+                    }
+                    InfoRow("Tailscale", tsText)
                     InfoRow("Certificate", localInfo?.certFingerprint ?: "—")
                     val batText = buildString {
                         if (battery.isPresent && battery.level != null) {

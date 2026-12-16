@@ -71,6 +71,8 @@ pub struct HelloPayload {
     pub protocol_version: u32,
     pub tcp_port: u16,
     pub cert_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale_ip: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

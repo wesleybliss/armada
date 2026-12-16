@@ -161,7 +161,14 @@ class ArmadaInteropTests(unittest.TestCase):
             p.kill()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def spawn_rust(self, name: str, data_dir: Path, dl_dir: Path, extra: list[str] | None = None) -> tuple[CliProc, dict]:
+    def spawn_rust(
+        self,
+        name: str,
+        data_dir: Path,
+        dl_dir: Path,
+        extra: list[str] | None = None,
+        enable_tailscale: bool = False,
+    ) -> tuple[CliProc, dict]:
         args = [
             "--name", name,
             "--data-dir", str(data_dir),
@@ -171,6 +178,8 @@ class ArmadaInteropTests(unittest.TestCase):
             "--no-mdns",
             "--json",
         ]
+        if not enable_tailscale:
+            args.append("--no-tailscale")
         if extra:
             args.extend(extra)
         p = CliProc(RUST_CLI, args, f"rust:{name}")
@@ -178,7 +187,14 @@ class ArmadaInteropTests(unittest.TestCase):
         started, _ = p.wait_for(lambda e: e.get("event") == "started", timeout=10.0)
         return p, started
 
-    def spawn_kotlin(self, name: str, data_dir: Path, dl_dir: Path, extra: list[str] | None = None) -> tuple[CliProc, dict]:
+    def spawn_kotlin(
+        self,
+        name: str,
+        data_dir: Path,
+        dl_dir: Path,
+        extra: list[str] | None = None,
+        enable_tailscale: bool = False,
+    ) -> tuple[CliProc, dict]:
         args = [
             "--name", name,
             "--data-dir", str(data_dir),
@@ -188,6 +204,8 @@ class ArmadaInteropTests(unittest.TestCase):
             "--no-mdns",
             "--json",
         ]
+        if not enable_tailscale:
+            args.append("--no-tailscale")
         if extra:
             args.extend(extra)
         p = CliProc(KOTLIN_CLI, args, f"kotlin:{name}")
@@ -744,6 +762,70 @@ class ArmadaInteropTests(unittest.TestCase):
         for bad in ("file:///etc/passwd", "javascript:alert(1)", "not-a-url"):
             self.assertFalse(rust.cmd(f'share-url {k_info["device_id"]} {bad}', cmd_name="share-url")["ok"])
             self.assertFalse(kotlin.cmd(f'share-url {r_info["device_id"]} {bad}', cmd_name="share-url")["ok"])
+
+    def test_14_tailscale_discovery_and_address_exchange(self) -> None:
+        kotlin, k_info = self.spawn_kotlin(
+            "pixel-ts",
+            self.tmp / "k_data",
+            self.tmp / "k_dl",
+            ["--port", "0", "--udp-port", "0", "--tailscale-self-ip", "100.73.237.55"],
+            enable_tailscale=True,
+        )
+        self.assertTrue(k_info["tailscale"]["enabled"], k_info)
+        self.assertTrue(k_info["tailscale"]["available"], k_info)
+        self.assertEqual(k_info["tailscale"]["self_ip"], "100.73.237.55")
+
+        rust, r_info = self.spawn_rust(
+            "fedora-ts",
+            self.tmp / "r_data",
+            self.tmp / "r_dl",
+            [
+                "--port", "0",
+                "--udp-port", "0",
+                "--tailscale-self-ip", "100.80.34.26",
+                "--tailscale-peer", f"127.0.0.1:{k_info['udp_port']}",
+            ],
+            enable_tailscale=True,
+        )
+        self.assertTrue(r_info["tailscale"]["enabled"], r_info)
+        self.assertTrue(r_info["tailscale"]["available"], r_info)
+        self.assertEqual(r_info["tailscale"]["self_ip"], "100.80.34.26")
+
+        rust.wait_for(
+            lambda e: e.get("event") == "discovered"
+            and e.get("device_id") == k_info["device_id"]
+            and e.get("source") == "tailscale",
+            timeout=10.0,
+        )
+        kotlin.wait_for(
+            lambda e: e.get("event") == "discovered" and e.get("device_id") == r_info["device_id"],
+            timeout=10.0,
+        )
+
+        self.pair_nodes(rust, r_info, kotlin, k_info)
+
+        ts_r = rust.cmd("tailscale")
+        self.assertTrue(ts_r["ok"], ts_r)
+        self.assertEqual(ts_r["data"]["self_ip"], "100.80.34.26")
+
+        ts_k = kotlin.cmd("tailscale")
+        self.assertTrue(ts_k["ok"], ts_k)
+        self.assertEqual(ts_k["data"]["self_ip"], "100.73.237.55")
+
+        peers_r = rust.cmd("peers")
+        self.assertTrue(peers_r["ok"], peers_r)
+        peer_k_on_r = next(p for p in peers_r["data"] if p["device_id"] == k_info["device_id"])
+        self.assertEqual(peer_k_on_r["tailscale_address"], f"100.73.237.55:{k_info['tcp_port']}")
+        self.assertEqual(peer_k_on_r["active_transport"], "lan")
+
+        peers_k = kotlin.cmd("peers")
+        self.assertTrue(peers_k["ok"], peers_k)
+        peer_r_on_k = next(p for p in peers_k["data"] if p["device_id"] == r_info["device_id"])
+        self.assertEqual(
+            peer_r_on_k["tailscale_address"],
+            {"host": "100.80.34.26", "port": r_info["tcp_port"]},
+        )
+        self.assertEqual(peer_r_on_k["active_transport"], "lan")
 
 
 if __name__ == "__main__":

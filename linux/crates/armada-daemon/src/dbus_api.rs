@@ -1,4 +1,3 @@
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -73,6 +72,7 @@ impl DaemonDbus {
             "spki_fingerprint": info.spki_fingerprint,
             "download_dir": info.download_dir,
             "local_battery": local_battery,
+            "tailscale": info.tailscale,
         });
         serde_json::to_string(&val).map_err(to_fdo_err)
     }
@@ -102,10 +102,9 @@ impl DaemonDbus {
     }
 
     async fn request_pair_by_address(&self, address: String) -> fdo::Result<String> {
-        let addr: SocketAddr = address.parse().map_err(to_fdo_err)?;
         let (device_id, verification_code) = self
             .node
-            .request_pair_by_address(addr)
+            .request_pair_by_address_str(&address)
             .await
             .map_err(to_fdo_err)?;
         serde_json::to_string(&json!({
@@ -219,6 +218,11 @@ impl DaemonDbus {
                 .set_message_storage(next.message_storage, Some(next.markdown_dir.clone()))
                 .await
                 .map_err(to_fdo_err)?;
+        }
+        if next.enable_tailscale != prev.enable_tailscale {
+            self.node
+                .set_tailscale_enabled(next.enable_tailscale)
+                .await;
         }
 
         self.settings.save(next.clone()).map_err(to_fdo_err)?;
@@ -504,6 +508,12 @@ impl DaemonDbus {
     ) -> zbus::Result<()>;
 
     #[zbus(signal)]
+    pub async fn local_info_changed(
+        emitter: &SignalEmitter<'_>,
+        local_info_json: &str,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
     pub async fn notification(
         emitter: &SignalEmitter<'_>,
         title: &str,
@@ -609,6 +619,7 @@ async fn emit_sms_thread_and_convs(
 pub fn spawn_dbus_event_bridge(
     conn: Connection,
     node: Arc<ArmadaNode>,
+    battery: Arc<dyn BatteryProvider>,
     mut rx: tokio::sync::broadcast::Receiver<ArmadaEvent>,
     notifier_cell: Arc<OnceCell<Notifier>>,
     settings: Arc<SettingsStore>,
@@ -927,6 +938,25 @@ pub fn spawn_dbus_event_bridge(
                     let peers = node.list_peers().await;
                     if let Ok(json_str) = serde_json::to_string(&peers) {
                         let _ = DaemonDbus::devices_changed(emitter, &json_str).await;
+                    }
+                }
+                ArmadaEvent::TailscaleStatusChanged { .. } => {
+                    let info = node.local_info().await;
+                    let local_battery = battery.current();
+                    let val = json!({
+                        "device_id": info.device_id,
+                        "device_name": info.device_name,
+                        "device_type": info.device_type,
+                        "tcp_port": info.tcp_port,
+                        "udp_port": info.udp_port,
+                        "cert_fingerprint": info.cert_fingerprint,
+                        "spki_fingerprint": info.spki_fingerprint,
+                        "download_dir": info.download_dir,
+                        "local_battery": local_battery,
+                        "tailscale": info.tailscale,
+                    });
+                    if let Ok(json_str) = serde_json::to_string(&val) {
+                        let _ = DaemonDbus::local_info_changed(emitter, &json_str).await;
                     }
                 }
             }

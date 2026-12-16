@@ -1,5 +1,38 @@
 /* Device Menu in Quick Settings & Panel Indicators */
+.armada-scroll-view {
+    -st-vfade-offset: 24px;
+}
+
+.armada-scroll-box {
+    spacing: 0;
+}
+
 .armada-device-section {
+}
+
+.armada-device-row {
+    spacing: 8px;
+}
+
+.armada-device-row-name {
+    font-weight: bold;
+}
+
+.armada-nav-chevron {
+    icon-size: 16px;
+    opacity: 0.65;
+}
+
+.armada-transfer-badge {
+    font-size: 0.75em;
+    opacity: 0.85;
+    padding: 1px 6px;
+    border-radius: 99px;
+    background-color: rgba(255, 255, 255, 0.12);
+}
+
+.armada-back-item {
+    font-weight: bold;
 }
 
 .armada-device-name {

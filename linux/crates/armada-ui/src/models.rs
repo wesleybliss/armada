@@ -94,6 +94,42 @@ pub struct PendingPairInfo {
     pub incoming: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionTransport {
+    Lan,
+    Tailscale,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct TailscaleStatus {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub available: bool,
+    #[serde(default)]
+    pub self_ip: Option<String>,
+    #[serde(default)]
+    pub dns_name: Option<String>,
+    #[serde(default)]
+    pub magic_dns_suffix: Option<String>,
+    #[serde(default)]
+    pub online_peer_count: usize,
+}
+
+impl Default for TailscaleStatus {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            available: false,
+            self_ip: None,
+            dns_name: None,
+            magic_dns_suffix: None,
+            online_peer_count: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct PeerSnapshot {
     pub device_id: String,
@@ -105,6 +141,12 @@ pub struct PeerSnapshot {
     pub known_addresses: Vec<String>,
     #[serde(default)]
     pub discovered_addrs: Vec<String>,
+    #[serde(default)]
+    pub tailscale_address: Option<String>,
+    #[serde(default)]
+    pub active_address: Option<String>,
+    #[serde(default)]
+    pub active_transport: Option<ConnectionTransport>,
     pub cert_fingerprint: Option<String>,
     pub battery: Option<BatteryState>,
     pub pending_pairing: Option<PendingPairInfo>,
@@ -120,7 +162,10 @@ pub struct LocalInfo {
     pub cert_fingerprint: String,
     pub spki_fingerprint: String,
     pub download_dir: String,
+    #[serde(default)]
     pub local_battery: BatteryState,
+    #[serde(default)]
+    pub tailscale: TailscaleStatus,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -211,6 +256,8 @@ pub struct DaemonSettings {
     #[serde(default = "default_true")]
     pub notify_link_received: bool,
     pub enter_to_send: bool,
+    #[serde(default = "default_true")]
+    pub enable_tailscale: bool,
 }
 
 const fn default_true() -> bool {

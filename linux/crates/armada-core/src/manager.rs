@@ -41,6 +41,10 @@ use crate::sms::{
     SmsNotificationPayload, SmsReplyPayload, SmsReplyResultPayload,
 };
 use crate::store::{FilePairedDeviceStore, PairedDeviceRecord, PairedDeviceStore};
+use crate::tailscale::{
+    is_tailscale_ip, resolve_connect_target, sort_candidate_addresses, ConnectionTransport,
+    SystemTailscaleProvider, TailscaleProvider, TailscaleSnapshot, TailscaleStatus,
+};
 use crate::tls::{peer_cert_fingerprint, ArmadaTlsContext};
 use crate::transfer::{
     sanitize_filename, stream_receive_file, stream_send_file, ReceiveStreamError, TransferRegistry,
@@ -79,6 +83,10 @@ pub struct ArmadaConfig {
     pub transfer_idle_timeout: Duration,
     pub discovery_stale_timeout: Duration,
     pub mdns_lost_grace: Duration,
+    pub enable_tailscale: bool,
+    pub tailscale_probe_interval: Duration,
+    pub tailscale_poll_interval: Duration,
+    pub lan_upgrade_cooldown: Duration,
     pub message_storage: MessageStorageMode,
     pub markdown_dir: PathBuf,
 }
@@ -102,8 +110,12 @@ impl ArmadaConfig {
             base_backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(30),
             transfer_idle_timeout: Duration::from_secs(20),
-            discovery_stale_timeout: Duration::from_secs(65),
+            discovery_stale_timeout: Duration::from_secs(75),
             mdns_lost_grace: Duration::from_secs(5),
+            enable_tailscale: true,
+            tailscale_probe_interval: Duration::from_secs(30),
+            tailscale_poll_interval: Duration::from_secs(30),
+            lan_upgrade_cooldown: Duration::from_secs(15),
             message_storage: MessageStorageMode::Ephemeral,
             markdown_dir,
         }
@@ -120,6 +132,8 @@ pub struct LocalInfo {
     pub cert_fingerprint: String,
     pub spki_fingerprint: String,
     pub download_dir: PathBuf,
+    #[serde(default)]
+    pub tailscale: TailscaleStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,6 +155,12 @@ pub struct PeerSnapshot {
     pub state: ConnectionState,
     pub known_addresses: Vec<SocketAddr>,
     pub discovered_addrs: Vec<SocketAddr>,
+    #[serde(default)]
+    pub tailscale_address: Option<SocketAddr>,
+    #[serde(default)]
+    pub active_address: Option<SocketAddr>,
+    #[serde(default)]
+    pub active_transport: Option<ConnectionTransport>,
     pub cert_fingerprint: Option<String>,
     pub battery: Option<BatteryState>,
     pub pending_pairing: Option<PendingPairInfo>,
@@ -265,12 +285,16 @@ pub enum ArmadaEvent {
         code: String,
         message: String,
     },
+    TailscaleStatusChanged {
+        status: TailscaleStatus,
+    },
 }
 
 struct ActiveConnHandle {
     conn_id: u64,
     is_outbound: bool,
     remote_listen_addr: SocketAddr,
+    transport: ConnectionTransport,
     tls_peer_fp: String,
     outbound_tx: mpsc::Sender<ControlMessage>,
     cancel: CancellationToken,
@@ -284,6 +308,7 @@ struct PeerRuntime {
     device_type: DeviceType,
     state: ConnectionState,
     discovered_addrs: Vec<SocketAddr>,
+    tailscale_address: Option<SocketAddr>,
     cert_fingerprint: Option<String>,
     battery: Option<BatteryState>,
     pending_pairing: Option<PendingPairInfo>,
@@ -294,7 +319,9 @@ struct PeerRuntime {
     last_mdns_seen_ms: i64,
     last_mdns_lost_ms: i64,
     last_udp_seen_ms: i64,
+    last_tailscale_seen_ms: i64,
     last_discovery_seen_ms: i64,
+    last_lan_upgrade_ms: i64,
 }
 
 impl PeerRuntime {
@@ -305,6 +332,7 @@ impl PeerRuntime {
             device_type,
             state: ConnectionState::Disconnected,
             discovered_addrs: Vec::new(),
+            tailscale_address: None,
             cert_fingerprint: None,
             battery: None,
             pending_pairing: None,
@@ -315,14 +343,38 @@ impl PeerRuntime {
             last_mdns_seen_ms: 0,
             last_mdns_lost_ms: 0,
             last_udp_seen_ms: 0,
+            last_tailscale_seen_ms: 0,
             last_discovery_seen_ms: 0,
+            last_lan_upgrade_ms: 0,
         }
     }
 
     fn push_discovered_addr(&mut self, addr: SocketAddr) {
         self.discovered_addrs.retain(|a| *a != addr);
-        self.discovered_addrs.insert(0, addr);
-        self.discovered_addrs.truncate(5);
+        let mut lan: Vec<SocketAddr> = self
+            .discovered_addrs
+            .iter()
+            .copied()
+            .filter(|a| !is_tailscale_ip(a.ip()))
+            .collect();
+        let mut ts: Vec<SocketAddr> = self
+            .discovered_addrs
+            .iter()
+            .copied()
+            .filter(|a| is_tailscale_ip(a.ip()))
+            .collect();
+        if is_tailscale_ip(addr.ip()) {
+            self.tailscale_address = Some(addr);
+            ts.insert(0, addr);
+        } else {
+            lan.insert(0, addr);
+        }
+        if !ts.is_empty() && lan.len() > 4 {
+            lan.truncate(4);
+        }
+        lan.extend(ts);
+        lan.truncate(5);
+        self.discovered_addrs = lan;
     }
 
     fn record_discovery(&mut self, source: DiscoverySource, now: i64) {
@@ -335,6 +387,9 @@ impl PeerRuntime {
             }
             DiscoverySource::Udp => {
                 self.last_udp_seen_ms = now;
+            }
+            DiscoverySource::Tailscale => {
+                self.last_tailscale_seen_ms = now;
             }
         }
     }
@@ -352,6 +407,11 @@ impl PeerRuntime {
         if self.last_udp_seen_ms > 0 && now.saturating_sub(self.last_udp_seen_ms) < stale_timeout_ms {
             return true;
         }
+        if self.last_tailscale_seen_ms > 0
+            && now.saturating_sub(self.last_tailscale_seen_ms) < stale_timeout_ms
+        {
+            return true;
+        }
         if self.last_mdns_lost_ms > 0
             && effective_grace_ms > 0
             && now.saturating_sub(self.last_mdns_lost_ms) < effective_grace_ms
@@ -362,8 +422,14 @@ impl PeerRuntime {
     }
 
     fn primary_discovery_source(&self) -> DiscoverySource {
-        if self.mdns_active || (self.last_mdns_seen_ms > 0 && self.last_mdns_seen_ms >= self.last_udp_seen_ms) {
+        if self.mdns_active
+            || (self.last_mdns_seen_ms > 0
+                && self.last_mdns_seen_ms >= self.last_udp_seen_ms
+                && self.last_mdns_seen_ms >= self.last_tailscale_seen_ms)
+        {
             DiscoverySource::Mdns
+        } else if self.last_tailscale_seen_ms > self.last_udp_seen_ms {
+            DiscoverySource::Tailscale
         } else {
             DiscoverySource::Udp
         }
@@ -372,7 +438,7 @@ impl PeerRuntime {
 
 pub struct ArmadaNode {
     inner: Arc<NodeInner>,
-    udp_handle: Option<UdpDiscoveryHandle>,
+    udp_handle: Option<Arc<UdpDiscoveryHandle>>,
     avahi_handle: Option<AvahiDiscoveryHandle>,
     net_handle: Option<NetworkMonitorHandle>,
 }
@@ -385,6 +451,10 @@ struct NodeInner {
     tls_ctx: ArmadaTlsContext,
     store: Arc<dyn PairedDeviceStore>,
     battery_provider: Arc<dyn BatteryProvider>,
+    tailscale_provider: Arc<dyn TailscaleProvider>,
+    tailscale_snapshot: RwLock<TailscaleSnapshot>,
+    tailscale_refresh_notify: Arc<Notify>,
+    udp_handle: Option<Arc<UdpDiscoveryHandle>>,
     transfers: Arc<TransferRegistry>,
     messages: Mutex<Box<dyn MessageStore>>,
     peers: RwLock<HashMap<String, PeerRuntime>>,
@@ -394,10 +464,43 @@ struct NodeInner {
     cancel: CancellationToken,
 }
 
+fn compute_tailscale_udp_targets(
+    snap: &TailscaleSnapshot,
+    paired: &[PairedDeviceRecord],
+    configured_udp_port: u16,
+    enable_tailscale: bool,
+) -> Vec<SocketAddr> {
+    if !enable_tailscale {
+        return Vec::new();
+    }
+    let mut targets = snap.effective_probe_targets(DEFAULT_UDP_PORT);
+    if snap.available && configured_udp_port != 0 {
+        for rec in paired {
+            if let Some(ts_addr) = rec.tailscale_address {
+                if is_tailscale_ip(ts_addr.ip()) {
+                    let probe = SocketAddr::new(ts_addr.ip(), DEFAULT_UDP_PORT);
+                    if !targets.contains(&probe) {
+                        targets.push(probe);
+                    }
+                }
+            }
+        }
+    }
+    targets
+}
+
 impl ArmadaNode {
     pub async fn start(
         config: ArmadaConfig,
         battery_provider: Option<Arc<dyn BatteryProvider>>,
+    ) -> Result<Self> {
+        Self::start_with_providers(config, battery_provider, None).await
+    }
+
+    pub async fn start_with_providers(
+        config: ArmadaConfig,
+        battery_provider: Option<Arc<dyn BatteryProvider>>,
+        tailscale_provider: Option<Arc<dyn TailscaleProvider>>,
     ) -> Result<Self> {
         let identity = DeviceIdentity::load_or_create(&config.data_dir)?;
         let tls_ctx = ArmadaTlsContext::new(&identity)?;
@@ -417,6 +520,8 @@ impl ArmadaNode {
 
         let battery_provider = battery_provider
             .unwrap_or_else(|| Arc::new(StaticBatteryProvider::new(BatteryState::default())));
+        let tailscale_provider =
+            tailscale_provider.unwrap_or_else(|| Arc::new(SystemTailscaleProvider));
         let (events_tx, _) = broadcast::channel(512);
         let cancel = CancellationToken::new();
 
@@ -430,9 +535,22 @@ impl ArmadaNode {
                 rec.device_type,
             );
             rt.cert_fingerprint = Some(rec.cert_fingerprint.clone());
+            rt.tailscale_address = rec.tailscale_address;
             rt.state = ConnectionState::Reconnecting;
             initial_peers.insert(rec.device_id.clone(), rt);
         }
+
+        let initial_ts_snap = if config.enable_tailscale {
+            tailscale_provider.query().await
+        } else {
+            TailscaleSnapshot::default()
+        };
+        let initial_ts_targets = compute_tailscale_udp_targets(
+            &initial_ts_snap,
+            &paired_list,
+            config.udp_port,
+            config.enable_tailscale,
+        );
 
         let (disc_tx, mut disc_rx) = mpsc::channel::<DiscoveryEvent>(128);
 
@@ -446,8 +564,14 @@ impl ArmadaNode {
                 fp_prefix: identity.fp_prefix(),
                 broadcast_interval: config.udp_broadcast_interval,
                 unicast_targets: config.udp_unicast_targets.clone(),
+                tailscale_probe_interval: config.tailscale_poll_interval.min(config.tailscale_probe_interval),
             };
-            Some(start_udp_discovery(udp_cfg, disc_tx.clone())?)
+            let handle = Arc::new(start_udp_discovery(udp_cfg, disc_tx.clone())?);
+            if !initial_ts_targets.is_empty() {
+                handle.set_tailscale_targets(initial_ts_targets);
+                handle.trigger_tailscale_probe();
+            }
+            Some(handle)
         } else {
             None
         };
@@ -469,6 +593,7 @@ impl ArmadaNode {
 
         let initial_messages =
             open_message_store(config.message_storage, &config.data_dir, &config.markdown_dir, Vec::new())?;
+        let tailscale_refresh_notify = Arc::new(Notify::new());
 
         let inner = Arc::new(NodeInner {
             config: RwLock::new(config.clone()),
@@ -478,6 +603,10 @@ impl ArmadaNode {
             tls_ctx,
             store,
             battery_provider: battery_provider.clone(),
+            tailscale_provider,
+            tailscale_snapshot: RwLock::new(initial_ts_snap),
+            tailscale_refresh_notify,
+            udp_handle: udp_handle.clone(),
             transfers: Arc::new(TransferRegistry::new()),
             messages: Mutex::new(initial_messages),
             peers: RwLock::new(initial_peers),
@@ -594,6 +723,28 @@ impl ArmadaNode {
             None
         };
 
+        // Tailscale status & peer target monitor
+        {
+            let inner_ts = inner.clone();
+            let poll_interval = config.tailscale_poll_interval.max(Duration::from_millis(200));
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(poll_interval);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                ticker.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = inner_ts.cancel.cancelled() => break,
+                        _ = ticker.tick() => {
+                            inner_ts.refresh_tailscale_state().await;
+                        }
+                        _ = inner_ts.tailscale_refresh_notify.notified() => {
+                            inner_ts.refresh_tailscale_state().await;
+                        }
+                    }
+                }
+            });
+        }
+
         // Start reconnect loops for all previously paired devices
         for rec in paired_list {
             inner.spawn_reconnect_loop(rec.device_id);
@@ -618,6 +769,7 @@ impl ArmadaNode {
 
     pub async fn local_info(&self) -> LocalInfo {
         let cfg = self.inner.config.read().await;
+        let ts = self.inner.tailscale_snapshot.read().await;
         LocalInfo {
             device_id: self.inner.identity.device_id.clone(),
             device_name: cfg.device_name.clone(),
@@ -627,7 +779,38 @@ impl ArmadaNode {
             cert_fingerprint: self.inner.identity.cert_fingerprint.clone(),
             spki_fingerprint: self.inner.identity.spki_fingerprint.clone(),
             download_dir: cfg.download_dir.clone(),
+            tailscale: ts.to_status(cfg.enable_tailscale),
         }
+    }
+
+    pub async fn tailscale_status(&self) -> TailscaleStatus {
+        let enabled = self.inner.config.read().await.enable_tailscale;
+        self.inner.tailscale_snapshot.read().await.to_status(enabled)
+    }
+
+    pub async fn set_tailscale_enabled(&self, enabled: bool) {
+        self.inner.set_tailscale_enabled(enabled).await;
+    }
+
+    pub async fn resolve_address(&self, raw: &str) -> Result<SocketAddr> {
+        let suffix = self
+            .inner
+            .tailscale_snapshot
+            .read()
+            .await
+            .magic_dns_suffix
+            .clone();
+        resolve_connect_target(raw, DEFAULT_TCP_PORT, suffix.as_deref()).await
+    }
+
+    pub async fn connect_by_address_str(&self, raw: &str) -> Result<String> {
+        let addr = self.resolve_address(raw).await?;
+        self.connect_by_address(addr).await
+    }
+
+    pub async fn request_pair_by_address_str(&self, raw: &str) -> Result<(String, String)> {
+        let addr = self.resolve_address(raw).await?;
+        self.request_pair_by_address(addr).await
     }
 
     pub async fn set_download_dir(&self, dir: PathBuf) -> Result<()> {
@@ -699,6 +882,7 @@ impl ArmadaNode {
     }
 
     pub fn trigger_discovery(&self) {
+        self.inner.tailscale_refresh_notify.notify_one();
         if let Some(udp) = &self.udp_handle {
             udp.trigger_probe();
         }
@@ -922,6 +1106,13 @@ impl NodeInner {
             .values()
             .map(|p| {
                 let rec = self.store.get(&p.device_id);
+                let tailscale_address = p
+                    .tailscale_address
+                    .or_else(|| rec.as_ref().and_then(|r| r.tailscale_address));
+                let active_conn = p
+                    .active_conn
+                    .as_ref()
+                    .filter(|c| !c.cancel.is_cancelled());
                 PeerSnapshot {
                     device_id: p.device_id.clone(),
                     device_name: p.device_name.clone(),
@@ -930,6 +1121,9 @@ impl NodeInner {
                     state: p.state,
                     known_addresses: rec.map(|r| r.known_addresses).unwrap_or_default(),
                     discovered_addrs: p.discovered_addrs.clone(),
+                    tailscale_address,
+                    active_address: active_conn.map(|c| c.remote_listen_addr),
+                    active_transport: active_conn.map(|c| c.transport),
                     cert_fingerprint: p.cert_fingerprint.clone(),
                     battery: p.battery.clone(),
                     pending_pairing: p.pending_pairing.clone(),
@@ -938,6 +1132,117 @@ impl NodeInner {
             .collect();
         out.sort_by(|a, b| a.device_name.cmp(&b.device_name).then(a.device_id.cmp(&b.device_id)));
         out
+    }
+
+    async fn refresh_tailscale_state(self: &Arc<Self>) {
+        let (enable_ts, udp_port) = {
+            let cfg = self.config.read().await;
+            (cfg.enable_tailscale, cfg.udp_port)
+        };
+        if !enable_ts {
+            let prev_status = self.tailscale_snapshot.read().await.to_status(false);
+            let prev_available = self.tailscale_snapshot.read().await.available;
+            if prev_available {
+                *self.tailscale_snapshot.write().await = TailscaleSnapshot::default();
+            }
+            if let Some(udp) = &self.udp_handle {
+                udp.set_tailscale_targets(Vec::new());
+            }
+            let next_status = TailscaleStatus {
+                enabled: false,
+                ..Default::default()
+            };
+            if prev_status != next_status {
+                self.emit(ArmadaEvent::TailscaleStatusChanged {
+                    status: next_status,
+                });
+            }
+            return;
+        }
+
+        let new_snap = self.tailscale_provider.query().await;
+        let (prev_snap, prev_status) = {
+            let guard = self.tailscale_snapshot.read().await;
+            (guard.clone(), guard.to_status(true))
+        };
+        let new_status = new_snap.to_status(true);
+
+        let paired = self.store.list();
+        let targets = compute_tailscale_udp_targets(&new_snap, &paired, udp_port, true);
+        let prev_targets = compute_tailscale_udp_targets(&prev_snap, &paired, udp_port, true);
+
+        *self.tailscale_snapshot.write().await = new_snap.clone();
+        if let Some(udp) = &self.udp_handle {
+            udp.set_tailscale_targets(targets.clone());
+        }
+
+        if new_status != prev_status {
+            self.emit(ArmadaEvent::TailscaleStatusChanged {
+                status: new_status,
+            });
+        }
+
+        let newly_available = new_snap.available && !prev_snap.available;
+        let ip_changed = new_snap.self_ip != prev_snap.self_ip && new_snap.available;
+        let targets_changed = targets != prev_targets && !targets.is_empty();
+        if newly_available || ip_changed || targets_changed {
+            if let Some(udp) = &self.udp_handle {
+                udp.trigger_tailscale_probe();
+            }
+            let mut to_wake = Vec::new();
+            {
+                let peers = self.peers.read().await;
+                for peer in peers.values() {
+                    if self.store.is_paired(&peer.device_id)
+                        && !peer.key_mismatch_blocked
+                        && peer.state != ConnectionState::ConnectedAuthenticated
+                    {
+                        peer.reconnect_notify.notify_one();
+                        to_wake.push(peer.device_id.clone());
+                    }
+                }
+            }
+            for id in to_wake {
+                self.spawn_reconnect_loop(id);
+            }
+        }
+    }
+
+    async fn set_tailscale_enabled(self: &Arc<Self>, enabled: bool) {
+        {
+            let mut cfg = self.config.write().await;
+            if cfg.enable_tailscale == enabled {
+                return;
+            }
+            cfg.enable_tailscale = enabled;
+        }
+        if !enabled {
+            if let Some(udp) = &self.udp_handle {
+                udp.set_tailscale_targets(Vec::new());
+            }
+            *self.tailscale_snapshot.write().await = TailscaleSnapshot::default();
+            {
+                let peers = self.peers.read().await;
+                for peer in peers.values() {
+                    if let Some(conn) = &peer.active_conn {
+                        if conn.transport == ConnectionTransport::Tailscale {
+                            conn.cancel.cancel();
+                        }
+                    }
+                }
+            }
+            self.emit(ArmadaEvent::TailscaleStatusChanged {
+                status: TailscaleStatus {
+                    enabled: false,
+                    ..Default::default()
+                },
+            });
+        } else {
+            let status = self.tailscale_snapshot.read().await.to_status(true);
+            self.emit(ArmadaEvent::TailscaleStatusChanged { status });
+            self.refresh_tailscale_state().await;
+            self.tailscale_refresh_notify.notify_one();
+        }
     }
 
     fn supersede_endpoint_locked(
@@ -1027,10 +1332,28 @@ impl NodeInner {
                 if dev.device_id == self.identity.device_id {
                     return;
                 }
+                let is_ts_discovery =
+                    dev.source == DiscoverySource::Tailscale || is_tailscale_ip(dev.addr.ip());
+                let (hb_ms, enable_ts, upgrade_cooldown_ms) = {
+                    let cfg = self.config.read().await;
+                    (
+                        cfg.heartbeat_interval.as_millis() as i64,
+                        cfg.enable_tailscale,
+                        cfg.lan_upgrade_cooldown.as_millis() as i64,
+                    )
+                };
+                if is_ts_discovery && !enable_ts {
+                    return;
+                }
                 let is_paired = self.store.is_paired(&dev.device_id);
+                let has_active_xfer = if is_paired && !is_ts_discovery {
+                    self.transfers.has_active_for_peer(&dev.device_id).await
+                } else {
+                    false
+                };
                 let now = now_ms();
-                let hb_ms = self.config.read().await.heartbeat_interval.as_millis() as i64;
                 let mut should_wake_reconnect = false;
+                let mut lan_upgrade_addr: Option<SocketAddr> = None;
                 let blocked;
                 let evicted;
                 {
@@ -1069,9 +1392,21 @@ impl NodeInner {
                     entry.push_discovered_addr(dev.addr);
                     entry.record_discovery(dev.source, now);
                     blocked = entry.key_mismatch_blocked;
-                    if is_paired && !blocked && entry.state != ConnectionState::ConnectedAuthenticated {
-                        should_wake_reconnect = true;
-                        entry.reconnect_notify.notify_one();
+                    if is_paired && !blocked {
+                        if entry.state != ConnectionState::ConnectedAuthenticated {
+                            should_wake_reconnect = true;
+                            entry.reconnect_notify.notify_one();
+                        } else if !is_ts_discovery
+                            && !has_active_xfer
+                            && entry.active_conn.as_ref().is_some_and(|c| {
+                                !c.cancel.is_cancelled()
+                                    && c.transport == ConnectionTransport::Tailscale
+                            })
+                            && now.saturating_sub(entry.last_lan_upgrade_ms) >= upgrade_cooldown_ms
+                        {
+                            entry.last_lan_upgrade_ms = now;
+                            lan_upgrade_addr = Some(dev.addr);
+                        }
                     }
                     evicted = self.supersede_endpoint_locked(&mut peers, &dev.device_id, dev.addr);
                 }
@@ -1089,7 +1424,17 @@ impl NodeInner {
                     self.emit(ArmadaEvent::DiscoveryLost { device_id, source });
                 }
                 if should_wake_reconnect && !blocked {
-                    self.spawn_reconnect_loop(dev.device_id);
+                    self.spawn_reconnect_loop(dev.device_id.clone());
+                }
+                if let Some(upgrade_addr) = lan_upgrade_addr {
+                    let this = self.clone();
+                    let peer_id = dev.device_id;
+                    tokio::spawn(async move {
+                        debug!("attempting Tailscale -> LAN upgrade for {peer_id} at {upgrade_addr}");
+                        if let Err(e) = this.connect_outbound_and_hello(upgrade_addr).await {
+                            debug!("LAN upgrade attempt for {peer_id} at {upgrade_addr} failed: {e}");
+                        }
+                    });
                 }
             }
             DiscoveryEvent::Lost { device_id, source } => {
@@ -1156,17 +1501,26 @@ impl NodeInner {
     }
 
     async fn connect_peer(self: &Arc<Self>, device_id: &str) -> Result<()> {
-        let mut candidates = Vec::new();
-        if let Some(rec) = self.store.get(device_id) {
-            candidates.extend(rec.known_addresses);
-        }
-        if let Some(p) = self.peers.read().await.get(device_id) {
-            for a in &p.discovered_addrs {
-                if !candidates.contains(a) {
-                    candidates.push(*a);
-                }
-            }
-        }
+        let enable_ts = self.config.read().await.enable_tailscale;
+        let rec = self.store.get(device_id);
+        let known = rec
+            .as_ref()
+            .map(|r| r.known_addresses.clone())
+            .unwrap_or_default();
+        let stored_ts = rec.as_ref().and_then(|r| r.tailscale_address);
+        let (discovered, runtime_ts) = {
+            let peers = self.peers.read().await;
+            peers
+                .get(device_id)
+                .map(|p| (p.discovered_addrs.clone(), p.tailscale_address))
+                .unwrap_or_default()
+        };
+        let candidates = sort_candidate_addresses(
+            &discovered,
+            &known,
+            runtime_ts.or(stored_ts),
+            enable_ts,
+        );
         if candidates.is_empty() {
             return Err(ArmadaError::DeviceNotFound(format!(
                 "no known or discovered addresses for {device_id}"
@@ -1265,7 +1619,16 @@ impl NodeInner {
         R: tokio::io::AsyncRead + Unpin + Send + 'static,
         W: tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
-        let local_cfg = self.config.read().await.clone();
+        let (local_cfg, ts_snap) = {
+            let cfg = self.config.read().await.clone();
+            let ts = self.tailscale_snapshot.read().await.clone();
+            (cfg, ts)
+        };
+        let local_ts_ip = if local_cfg.enable_tailscale {
+            ts_snap.self_ip.map(|ip| ip.to_string())
+        } else {
+            None
+        };
         let hello = ControlMessage::Hello(HelloPayload {
             device_id: self.identity.device_id.clone(),
             device_name: local_cfg.device_name.clone(),
@@ -1273,6 +1636,7 @@ impl NodeInner {
             protocol_version: PROTOCOL_VERSION,
             tcp_port: self.tcp_port,
             cert_fingerprint: self.identity.cert_fingerprint.clone(),
+            tailscale_ip: local_ts_ip,
         });
         write_control_message(&mut writer, &hello).await?;
 
@@ -1354,6 +1718,18 @@ impl NodeInner {
 
         let peer_id = remote_hello.device_id.clone();
         let remote_listen_addr = SocketAddr::new(peer_socket_addr.ip(), remote_hello.tcp_port);
+        let conn_transport = ConnectionTransport::from_ip(peer_socket_addr.ip());
+        let hello_ts_addr = remote_hello
+            .tailscale_ip
+            .as_deref()
+            .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok())
+            .filter(|ip| is_tailscale_ip(*ip))
+            .map(|ip| SocketAddr::new(ip, remote_hello.tcp_port));
+        let inferred_ts_addr = if is_tailscale_ip(remote_listen_addr.ip()) {
+            Some(remote_listen_addr)
+        } else {
+            hello_ts_addr
+        };
 
         // Key-mismatch check against persistent paired device store
         let paired_rec = self.store.get(&peer_id);
@@ -1439,20 +1815,52 @@ impl NodeInner {
                 entry.cert_fingerprint = Some(tls_peer_fp.clone());
                 entry.key_mismatch_blocked = false;
                 entry.push_discovered_addr(remote_listen_addr);
+                if let Some(ts_addr) = inferred_ts_addr {
+                    entry.tailscale_address = Some(ts_addr);
+                    if ts_addr != remote_listen_addr {
+                        entry.push_discovered_addr(ts_addr);
+                    }
+                }
 
                 if let Some(existing) = &entry.active_conn {
                     if !existing.cancel.is_cancelled() {
-                        if existing.is_outbound != is_outbound {
-                            // Smaller device_id keeps outbound; larger device_id keeps inbound.
-                            let prefer_outbound = self.identity.device_id < peer_id;
-                            if is_outbound != prefer_outbound {
-                                keep_this_conn = false;
-                            } else {
+                        match (existing.transport, conn_transport) {
+                            (ConnectionTransport::Tailscale, ConnectionTransport::Lan) => {
+                                // LAN always supersedes an active Tailscale connection.
                                 existing.cancel.cancel();
                             }
-                        } else {
-                            // Same direction (reconnect race): replace older with newer.
-                            existing.cancel.cancel();
+                            (ConnectionTransport::Lan, ConnectionTransport::Tailscale) => {
+                                if existing.probe_deadline_ms.load(Ordering::Relaxed) > 0 {
+                                    // Existing LAN socket is already suspected stale.
+                                    existing.cancel.cancel();
+                                } else {
+                                    keep_this_conn = false;
+                                    let probe_window = (local_cfg.heartbeat_interval.as_millis() as i64 * 2)
+                                        .min(2500)
+                                        .max(400);
+                                    let _ = existing.probe_deadline_ms.compare_exchange(
+                                        0,
+                                        now_ms() + probe_window,
+                                        Ordering::Relaxed,
+                                        Ordering::Relaxed,
+                                    );
+                                    existing.probe_notify.notify_one();
+                                }
+                            }
+                            _ => {
+                                if existing.is_outbound != is_outbound {
+                                    // Smaller device_id keeps outbound; larger device_id keeps inbound.
+                                    let prefer_outbound = self.identity.device_id < peer_id;
+                                    if is_outbound != prefer_outbound {
+                                        keep_this_conn = false;
+                                    } else {
+                                        existing.cancel.cancel();
+                                    }
+                                } else {
+                                    // Same direction (reconnect race): replace older with newer.
+                                    existing.cancel.cancel();
+                                }
+                            }
                         }
                     }
                 }
@@ -1463,6 +1871,7 @@ impl NodeInner {
                         conn_id,
                         is_outbound,
                         remote_listen_addr,
+                        transport: conn_transport,
                         tls_peer_fp: tls_peer_fp.clone(),
                         outbound_tx: outbound_tx.clone(),
                         cancel: conn_cancel.clone(),
@@ -1482,8 +1891,16 @@ impl NodeInner {
             });
         }
 
+        if is_paired {
+            if let Some(ts_addr) = inferred_ts_addr {
+                if ts_addr != remote_listen_addr || !keep_this_conn {
+                    let _ = self.store.record_tailscale_address(&peer_id, ts_addr);
+                }
+            }
+        }
+
         if !keep_this_conn {
-            debug!("simultaneous connect tie-breaker yielded connection {conn_id} for {peer_id}");
+            debug!("connection tie-breaker yielded connection {conn_id} ({conn_transport:?}) for {peer_id}");
             if let Some(tx) = ready_tx.take() {
                 let _ = tx.send(Ok(peer_id));
             }
@@ -1743,14 +2160,18 @@ impl NodeInner {
             }
             ControlMessage::PairResponse(resp) => {
                 if resp.accepted {
-                    let (dev_name, dev_type) = {
+                    let (dev_name, dev_type, ts_addr) = {
                         let mut peers = self.peers.write().await;
                         let Some(entry) = peers.get_mut(peer_id) else {
                             return true;
                         };
                         entry.pending_pairing = None;
                         entry.state = ConnectionState::ConnectedAuthenticated;
-                        (entry.device_name.clone(), entry.device_type)
+                        (
+                            entry.device_name.clone(),
+                            entry.device_type,
+                            entry.tailscale_address,
+                        )
                     };
                     let mut rec = PairedDeviceRecord {
                         device_id: peer_id.to_string(),
@@ -1759,6 +2180,7 @@ impl NodeInner {
                         cert_fingerprint: tls_peer_fp.to_string(),
                         cert_pem: None,
                         known_addresses: vec![remote_listen_addr],
+                        tailscale_address: ts_addr,
                         paired_at_ms: now_ms(),
                         last_seen_ms: Some(now_ms()),
                     };
@@ -2408,7 +2830,7 @@ impl NodeInner {
         accepted: bool,
         reason: Option<String>,
     ) -> Result<()> {
-        let (outbound_tx, remote_listen_addr, remote_fp, dev_name, dev_type) = {
+        let (outbound_tx, remote_listen_addr, remote_fp, dev_name, dev_type, ts_addr) = {
             let mut peers = self.peers.write().await;
             let p = peers
                 .get_mut(device_id)
@@ -2430,6 +2852,7 @@ impl NodeInner {
                 pending.cert_fingerprint,
                 p.device_name.clone(),
                 p.device_type,
+                p.tailscale_address,
             )
         };
 
@@ -2441,6 +2864,7 @@ impl NodeInner {
                 cert_fingerprint: remote_fp.clone(),
                 cert_pem: None,
                 known_addresses: vec![remote_listen_addr],
+                tailscale_address: ts_addr,
                 paired_at_ms: now_ms(),
                 last_seen_ms: Some(now_ms()),
             };
@@ -2795,21 +3219,29 @@ impl NodeInner {
                     break;
                 }
 
+                let allow_tailscale = {
+                    let cfg = this.config.read().await;
+                    let ts = this.tailscale_snapshot.read().await;
+                    cfg.enable_tailscale && (ts.available || !ts.probe_targets.is_empty())
+                };
+
                 let (already_connected, blocked, notify, mut candidates) = {
                     let peers = this.peers.read().await;
                     let Some(p) = peers.get(&device_id) else {
                         break;
                     };
-                    let mut cands = this
-                        .store
-                        .get(&device_id)
-                        .map(|r| r.known_addresses)
+                    let rec = this.store.get(&device_id);
+                    let known = rec
+                        .as_ref()
+                        .map(|r| r.known_addresses.clone())
                         .unwrap_or_default();
-                    for a in &p.discovered_addrs {
-                        if !cands.contains(a) {
-                            cands.push(*a);
-                        }
-                    }
+                    let stored_ts = rec.as_ref().and_then(|r| r.tailscale_address);
+                    let cands = sort_candidate_addresses(
+                        &p.discovered_addrs,
+                        &known,
+                        p.tailscale_address.or(stored_ts),
+                        allow_tailscale,
+                    );
                     (
                         p.state == ConnectionState::ConnectedAuthenticated,
                         p.key_mismatch_blocked,
@@ -2906,6 +3338,7 @@ mod tests {
         cfg.enable_udp = false;
         cfg.enable_mdns = false;
         cfg.enable_netlink = false;
+        cfg.enable_tailscale = false;
         cfg.heartbeat_interval = Duration::from_millis(250);
         cfg.discovery_stale_timeout = Duration::from_secs(2);
         cfg.mdns_lost_grace = Duration::from_millis(160);
