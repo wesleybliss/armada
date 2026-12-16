@@ -16,6 +16,7 @@ import com.gammagamma.armada.protocol.DeviceType
 import com.gammagamma.armada.protocol.HostPort
 import com.gammagamma.armada.protocol.SharedUrlRecord
 import com.gammagamma.armada.store.AtomicFilePairedDeviceStore
+import com.gammagamma.armada.tailscale.TailscaleStatus
 import com.gammagamma.armada.transfer.DirectoryFileOutputSink
 import com.gammagamma.armada.transfer.TransferDirection
 import com.gammagamma.armada.transfer.TransferItemInfo
@@ -63,6 +64,10 @@ class CliTests {
         assertFalse(defRes.options.noUdp)
         assertTrue(defRes.options.udpTargets.isEmpty())
         assertFalse(defRes.options.noMdns)
+        assertFalse(defRes.options.noTailscale)
+        assertTrue(defRes.options.tailscalePeers.isEmpty())
+        assertEquals(null, defRes.options.tailscaleSelfIp)
+        assertTrue(defRes.options.toArmadaConfig().enableTailscale)
         assertEquals(10_000L, defRes.options.heartbeatMs)
         assertEquals(1_000L, defRes.options.backoffMs)
         assertFalse(defRes.options.json)
@@ -107,16 +112,56 @@ class CliTests {
         assertTrue(parseArgs(arrayOf("--unknown")) is ParseResult.Error)
         assertTrue(parseArgs(arrayOf("--port", "99999")) is ParseResult.Error)
         assertTrue(parseArgs(arrayOf("--port")) is ParseResult.Error)
+        assertTrue(parseArgs(arrayOf("--tailscale-self-ip", "not-an-ip")) is ParseResult.Error)
+        assertTrue(parseArgs(arrayOf("--tailscale-peer", "not-a-host")) is ParseResult.Error)
+
+        val tsRes = parseArgs(
+            arrayOf(
+                "--no-tailscale",
+                "--tailscale-peer", "100.70.189.105",
+                "--tailscale-peer", "[fd7a:115c:a1e0::1]:51718",
+                "--tailscale-self-ip", "100.80.34.26",
+            ),
+        ) as ParseResult.Success
+        assertTrue(tsRes.options.noTailscale)
+        assertFalse(tsRes.options.toArmadaConfig().enableTailscale)
+        assertEquals(
+            listOf(HostPort("100.70.189.105", 51717), HostPort("fd7a:115c:a1e0::1", 51718)),
+            tsRes.options.tailscalePeers,
+        )
+        assertEquals("100.80.34.26", tsRes.options.tailscaleSelfIp)
     }
 
     @Test
     fun jsonSchemasMatchExactSpec() {
         val started = startedJson(
-            LocalInfo("id1", "armada-android", DeviceType.ANDROID, 51716, null, "fp1", "spki1"),
+            LocalInfo(
+                "id1",
+                "armada-android",
+                DeviceType.ANDROID,
+                51716,
+                null,
+                "fp1",
+                "spki1",
+                TailscaleStatus(enabled = true, available = true, selfIp = "100.80.34.26", onlinePeerCount = 2),
+            ),
         )
         assertEquals("started", started["event"]?.jsonPrimitive?.content)
         assertEquals("android", started["device_type"]?.jsonPrimitive?.content)
         assertEquals(JsonNull, started["udp_port"])
+        val tsStarted = started["tailscale"]!!.jsonObject
+        assertEquals(true, tsStarted["enabled"]?.jsonPrimitive?.boolean)
+        assertEquals(true, tsStarted["available"]?.jsonPrimitive?.boolean)
+        assertEquals("100.80.34.26", tsStarted["self_ip"]?.jsonPrimitive?.content)
+        assertEquals(2, tsStarted["online_peer_count"]?.jsonPrimitive?.int)
+
+        val tsChanged = eventToJson(
+            ArmadaEvent.TailscaleStatusChanged(
+                TailscaleStatus(enabled = true, available = true, selfIp = "100.73.237.55", onlinePeerCount = 3),
+            ),
+        )
+        assertEquals("tailscale_status_changed", tsChanged["event"]?.jsonPrimitive?.content)
+        assertEquals("100.73.237.55", tsChanged["status"]!!.jsonObject["self_ip"]?.jsonPrimitive?.content)
 
         val disc = eventToJson(
             ArmadaEvent.DiscoveryFound("d2", "linux-box", DeviceType.LINUX, HostPort("127.0.0.1", 51716), DiscoverySource.UDP),

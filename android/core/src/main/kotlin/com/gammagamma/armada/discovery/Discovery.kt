@@ -6,6 +6,7 @@ import com.gammagamma.armada.protocol.HostPort
 import com.gammagamma.armada.protocol.ProtocolConstants
 import com.gammagamma.armada.protocol.UdpDiscoveryPacket
 import com.gammagamma.armada.protocol.UdpPacketKind
+import com.gammagamma.armada.tailscale.isTailscaleIp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -30,6 +31,8 @@ enum class DiscoverySource {
     MDNS,
     @SerialName("udp")
     UDP,
+    @SerialName("tailscale")
+    TAILSCALE,
 }
 
 data class DiscoveredDevice(
@@ -82,12 +85,16 @@ class UdpDiscoveryEngine(
     private val fpPrefix: String,
     private val broadcastIntervalMs: Long,
     private val unicastTargets: List<HostPort>,
+    private val tailscaleProbeIntervalMs: Long = 30_000L,
+    private val tailscaleTargetsProvider: () -> List<HostPort> = { emptyList() },
     private val onEvent: (DiscoveryEvent) -> Unit,
 ) {
     private var socket: DatagramSocket? = null
     private var recvJob: Job? = null
     private var sendJob: Job? = null
+    private var tsSendJob: Job? = null
     private val probeChannel = Channel<Unit>(Channel.CONFLATED)
+    private val tsProbeChannel = Channel<Unit>(Channel.CONFLATED)
 
     @Volatile
     var localPort: Int = 0
@@ -120,6 +127,11 @@ class UdpDiscoveryEngine(
                     }
                     val senderAddr = packet.address ?: continue
                     val peerHostPort = HostPort.fromInet(senderAddr, pkt.tcpPort)
+                    val tsTargets = tailscaleTargetsProvider()
+                    val isTsSource = isTailscaleIp(senderAddr) || tsTargets.any { t ->
+                        t.host == peerHostPort.host && (t.port == packet.port || t.port == pkt.replyPort)
+                    }
+                    val source = if (isTsSource) DiscoverySource.TAILSCALE else DiscoverySource.UDP
                     onEvent(
                         DiscoveryEvent.Found(
                             DiscoveredDevice(
@@ -128,7 +140,7 @@ class UdpDiscoveryEngine(
                                 deviceType = pkt.deviceType,
                                 addr = peerHostPort,
                                 fpPrefix = pkt.fpPrefix,
-                                source = DiscoverySource.UDP,
+                                source = source,
                             ),
                         ),
                     )
@@ -162,30 +174,47 @@ class UdpDiscoveryEngine(
         }
 
         sendJob = scope.launch(Dispatchers.IO) {
-            sendBurst(sock, UdpPacketKind.ANNOUNCE)
+            sendLanBurst(sock, UdpPacketKind.ANNOUNCE)
             while (isActive && !sock.isClosed) {
-                val triggered = kotlinx.coroutines.withTimeoutOrNull(broadcastIntervalMs) {
-                    probeChannel.receive()
-                    true
-                } ?: false
-                if (!isActive || sock.isClosed) break
-                sendBurst(sock, if (triggered) UdpPacketKind.PROBE else UdpPacketKind.ANNOUNCE)
+                val res = kotlinx.coroutines.withTimeoutOrNull(maxOf(50L, broadcastIntervalMs)) {
+                    probeChannel.receiveCatching()
+                }
+                if (res?.isClosed == true || !isActive || sock.isClosed) break
+                sendLanBurst(sock, if (res != null) UdpPacketKind.PROBE else UdpPacketKind.ANNOUNCE)
+            }
+        }
+
+        tsSendJob = scope.launch(Dispatchers.IO) {
+            sendTailscaleBurst(sock, UdpPacketKind.PROBE)
+            while (isActive && !sock.isClosed) {
+                val res = kotlinx.coroutines.withTimeoutOrNull(maxOf(50L, tailscaleProbeIntervalMs)) {
+                    tsProbeChannel.receiveCatching()
+                }
+                if (res?.isClosed == true || !isActive || sock.isClosed) break
+                sendTailscaleBurst(sock, UdpPacketKind.PROBE)
             }
         }
     }
 
     fun triggerProbe() {
         probeChannel.trySend(Unit)
+        tsProbeChannel.trySend(Unit)
+    }
+
+    fun triggerTailscaleProbe() {
+        tsProbeChannel.trySend(Unit)
     }
 
     fun stop() {
         recvJob?.cancel()
         sendJob?.cancel()
+        tsSendJob?.cancel()
         runCatching { socket?.close() }
         probeChannel.close()
+        tsProbeChannel.close()
     }
 
-    private fun sendBurst(sock: DatagramSocket, kind: UdpPacketKind) {
+    private fun buildPacketBytes(kind: UdpPacketKind): ByteArray {
         val pkt = UdpDiscoveryPacket(
             kind = kind,
             deviceId = deviceId,
@@ -195,7 +224,11 @@ class UdpDiscoveryEngine(
             replyPort = localPort,
             fpPrefix = fpPrefix,
         )
-        val bytes = ArmadaJson.encodeToString(pkt).toByteArray(Charsets.UTF_8)
+        return ArmadaJson.encodeToString(pkt).toByteArray(Charsets.UTF_8)
+    }
+
+    private fun sendLanBurst(sock: DatagramSocket, kind: UdpPacketKind) {
+        val bytes = buildPacketBytes(kind)
         val targets = linkedSetOf<InetSocketAddress>()
 
         if (udpPort != 0) {
@@ -206,6 +239,7 @@ class UdpDiscoveryEngine(
                     val nif = ifaces.nextElement()
                     if (!nif.isUp || nif.isLoopback) continue
                     for (ia in nif.interfaceAddresses) {
+                        if (isTailscaleIp(ia.address)) continue
                         val bcast = ia.broadcast
                         if (bcast is Inet4Address) {
                             targets.add(InetSocketAddress(bcast, udpPort))
@@ -221,6 +255,23 @@ class UdpDiscoveryEngine(
             }
         }
 
+        for (target in targets) {
+            runCatching {
+                sock.send(DatagramPacket(bytes, bytes.size, target))
+            }
+        }
+    }
+
+    private fun sendTailscaleBurst(sock: DatagramSocket, kind: UdpPacketKind) {
+        val tsTargets = tailscaleTargetsProvider()
+        if (tsTargets.isEmpty()) return
+        val bytes = buildPacketBytes(kind)
+        val targets = linkedSetOf<InetSocketAddress>()
+        for (t in tsTargets) {
+            runCatching {
+                targets.add(InetSocketAddress(InetAddress.getByName(t.host), t.port))
+            }
+        }
         for (target in targets) {
             runCatching {
                 sock.send(DatagramPacket(bytes, bytes.size, target))

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use socket2::{Domain, Protocol, Socket, Type};
@@ -12,6 +12,7 @@ use tracing::{debug, trace, warn};
 use crate::discovery::{DiscoveredDevice, DiscoveryEvent, DiscoverySource};
 use crate::error::Result;
 use crate::protocol::{DeviceType, UdpDiscoveryPacket, UdpPacketKind, PROTOCOL_VERSION, UDP_MAGIC};
+use crate::tailscale::{is_tailscale_ip, is_tailscale_ipv4};
 
 #[derive(Debug, Clone)]
 pub struct UdpDiscoveryConfig {
@@ -23,11 +24,14 @@ pub struct UdpDiscoveryConfig {
     pub fp_prefix: String,
     pub broadcast_interval: Duration,
     pub unicast_targets: Vec<SocketAddr>,
+    pub tailscale_probe_interval: Duration,
 }
 
 pub struct UdpDiscoveryHandle {
     local_port: u16,
     probe_notify: Arc<Notify>,
+    ts_probe_notify: Arc<Notify>,
+    tailscale_targets: Arc<RwLock<Vec<SocketAddr>>>,
     cancel: CancellationToken,
 }
 
@@ -38,6 +42,17 @@ impl UdpDiscoveryHandle {
 
     pub fn trigger_probe(&self) {
         self.probe_notify.notify_one();
+    }
+
+    pub fn trigger_tailscale_probe(&self) {
+        self.ts_probe_notify.notify_one();
+    }
+
+    pub fn set_tailscale_targets(&self, targets: Vec<SocketAddr>) {
+        *self
+            .tailscale_targets
+            .write()
+            .expect("tailscale targets lock poisoned") = targets;
     }
 
     pub fn stop(&self) {
@@ -63,6 +78,8 @@ pub fn start_udp_discovery(
     let local_port = socket.local_addr()?.port();
 
     let probe_notify = Arc::new(Notify::new());
+    let ts_probe_notify = Arc::new(Notify::new());
+    let tailscale_targets = Arc::new(RwLock::new(Vec::<SocketAddr>::new()));
     let cancel = CancellationToken::new();
 
     // Receiver task
@@ -70,6 +87,7 @@ pub fn start_udp_discovery(
         let socket = socket.clone();
         let config = config.clone();
         let events_tx = events_tx.clone();
+        let ts_targets_ref = tailscale_targets.clone();
         let cancel = cancel.clone();
         tokio::spawn(async move {
             let mut buf = vec![0u8; 4096];
@@ -89,6 +107,19 @@ pub fn start_udp_discovery(
                                 if pkt.device_id == config.device_id {
                                     continue;
                                 }
+                                let is_ts_source = is_tailscale_ip(src.ip()) || {
+                                    let ts_guard = ts_targets_ref
+                                        .read()
+                                        .expect("tailscale targets lock poisoned");
+                                    ts_guard.contains(&src)
+                                        || (pkt.reply_port != 0
+                                            && ts_guard.contains(&SocketAddr::new(src.ip(), pkt.reply_port)))
+                                };
+                                let source = if is_ts_source {
+                                    DiscoverySource::Tailscale
+                                } else {
+                                    DiscoverySource::Udp
+                                };
                                 let peer_addr = SocketAddr::new(src.ip(), pkt.tcp_port);
                                 let _ = events_tx.send(DiscoveryEvent::Found(DiscoveredDevice {
                                     device_id: pkt.device_id.clone(),
@@ -96,7 +127,7 @@ pub fn start_udp_discovery(
                                     device_type: pkt.device_type,
                                     addr: peer_addr,
                                     fp_prefix: pkt.fp_prefix.clone(),
-                                    source: DiscoverySource::Udp,
+                                    source,
                                 })).await;
 
                                 if matches!(pkt.kind, UdpPacketKind::Announce | UdpPacketKind::Probe) {
@@ -141,20 +172,77 @@ pub fn start_udp_discovery(
     {
         let socket = socket.clone();
         let probe_notify = probe_notify.clone();
+        let ts_probe_notify = ts_probe_notify.clone();
+        let ts_targets_ref = tailscale_targets.clone();
         let cancel = cancel.clone();
         tokio::spawn(async move {
-            send_discovery_burst(&socket, &config, local_port, UdpPacketKind::Announce).await;
-            let mut interval = tokio::time::interval(config.broadcast_interval);
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            interval.tick().await; // consume immediate first tick
+            send_discovery_burst(
+                &socket,
+                &config,
+                local_port,
+                UdpPacketKind::Announce,
+                true,
+                true,
+                &ts_targets_ref,
+            )
+            .await;
+
+            let lan_dur = config.broadcast_interval.max(Duration::from_millis(50));
+            let mut lan_interval = tokio::time::interval(lan_dur);
+            lan_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            lan_interval.tick().await;
+
+            let ts_dur = config.tailscale_probe_interval.max(Duration::from_millis(50));
+            let mut ts_interval = tokio::time::interval(ts_dur);
+            ts_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ts_interval.tick().await;
+
             loop {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
-                    _ = interval.tick() => {
-                        send_discovery_burst(&socket, &config, local_port, UdpPacketKind::Announce).await;
+                    _ = lan_interval.tick() => {
+                        send_discovery_burst(
+                            &socket,
+                            &config,
+                            local_port,
+                            UdpPacketKind::Announce,
+                            true,
+                            false,
+                            &ts_targets_ref,
+                        ).await;
+                    }
+                    _ = ts_interval.tick() => {
+                        send_discovery_burst(
+                            &socket,
+                            &config,
+                            local_port,
+                            UdpPacketKind::Probe,
+                            false,
+                            true,
+                            &ts_targets_ref,
+                        ).await;
                     }
                     _ = probe_notify.notified() => {
-                        send_discovery_burst(&socket, &config, local_port, UdpPacketKind::Probe).await;
+                        send_discovery_burst(
+                            &socket,
+                            &config,
+                            local_port,
+                            UdpPacketKind::Probe,
+                            true,
+                            true,
+                            &ts_targets_ref,
+                        ).await;
+                    }
+                    _ = ts_probe_notify.notified() => {
+                        send_discovery_burst(
+                            &socket,
+                            &config,
+                            local_port,
+                            UdpPacketKind::Probe,
+                            false,
+                            true,
+                            &ts_targets_ref,
+                        ).await;
                     }
                 }
             }
@@ -164,6 +252,8 @@ pub fn start_udp_discovery(
     Ok(UdpDiscoveryHandle {
         local_port,
         probe_notify,
+        ts_probe_notify,
+        tailscale_targets,
         cancel,
     })
 }
@@ -173,7 +263,67 @@ async fn send_discovery_burst(
     config: &UdpDiscoveryConfig,
     local_port: u16,
     kind: UdpPacketKind,
+    include_lan: bool,
+    include_tailscale: bool,
+    tailscale_targets: &Arc<RwLock<Vec<SocketAddr>>>,
 ) {
+    let mut targets: Vec<SocketAddr> = Vec::new();
+    let broadcast_port = if config.udp_port != 0 {
+        config.udp_port
+    } else {
+        local_port
+    };
+
+    if include_lan {
+        // Only emit LAN broadcasts when using a deterministic UDP port.
+        if config.udp_port != 0 {
+            targets.push(SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::BROADCAST,
+                broadcast_port,
+            )));
+            if let Ok(ifaces) = if_addrs::get_if_addrs() {
+                for iface in ifaces {
+                    if iface.is_loopback() {
+                        continue;
+                    }
+                    if let if_addrs::IfAddr::V4(v4) = iface.addr {
+                        if is_tailscale_ipv4(v4.ip) {
+                            continue;
+                        }
+                        if let Some(bcast) = v4.broadcast {
+                            let addr = SocketAddr::V4(SocketAddrV4::new(bcast, broadcast_port));
+                            if !targets.contains(&addr) {
+                                targets.push(addr);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for t in &config.unicast_targets {
+            if !targets.contains(t) {
+                targets.push(*t);
+            }
+        }
+    }
+
+    if include_tailscale {
+        let ts_list = tailscale_targets
+            .read()
+            .expect("tailscale targets lock poisoned")
+            .clone();
+        for t in ts_list {
+            if !targets.contains(&t) {
+                targets.push(t);
+            }
+        }
+    }
+
+    if targets.is_empty() {
+        return;
+    }
+
     let pkt = UdpDiscoveryPacket {
         magic: UDP_MAGIC.to_string(),
         v: PROTOCOL_VERSION,
@@ -188,42 +338,6 @@ async fn send_discovery_burst(
     let Ok(bytes) = serde_json::to_vec(&pkt) else {
         return;
     };
-
-    let mut targets: Vec<SocketAddr> = Vec::new();
-    let broadcast_port = if config.udp_port != 0 {
-        config.udp_port
-    } else {
-        local_port
-    };
-
-    // Only emit LAN broadcasts when using a deterministic UDP port or when no explicit unicast-only override was requested.
-    if config.udp_port != 0 {
-        targets.push(SocketAddr::V4(SocketAddrV4::new(
-            Ipv4Addr::BROADCAST,
-            broadcast_port,
-        )));
-        if let Ok(ifaces) = if_addrs::get_if_addrs() {
-            for iface in ifaces {
-                if iface.is_loopback() {
-                    continue;
-                }
-                if let if_addrs::IfAddr::V4(v4) = iface.addr {
-                    if let Some(bcast) = v4.broadcast {
-                        let addr = SocketAddr::V4(SocketAddrV4::new(bcast, broadcast_port));
-                        if !targets.contains(&addr) {
-                            targets.push(addr);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    for t in &config.unicast_targets {
-        if !targets.contains(t) {
-            targets.push(*t);
-        }
-    }
 
     for target in targets {
         match socket.send_to(&bytes, target).await {

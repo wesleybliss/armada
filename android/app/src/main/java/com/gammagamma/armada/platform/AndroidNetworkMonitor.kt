@@ -23,7 +23,7 @@ class AndroidNetworkMonitor(
     private var debounceJob: Job? = null
     private var initialBurstIgnored = false
 
-    private val callback = object : ConnectivityManager.NetworkCallback() {
+    private fun buildCallback() = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             scheduleNotify()
         }
@@ -37,11 +37,19 @@ class AndroidNetworkMonitor(
         }
     }
 
+    private val callback = buildCallback()
+    private val vpnCallback = buildCallback()
+
     fun start() {
         val req = NetworkRequest.Builder()
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .build()
         runCatching { cm.registerNetworkCallback(req, callback) }
+        val vpnReq = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        runCatching { cm.registerNetworkCallback(vpnReq, vpnCallback) }
         scope.launch {
             delay(1000L)
             initialBurstIgnored = true
@@ -59,6 +67,7 @@ class AndroidNetworkMonitor(
 
     fun stop() {
         runCatching { cm.unregisterNetworkCallback(callback) }
+        runCatching { cm.unregisterNetworkCallback(vpnCallback) }
         debounceJob?.cancel()
         scope.cancel()
     }

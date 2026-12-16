@@ -56,6 +56,35 @@ data class HostPort(
             val host = addr.hostAddress ?: addr.hostName
             return HostPort(host.substringBefore('%'), port)
         }
+
+        fun parseWithDefaultPort(
+            raw: String,
+            defaultPort: Int = ProtocolConstants.DEFAULT_TCP_PORT,
+        ): HostPort {
+            val trimmed = raw.trim()
+            require(trimmed.isNotEmpty()) { "invalid host:port '$raw'" }
+            if (trimmed.startsWith('[')) {
+                val close = trimmed.indexOf(']')
+                require(close > 1) { "invalid IPv6 address '$raw'" }
+                val host = trimmed.substring(1, close)
+                val rest = trimmed.substring(close + 1)
+                if (rest.isEmpty()) return HostPort(host, defaultPort)
+                require(rest.startsWith(':')) { "invalid host:port '$raw'" }
+                val port = rest.substring(1).toInt()
+                require(port in 1..65535) { "invalid port in '$raw'" }
+                return HostPort(host, port)
+            }
+            val firstColon = trimmed.indexOf(':')
+            val lastColon = trimmed.lastIndexOf(':')
+            return if (firstColon >= 0 && firstColon == lastColon) {
+                val host = trimmed.substring(0, lastColon).trim()
+                val port = trimmed.substring(lastColon + 1).toInt()
+                require(host.isNotEmpty() && port in 1..65535) { "invalid host:port '$raw'" }
+                HostPort(host, port)
+            } else {
+                HostPort(trimmed, defaultPort)
+            }
+        }
     }
 }
 
@@ -107,6 +136,7 @@ data class HelloPayload(
     @SerialName("protocol_version") val protocolVersion: Int,
     @SerialName("tcp_port") val tcpPort: Int,
     @SerialName("cert_fingerprint") val certFingerprint: String,
+    @SerialName("tailscale_ip") val tailscaleIp: String? = null,
 )
 
 @Serializable

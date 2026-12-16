@@ -99,6 +99,9 @@ pub trait ArmadaDaemon {
     fn settings_changed(&self, settings_json: &str) -> zbus::Result<()>;
 
     #[zbus(signal)]
+    fn local_info_changed(&self, local_info_json: &str) -> zbus::Result<()>;
+
+    #[zbus(signal)]
     fn notification(&self, title: &str, body: &str) -> zbus::Result<()>;
 }
 
@@ -378,6 +381,16 @@ async fn run_online_session(
             return true;
         }
     };
+    let mut local_info_stream = match proxy.receive_local_info_changed().await {
+        Ok(s) => s,
+        Err(e) => {
+            warn!("Failed to subscribe to LocalInfoChanged: {e}");
+            let _ = ui_tx.send(UiEvent::DaemonOffline {
+                reason: "Lost D-Bus signal subscription".into(),
+            });
+            return true;
+        }
+    };
     let mut pairing_stream = match proxy.receive_pairing_requested().await {
         Ok(s) => s,
         Err(e) => {
@@ -530,6 +543,26 @@ async fn run_online_session(
                                     let _ = ui_tx.send(UiEvent::SettingsUpdated(settings));
                                 }
                                 Err(e) => warn!("Failed to parse SettingsChanged JSON: {e}"),
+                            }
+                        }
+                    }
+                    None => {
+                        let _ = ui_tx.send(UiEvent::DaemonOffline {
+                            reason: "D-Bus stream closed".into(),
+                        });
+                        return true;
+                    }
+                }
+            }
+            maybe_msg = local_info_stream.next() => {
+                match maybe_msg {
+                    Some(msg) => {
+                        if let Ok(args) = msg.args() {
+                            match serde_json::from_str::<LocalInfo>(args.local_info_json) {
+                                Ok(info) => {
+                                    let _ = ui_tx.send(UiEvent::LocalInfoUpdated(info));
+                                }
+                                Err(e) => warn!("Failed to parse LocalInfoChanged JSON: {e}"),
                             }
                         }
                     }

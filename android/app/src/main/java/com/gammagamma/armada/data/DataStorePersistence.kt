@@ -102,6 +102,15 @@ class DataStorePairedDeviceStore(private val context: Context) : PairedDeviceSto
         }
     }
 
+    override suspend fun recordTailscaleAddress(deviceId: String, addr: HostPort) {
+        mutex.withLock {
+            ensureLoadedLocked()
+            val cur = records[deviceId] ?: return@withLock
+            records[deviceId] = cur.withTailscaleAddress(addr)
+            persistLocked()
+        }
+    }
+
     override suspend fun remove(deviceId: String): PairedDeviceRecord? = mutex.withLock {
         ensureLoadedLocked()
         val removed = records.remove(deviceId)

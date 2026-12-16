@@ -19,6 +19,12 @@ import com.gammagamma.armada.protocol.SmsStyleKind
 import com.gammagamma.armada.protocol.SmsStyleSpan
 import com.gammagamma.armada.protocol.SmsTransport
 import com.gammagamma.armada.store.AtomicFilePairedDeviceStore
+import com.gammagamma.armada.tailscale.JvmTailscaleProvider
+import com.gammagamma.armada.tailscale.NoopTailscaleProvider
+import com.gammagamma.armada.tailscale.StaticTailscaleProvider
+import com.gammagamma.armada.tailscale.TailscaleProvider
+import com.gammagamma.armada.tailscale.TailscaleSnapshot
+import com.gammagamma.armada.tailscale.parseNumericIp
 import com.gammagamma.armada.transfer.DirectoryFileOutputSink
 import com.gammagamma.armada.transfer.LocalFileInputSource
 import kotlinx.coroutines.CancellationException
@@ -54,6 +60,9 @@ internal data class CliOptions(
     val noUdp: Boolean = false,
     val udpTargets: List<HostPort> = emptyList(),
     val noMdns: Boolean = false,
+    val noTailscale: Boolean = false,
+    val tailscalePeers: List<HostPort> = emptyList(),
+    val tailscaleSelfIp: String? = null,
     val heartbeatMs: Long = 10_000L,
     val backoffMs: Long = 1_000L,
     val json: Boolean = false,
@@ -73,6 +82,7 @@ internal data class CliOptions(
         heartbeatIntervalMs = heartbeatMs,
         baseBackoffMs = backoffMs,
         maxBackoffMs = minOf(30_000L, maxOf(2_000L, backoffMs * 16L)),
+        enableTailscale = !noTailscale,
     )
 }
 
@@ -91,6 +101,9 @@ internal fun parseArgs(args: Array<String>): ParseResult {
     var noUdp = false
     val udpTargets = mutableListOf<HostPort>()
     var noMdns = false
+    var noTailscale = false
+    val tailscalePeers = mutableListOf<HostPort>()
+    var tailscaleSelfIp: String? = null
     var heartbeatMs = 10_000L
     var backoffMs = 1_000L
     var json = false
@@ -121,6 +134,24 @@ internal fun parseArgs(args: Array<String>): ParseResult {
                 "--no-mdns" -> {
                     if (inlineVal != null) throw IllegalArgumentException("$flag does not take a value")
                     noMdns = true
+                }
+                "--no-tailscale" -> {
+                    if (inlineVal != null) throw IllegalArgumentException("$flag does not take a value")
+                    noTailscale = true
+                }
+                "--tailscale-peer" -> {
+                    val v = requireValue()
+                    val hp = HostPort.parseWithDefaultPort(v, ProtocolConstants.DEFAULT_UDP_PORT)
+                    if (parseNumericIp(hp.host) == null) {
+                        throw IllegalArgumentException("invalid --tailscale-peer '$v': expected <ip> or <ip:port>")
+                    }
+                    tailscalePeers.add(hp)
+                }
+                "--tailscale-self-ip" -> {
+                    val v = requireValue()
+                    val ip = parseNumericIp(v)
+                        ?: throw IllegalArgumentException("invalid IP for --tailscale-self-ip: '$v'")
+                    tailscaleSelfIp = (ip.hostAddress ?: v).substringBefore('%')
                 }
                 "--json" -> {
                     if (inlineVal != null) throw IllegalArgumentException("$flag does not take a value")
@@ -174,6 +205,9 @@ internal fun parseArgs(args: Array<String>): ParseResult {
             noUdp = noUdp,
             udpTargets = udpTargets.toList(),
             noMdns = noMdns,
+            noTailscale = noTailscale,
+            tailscalePeers = tailscalePeers.toList(),
+            tailscaleSelfIp = tailscaleSelfIp,
             heartbeatMs = heartbeatMs,
             backoffMs = backoffMs,
             json = json,
@@ -185,15 +219,18 @@ internal fun usageText(): String = buildString {
     appendLine("Usage: cli [OPTIONS]")
     appendLine()
     appendLine("Options:")
-    appendLine("  --data-dir <path>         Data directory (default: ./armada-data)")
-    appendLine("  --download-dir <path>     Download directory (default: <data-dir>/downloads)")
-    appendLine("  --name <string>           Device name (default: armada-android)")
-    appendLine("  --port <int>              TCP listen port, 0 = ephemeral (default: 51716)")
-    appendLine("  --udp-port <int>          UDP discovery port, 0 = ephemeral (default: 51717)")
-    appendLine("  --no-udp                  Disable UDP discovery")
-    appendLine("  --udp-target <host:port>  Unicast UDP discovery target (repeatable)")
-    appendLine("  --no-mdns                 Disable mDNS discovery (CLI parity no-op)")
-    appendLine("  --heartbeat-ms <long>     Heartbeat interval in ms (default: 10000)")
+    appendLine("  --data-dir <path>            Data directory (default: ./armada-data)")
+    appendLine("  --download-dir <path>        Download directory (default: <data-dir>/downloads)")
+    appendLine("  --name <string>              Device name (default: armada-android)")
+    appendLine("  --port <int>                 TCP listen port, 0 = ephemeral (default: 51716)")
+    appendLine("  --udp-port <int>             UDP discovery port, 0 = ephemeral (default: 51717)")
+    appendLine("  --no-udp                     Disable UDP discovery")
+    appendLine("  --udp-target <host:port>     Unicast UDP discovery target (repeatable)")
+    appendLine("  --no-mdns                    Disable mDNS discovery (CLI parity no-op)")
+    appendLine("  --no-tailscale               Disable Tailscale discovery and fallback")
+    appendLine("  --tailscale-peer <ip[:port]> Explicit Tailscale UDP probe target (repeatable)")
+    appendLine("  --tailscale-self-ip <ip>     Override advertised Tailscale self IP")
+    appendLine("  --heartbeat-ms <long>        Heartbeat interval in ms (default: 10000)")
     appendLine("  --backoff-ms <long>       Base reconnect backoff in ms (default: 1000)")
     appendLine("  --json                    Emit compact JSON-Lines events/results to stdout")
     appendLine("  -h, --help                Show this help message and exit")
@@ -270,6 +307,7 @@ internal fun startedJson(info: LocalInfo): JsonObject = buildJsonObject {
     put("tcp_port", info.tcpPort)
     put("udp_port", info.udpPort)
     put("cert_fingerprint", info.certFingerprint)
+    put("tailscale", ArmadaJson.encodeToJsonElement(info.tailscale))
 }
 
 internal fun commandResultJson(
@@ -431,6 +469,10 @@ internal fun eventToJson(event: ArmadaEvent): JsonObject = when (event) {
         put("device_id", event.deviceId)
         put("response", ArmadaJson.encodeToJsonElement(event.response))
     }
+    is ArmadaEvent.TailscaleStatusChanged -> buildJsonObject {
+        put("event", "tailscale_status_changed")
+        put("status", ArmadaJson.encodeToJsonElement(event.status))
+    }
 }
 
 private fun formatEventHuman(event: ArmadaEvent): String = when (event) {
@@ -486,6 +528,8 @@ private fun formatEventHuman(event: ArmadaEvent): String = when (event) {
         "event sms_messages_requested device_id=${event.deviceId} thread=${event.request.threadKey}"
     is ArmadaEvent.SmsMessagesReceived ->
         "event sms_messages_received device_id=${event.deviceId} thread=${event.response.threadKey} count=${event.response.messages.size}"
+    is ArmadaEvent.TailscaleStatusChanged ->
+        "event tailscale_status_changed enabled=${event.status.enabled} available=${event.status.available} self_ip=${event.status.selfIp} peers=${event.status.onlinePeerCount}"
 }
 
 internal fun tokenizeCommand(line: String): List<String> {
@@ -568,7 +612,12 @@ internal suspend fun executeCommand(
                     put("tcp_port", info.tcpPort)
                     put("udp_port", info.udpPort)
                     put("cert_fingerprint", info.certFingerprint)
+                    put("tailscale", ArmadaJson.encodeToJsonElement(info.tailscale))
                 }
+            }
+            "tailscale" -> {
+                require(args.isEmpty()) { "usage: tailscale" }
+                ArmadaJson.encodeToJsonElement(manager.tailscaleStatus())
             }
             "peers" -> {
                 require(args.isEmpty()) { "usage: peers" }
@@ -580,17 +629,19 @@ internal suspend fun executeCommand(
                 JsonNull
             }
             "connect" -> {
-                require(args.size == 1) { "usage: connect <ip:port>" }
-                val id = manager.connectByAddress(HostPort.parse(args[0]))
+                require(args.size == 1) { "usage: connect <address>" }
+                val id = manager.connectByAddressString(args[0])
                 buildJsonObject { put("device_id", id) }
             }
             "pair" -> {
-                require(args.size == 1) { "usage: pair <ip:port|device_id>" }
+                require(args.size == 1) { "usage: pair <address|device_id>" }
                 val target = args[0]
-                val (devId, code) = if (target.contains(':')) {
-                    manager.requestPairByAddress(HostPort.parse(target))
-                } else {
+                val knownPeer = manager.listPeers().any { it.deviceId == target }
+                val looksLikeUuid = runCatching { java.util.UUID.fromString(target) }.isSuccess
+                val (devId, code) = if (knownPeer || looksLikeUuid) {
                     target to manager.requestPair(target)
+                } else {
+                    manager.requestPairByAddressString(target)
                 }
                 buildJsonObject {
                     put("device_id", devId)
@@ -756,6 +807,18 @@ private fun runCli(options: CliOptions) = runBlocking {
     val dataDir = File(options.dataDir)
     val downloadDir = options.resolvedDownloadDir()
     val batProvider = StaticBatteryProvider(BatteryState())
+    val tailscaleProvider: TailscaleProvider = when {
+        options.noTailscale -> NoopTailscaleProvider
+        options.tailscalePeers.isNotEmpty() || options.tailscaleSelfIp != null ->
+            StaticTailscaleProvider(
+                TailscaleSnapshot(
+                    available = true,
+                    selfIp = options.tailscaleSelfIp,
+                    probeTargets = options.tailscalePeers,
+                ),
+            )
+        else -> JvmTailscaleProvider
+    }
     val manager = ArmadaManager(
         config = options.toArmadaConfig(),
         identityStore = FileIdentityStore(dataDir),
@@ -763,6 +826,7 @@ private fun runCli(options: CliOptions) = runBlocking {
         outputSink = DirectoryFileOutputSink(downloadDir),
         mdnsProvider = NoopMdnsProvider,
         batteryProvider = batProvider,
+        tailscaleProvider = tailscaleProvider,
     )
     val emitter = OutputEmitter(jsonMode = options.json)
 

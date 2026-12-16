@@ -85,14 +85,15 @@ Constraint: `1 <= len <= 1_048_576` (1 MiB max). Any frame outside this range MU
   "device_type": "linux", // "linux" | "android"
   "protocol_version": 1,
   "tcp_port": 51716,
-  "cert_fingerprint": "<64-hex>"
+  "cert_fingerprint": "<64-hex>",
+  "tailscale_ip": "100.80.34.26" // optional; omitted or null when unavailable/disabled
 }
 ```
 Upon receiving `hello`:
 - Verify `hello.cert_fingerprint == tls_peer_cert_fingerprint` (if mismatch, send `error(code="KEY_MISMATCH")` and close).
 - Check `PairedDeviceStore`:
   - If `device_id` is paired and stored `cert_fingerprint != tls_peer_cert_fingerprint`: immediately send `error(code="KEY_MISMATCH", message=...)`, emit `SecurityError`, and close connection.
-  - If `device_id` is paired and fingerprint matches: transition peer state to `ConnectedAuthenticated`, update known address (`ip:hello.tcp_port`), reset reconnect backoff, send current battery state.
+  - If `device_id` is paired and fingerprint matches: transition peer state to `ConnectedAuthenticated`, update known address (`ip:hello.tcp_port`), record `tailscale_address` when the peer connected over Tailscale (`100.64.0.0/10` excluding `100.100.100.100`, or `fd7a:115c:a1e0::/48` excluding `fd7a:115c:a1e0::53`) or advertised a valid `hello.tailscale_ip`, reset reconnect backoff, send current battery state.
   - If `device_id` is not paired: transition peer state to `ConnectedUnpaired`.
 
 2. `pair_request`:
@@ -424,6 +425,16 @@ If Peer A and Peer B open control connections to each other simultaneously:
 ```
 - Sent every `20s` (configurable) to `255.255.255.255:<udp_port>`, every non-loopback IPv4 interface directed broadcast address, plus any configured unicast targets (for loopback/test environments).
 - Upon receiving `"announce"` or `"probe"` from another `device_id`, send a unicast `"response"` packet to `(sender_ip, packet.reply_port)` (rate-limited to at most once per 2s per `(sender_ip, device_id)`).
+
+### Tertiary: Tailscale Unicast UDP Probing (Optional)
+- Enabled by default (`enable_tailscale = true`) when a local Tailscale tunnel/interface is active; can be toggled at runtime in settings or disabled with `--no-tailscale`.
+- Discovery uses the same v1 `UdpDiscoveryPacket` (`ARMADA_DISC`) unchanged so older or unmodified daemons on tailnet peers respond seamlessly:
+  - **Linux**: queries Tailscale `localapi` (`/run/tailscale/tailscaled.sock`, falling back to `tailscale status --json` and `tailscale0` interface inspection) to obtain `Self` IP, MagicDNS suffix, and online peer IPs.
+  - **Android**: inspects active VPN `ConnectivityManager` `LinkProperties` (`TRANSPORT_VPN` with `100.64.0.0/10` / `fd7a:115c:a1e0::/48` address, `100.100.100.100` DNS, and `/32` peer routes) plus stored paired `tailscale_address` entries.
+- Sends unicast `probe` packets to online tailnet peer IPs on port `51717` (`DEFAULT_UDP_PORT`) every `30s` (or on network/Tailscale state transitions) and tags responses from Tailscale peers with `source: "tailscale"`.
+- LAN-preferring tie-breaker and auto-upgrade:
+  - Connection candidates are ordered: discovered LAN -> remembered LAN -> discovered Tailscale -> remembered Tailscale -> stored `tailscale_address`.
+  - If both a LAN and a Tailscale connection exist for the same peer, an active healthy LAN connection is preferred over Tailscale, and a subsequent LAN discovery automatically attempts to upgrade a Tailscale connection back to LAN (with a `15s` cooldown, deferred while an active file transfer is running).
 
 ---
 

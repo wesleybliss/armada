@@ -212,6 +212,12 @@ class TransferRegistry {
         outgoing[transferId]?.snapshot ?: incoming[transferId]?.snapshot
     }
 
+    suspend fun hasActiveForPeer(peerId: String): Boolean = mutex.withLock {
+        val active = setOf(TransferStatus.OFFERED, TransferStatus.IN_PROGRESS)
+        outgoing.values.any { it.snapshot.peerId == peerId && it.snapshot.status in active } ||
+            incoming.values.any { it.snapshot.peerId == peerId && it.snapshot.status in active }
+    }
+
     suspend fun registerOutgoing(
         transferId: String,
         peerId: String,

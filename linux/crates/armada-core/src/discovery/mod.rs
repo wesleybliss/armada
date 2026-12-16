@@ -12,6 +12,7 @@ use crate::protocol::DeviceType;
 pub enum DiscoverySource {
     Mdns,
     Udp,
+    Tailscale,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

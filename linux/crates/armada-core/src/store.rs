@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::Result;
 use crate::identity::atomic_write;
 use crate::protocol::{now_ms, DeviceType};
+use crate::tailscale::is_tailscale_ip;
 
 pub const MAX_KNOWN_ADDRESSES: usize = 5;
 
@@ -22,6 +23,8 @@ pub struct PairedDeviceRecord {
     pub cert_pem: Option<String>,
     #[serde(default)]
     pub known_addresses: Vec<SocketAddr>,
+    #[serde(default)]
+    pub tailscale_address: Option<SocketAddr>,
     pub paired_at_ms: i64,
     #[serde(default)]
     pub last_seen_ms: Option<i64>,
@@ -29,9 +32,17 @@ pub struct PairedDeviceRecord {
 
 impl PairedDeviceRecord {
     pub fn record_address(&mut self, addr: SocketAddr) {
+        if is_tailscale_ip(addr.ip()) {
+            self.tailscale_address = Some(addr);
+        }
         self.known_addresses.retain(|a| *a != addr);
         self.known_addresses.insert(0, addr);
         self.known_addresses.truncate(MAX_KNOWN_ADDRESSES);
+        self.last_seen_ms = Some(now_ms());
+    }
+
+    pub fn record_tailscale_address(&mut self, addr: SocketAddr) {
+        self.tailscale_address = Some(addr);
         self.last_seen_ms = Some(now_ms());
     }
 }
@@ -44,6 +55,7 @@ pub trait PairedDeviceStore: Send + Sync {
     }
     fn upsert(&self, record: PairedDeviceRecord) -> Result<()>;
     fn record_address(&self, device_id: &str, addr: SocketAddr) -> Result<()>;
+    fn record_tailscale_address(&self, device_id: &str, addr: SocketAddr) -> Result<()>;
     fn remove(&self, device_id: &str) -> Result<Option<PairedDeviceRecord>>;
 }
 
@@ -115,6 +127,15 @@ impl PairedDeviceStore for FilePairedDeviceStore {
         let mut map = self.records.write().expect("store lock poisoned");
         if let Some(rec) = map.get_mut(device_id) {
             rec.record_address(addr);
+            self.persist_locked(&map)?;
+        }
+        Ok(())
+    }
+
+    fn record_tailscale_address(&self, device_id: &str, addr: SocketAddr) -> Result<()> {
+        let mut map = self.records.write().expect("store lock poisoned");
+        if let Some(rec) = map.get_mut(device_id) {
+            rec.record_tailscale_address(addr);
             self.persist_locked(&map)?;
         }
         Ok(())

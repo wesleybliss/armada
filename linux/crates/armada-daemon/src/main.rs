@@ -50,6 +50,10 @@ struct Args {
     /// Disable UDP discovery fallback
     #[arg(long, default_value_t = false)]
     no_udp: bool,
+
+    /// Disable Tailscale support for this daemon run
+    #[arg(long, default_value_t = false)]
+    no_tailscale: bool,
 }
 
 fn default_device_name() -> String {
@@ -103,6 +107,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     config.enable_mdns = !args.no_mdns;
     config.enable_udp = !args.no_udp;
     config.enable_netlink = true;
+    config.enable_tailscale = !args.no_tailscale && saved_settings.enable_tailscale;
     config.message_storage = saved_settings.message_storage;
     config.markdown_dir = saved_settings.markdown_dir;
 
@@ -125,7 +130,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dbus_service = DaemonDbus::new(
         conn_cell.clone(),
         node.clone(),
-        battery_provider,
+        battery_provider.clone(),
         settings_store.clone(),
         sms_state.clone(),
         notifier_cell.clone(),
@@ -143,6 +148,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     spawn_dbus_event_bridge(
         conn.clone(),
         node.clone(),
+        battery_provider,
         event_rx,
         notifier_cell.clone(),
         settings_store,

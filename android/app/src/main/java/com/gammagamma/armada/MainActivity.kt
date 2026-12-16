@@ -221,6 +221,7 @@ class MainActivity : ComponentActivity() {
                     onSetShowMessagePreview = { enabled -> controller?.setShowMessagePreview(enabled) },
                     onSetNotifyTransfers = { enabled -> controller?.setNotifyTransfers(enabled) },
                     onSetMirrorSmsNotifications = { enabled -> controller?.setMirrorSmsNotifications(enabled) },
+                    onSetEnableTailscale = { enabled -> controller?.setEnableTailscale(enabled) },
                     onOpenNotificationAccessSettings = { openNotificationListenerSettings() },
                     onRequestSmsPermissions = { requestSmsPermissions() },
                     onSetDownloadLocation = { loc -> controller?.setDownloadLocation(loc) },

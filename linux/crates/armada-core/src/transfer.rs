@@ -103,6 +103,26 @@ impl TransferRegistry {
         out
     }
 
+    pub async fn has_active_for_peer(&self, peer_id: &str) -> bool {
+        let is_active = |status: TransferStatus| {
+            matches!(status, TransferStatus::Offered | TransferStatus::InProgress)
+        };
+        if self
+            .outgoing
+            .read()
+            .await
+            .values()
+            .any(|t| t.snapshot.peer_id == peer_id && is_active(t.snapshot.status))
+        {
+            return true;
+        }
+        self.incoming
+            .read()
+            .await
+            .values()
+            .any(|t| t.snapshot.peer_id == peer_id && is_active(t.snapshot.status))
+    }
+
     pub async fn get_snapshot(&self, transfer_id: &str) -> Option<TransferSnapshot> {
         if let Some(t) = self.outgoing.read().await.get(transfer_id) {
             return Some(t.snapshot.clone());

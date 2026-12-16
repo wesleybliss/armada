@@ -28,8 +28,9 @@ use armada_core::sms::{
 };
 use armada_core::tls::{peer_cert_fingerprint, ArmadaTlsContext};
 use armada_core::{
-    ArmadaConfig, ArmadaEvent, ArmadaNode, MessageDirection, MessageStorageMode,
-    StaticBatteryProvider, TransferStatus,
+    ArmadaConfig, ArmadaEvent, ArmadaNode, ConnectionTransport, DiscoverySource, MessageDirection,
+    MessageStorageMode, PairedDeviceStore, StaticBatteryProvider, StaticTailscaleProvider,
+    TailscalePeer, TailscaleProvider, TailscaleSnapshot, TransferStatus,
 };
 
 fn test_config(name: &str, dir: &Path) -> ArmadaConfig {
@@ -39,6 +40,7 @@ fn test_config(name: &str, dir: &Path) -> ArmadaConfig {
     cfg.enable_udp = false;
     cfg.enable_mdns = false;
     cfg.enable_netlink = false;
+    cfg.enable_tailscale = false;
     cfg.heartbeat_interval = Duration::from_millis(250);
     cfg.base_backoff = Duration::from_millis(80);
     cfg.max_backoff = Duration::from_millis(400);
@@ -89,6 +91,7 @@ async fn protocol_framing_and_sas_determinism() {
         protocol_version: PROTOCOL_VERSION,
         tcp_port: 51716,
         cert_fingerprint: fp_a.into(),
+        tailscale_ip: None,
     });
     let mut buf = Vec::new();
     write_control_message(&mut buf, &msg).await.unwrap();
@@ -213,6 +216,7 @@ async fn unpaired_auth_gate_rejects_privileged_messages() {
         protocol_version: PROTOCOL_VERSION,
         tcp_port: 55555,
         cert_fingerprint: id_b.cert_fingerprint.clone(),
+        tailscale_ip: None,
     });
     write_control_message(&mut stream, &hello_b).await.unwrap();
     let first = read_control_message(&mut stream).await.unwrap();
@@ -674,6 +678,7 @@ async fn incoming_transfer_abrupt_eof_and_stall_timeout_fail_cleanly() {
             protocol_version: PROTOCOL_VERSION,
             tcp_port: 55556,
             cert_fingerprint: id_b.cert_fingerprint.clone(),
+            tailscale_ip: None,
         }),
     )
     .await
@@ -893,6 +898,7 @@ async fn outgoing_transfer_stalled_ack_times_out_and_fails() {
                         protocol_version: PROTOCOL_VERSION,
                         tcp_port: mock_port,
                         cert_fingerprint: mock_fp.clone(),
+                        tailscale_ip: None,
                     }),
                 )
                 .await
@@ -1153,6 +1159,7 @@ async fn invalid_incoming_text_message_is_dropped_without_closing_connection() {
             protocol_version: PROTOCOL_VERSION,
             tcp_port: 55557,
             cert_fingerprint: id_b.cert_fingerprint.clone(),
+            tailscale_ip: None,
         }),
     )
     .await
@@ -1458,6 +1465,7 @@ async fn sms_protocol_round_trip_and_auth_gate() {
             protocol_version: PROTOCOL_VERSION,
             tcp_port: 55556,
             cert_fingerprint: id_b.cert_fingerprint.clone(),
+            tailscale_ip: None,
         }),
     )
     .await
@@ -1812,6 +1820,7 @@ async fn share_url_roundtrip_and_invalid_wire_drop() {
             protocol_version: PROTOCOL_VERSION,
             tcp_port: 55556,
             cert_fingerprint: id_cli.cert_fingerprint.clone(),
+            tailscale_ip: None,
         }),
     )
     .await
@@ -1891,4 +1900,241 @@ async fn share_url_roundtrip_and_invalid_wire_drop() {
 
     drop(ctrl);
     node_srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn tailscale_hello_exchange_and_store_persistence() {
+    let dir_a = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+
+    let mut cfg_a = test_config("ts-a", dir_a.path());
+    cfg_a.enable_tailscale = true;
+    let mut cfg_b = test_config("ts-b", dir_b.path());
+    cfg_b.enable_tailscale = true;
+
+    let ip_a: IpAddr = "100.80.34.26".parse().unwrap();
+    let ip_b: IpAddr = "100.73.237.55".parse().unwrap();
+    let prov_a: Arc<dyn TailscaleProvider> = Arc::new(StaticTailscaleProvider::new(TailscaleSnapshot {
+        available: true,
+        self_ip: Some(ip_a),
+        dns_name: Some("ts-a.ide-cherimoya.ts.net".into()),
+        magic_dns_suffix: Some("ide-cherimoya.ts.net".into()),
+        peers: vec![TailscalePeer {
+            ip: ip_b,
+            host_name: "ts-b".into(),
+            dns_name: Some("ts-b.ide-cherimoya.ts.net".into()),
+            os: None,
+            online: true,
+            active: false,
+        }],
+        probe_targets: Vec::new(),
+    }));
+    let prov_b: Arc<dyn TailscaleProvider> = Arc::new(StaticTailscaleProvider::new(TailscaleSnapshot {
+        available: true,
+        self_ip: Some(ip_b),
+        ..Default::default()
+    }));
+
+    let node_a = ArmadaNode::start_with_providers(cfg_a, None, Some(prov_a))
+        .await
+        .unwrap();
+    let node_b = ArmadaNode::start_with_providers(cfg_b, None, Some(prov_b))
+        .await
+        .unwrap();
+
+    let info_a = node_a.local_info().await;
+    let info_b = node_b.local_info().await;
+    assert!(info_a.tailscale.enabled);
+    assert!(info_a.tailscale.available);
+    assert_eq!(info_a.tailscale.self_ip, Some(ip_a.to_string()));
+    assert_eq!(info_a.tailscale.magic_dns_suffix.as_deref(), Some("ide-cherimoya.ts.net"));
+
+    pair_nodes(&node_a, &node_b).await;
+
+    let peers_a = node_a.list_peers().await;
+    let peers_b = node_b.list_peers().await;
+    let rec_b_on_a = peers_a.iter().find(|p| p.device_id == info_b.device_id).unwrap();
+    let rec_a_on_b = peers_b.iter().find(|p| p.device_id == info_a.device_id).unwrap();
+    assert_eq!(rec_b_on_a.active_transport, Some(ConnectionTransport::Lan));
+    assert_eq!(rec_b_on_a.tailscale_address, Some(SocketAddr::new(ip_b, info_b.tcp_port)));
+    assert_eq!(rec_a_on_b.tailscale_address, Some(SocketAddr::new(ip_a, info_a.tcp_port)));
+
+    // Confirm persisted in paired_devices.json
+    let store_a = armada_core::FilePairedDeviceStore::open(&dir_a.path().join("data")).unwrap();
+    let stored_b = store_a.get(&info_b.device_id).unwrap();
+    assert_eq!(stored_b.tailscale_address, Some(SocketAddr::new(ip_b, info_b.tcp_port)));
+
+    node_a.shutdown().await;
+    node_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn tailscale_static_provider_udp_probe_discovery_and_toggle() {
+    let dir_a = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+
+    let mut cfg_b = test_config("ts-udp-b", dir_b.path());
+    cfg_b.enable_udp = true;
+    cfg_b.enable_tailscale = true;
+    cfg_b.udp_broadcast_interval = Duration::from_secs(60);
+    let ip_b: IpAddr = "100.71.193.43".parse().unwrap();
+    let prov_b: Arc<dyn TailscaleProvider> = Arc::new(StaticTailscaleProvider::new(TailscaleSnapshot {
+        available: true,
+        self_ip: Some(ip_b),
+        ..Default::default()
+    }));
+    let node_b = ArmadaNode::start_with_providers(cfg_b, None, Some(prov_b))
+        .await
+        .unwrap();
+    let info_b = node_b.local_info().await;
+    let udp_b = info_b.udp_port.unwrap();
+
+    let mut cfg_a = test_config("ts-udp-a", dir_a.path());
+    cfg_a.enable_udp = true;
+    cfg_a.enable_tailscale = true;
+    cfg_a.udp_broadcast_interval = Duration::from_secs(60);
+    cfg_a.tailscale_probe_interval = Duration::from_millis(120);
+    cfg_a.tailscale_poll_interval = Duration::from_millis(120);
+
+    let ip_a: IpAddr = "100.80.34.26".parse().unwrap();
+    let prov_a_typed = Arc::new(StaticTailscaleProvider::new(TailscaleSnapshot::default()));
+    let node_a = ArmadaNode::start_with_providers(
+        cfg_a,
+        None,
+        Some(prov_a_typed.clone() as Arc<dyn TailscaleProvider>),
+    )
+    .await
+    .unwrap();
+    let mut rx_a = node_a.subscribe();
+
+    // Bring Tailscale up dynamically on provider A with a probe target to B's loopback UDP port.
+    prov_a_typed
+        .set(TailscaleSnapshot {
+            available: true,
+            self_ip: Some(ip_a),
+            magic_dns_suffix: Some("ide-cherimoya.ts.net".into()),
+            probe_targets: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), udp_b)],
+            ..Default::default()
+        })
+        .await;
+    node_a.trigger_discovery();
+
+    wait_for_event(&mut rx_a, Duration::from_secs(5), |e| {
+        matches!(
+            e,
+            ArmadaEvent::TailscaleStatusChanged { status } if status.enabled && status.available && status.self_ip == Some(ip_a.to_string())
+        )
+    })
+    .await;
+
+    wait_for_event(&mut rx_a, Duration::from_secs(5), |e| {
+        matches!(
+            e,
+            ArmadaEvent::DiscoveryFound { device_id, source: DiscoverySource::Tailscale, .. }
+            if device_id == &info_b.device_id
+        )
+    })
+    .await;
+
+    // Disable Tailscale at runtime -> emits TailscaleStatusChanged(enabled = false)
+    node_a.set_tailscale_enabled(false).await;
+    wait_for_event(&mut rx_a, Duration::from_secs(5), |e| {
+        matches!(
+            e,
+            ArmadaEvent::TailscaleStatusChanged { status } if !status.enabled && !status.available && status.self_ip.is_none()
+        )
+    })
+    .await;
+    assert!(!node_a.tailscale_status().await.enabled);
+
+    node_a.shutdown().await;
+    node_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn tailscale_reconnect_prefers_lan_over_unreachable_tailscale() {
+    let dir_a = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+
+    let mut cfg_b = test_config("recon-b", dir_b.path());
+    cfg_b.enable_tailscale = true;
+    let fake_ts_b: IpAddr = "100.64.250.250".parse().unwrap();
+    let prov_b: Arc<dyn TailscaleProvider> = Arc::new(StaticTailscaleProvider::new(TailscaleSnapshot {
+        available: true,
+        self_ip: Some(fake_ts_b),
+        ..Default::default()
+    }));
+    let node_b = ArmadaNode::start_with_providers(cfg_b, None, Some(prov_b.clone()))
+        .await
+        .unwrap();
+    let port_b = node_b.local_info().await.tcp_port;
+    let id_b = node_b.local_info().await.device_id;
+
+    let mut cfg_a = test_config("recon-a", dir_a.path());
+    cfg_a.enable_tailscale = true;
+    let node_a = ArmadaNode::start_with_providers(
+        cfg_a.clone(),
+        None,
+        Some(Arc::new(armada_core::NoopTailscaleProvider)),
+    )
+    .await
+    .unwrap();
+
+    pair_nodes(&node_a, &node_b).await;
+    node_a.shutdown().await;
+    node_b.shutdown().await;
+    drop(node_a);
+    drop(node_b);
+
+    // Restart node_b on the same LAN port and node_a; node_a should reconnect promptly over LAN
+    // rather than stalling on unreachable 100.64.250.250.
+    let mut cfg_b2 = test_config("recon-b", dir_b.path());
+    cfg_b2.tcp_port = port_b;
+    cfg_b2.enable_tailscale = true;
+    let mut node_b2 = None;
+    for attempt in 0..20 {
+        match ArmadaNode::start_with_providers(cfg_b2.clone(), None, Some(prov_b.clone())).await {
+            Ok(n) => {
+                node_b2 = Some(n);
+                break;
+            }
+            Err(_) if attempt < 19 => tokio::time::sleep(Duration::from_millis(25)).await,
+            Err(e) => panic!("failed to restart node_b2 on port {port_b}: {e}"),
+        }
+    }
+    let node_b2 = node_b2.unwrap();
+    let node_a2 = ArmadaNode::start_with_providers(
+        cfg_a,
+        None,
+        Some(Arc::new(armada_core::NoopTailscaleProvider)),
+    )
+    .await
+    .unwrap();
+    let mut rx_a2 = node_a2.subscribe();
+    if !node_a2
+        .list_peers()
+        .await
+        .iter()
+        .any(|p| p.device_id == id_b && p.state == ConnectionState::ConnectedAuthenticated)
+    {
+        wait_for_event(&mut rx_a2, Duration::from_secs(5), |e| {
+            matches!(
+                e,
+                ArmadaEvent::PeerStateChanged { device_id, state: ConnectionState::ConnectedAuthenticated }
+                if device_id == &id_b
+            )
+        })
+        .await;
+    }
+    let peer_b = node_a2
+        .list_peers()
+        .await
+        .into_iter()
+        .find(|p| p.device_id == id_b)
+        .unwrap();
+    assert_eq!(peer_b.active_transport, Some(ConnectionTransport::Lan));
+    assert_eq!(peer_b.tailscale_address, Some(SocketAddr::new(fake_ts_b, port_b)));
+
+    node_a2.shutdown().await;
+    node_b2.shutdown().await;
 }

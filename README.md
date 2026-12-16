@@ -2,7 +2,7 @@
 
 Lightweight, reliable cross-device connectivity between Linux (Fedora/GNOME) and Android, focused on redundant discovery, persistent cryptographic pairing, automatic reconnection, bidirectional streaming file transfers, quick text snippet messages, automatic browser link sharing, and battery reporting.
 
-> Note: Tailscale integration is intentionally deferred to a follow-up phase.
+> Note: Optional **Tailscale** discovery, pairing, reconnection fallback, and LAN auto-upgrade are supported across Linux and Android when Tailscale is active (`Settings → Networking → Tailscale Support` or `--no-tailscale`).
 
 ---
 
@@ -150,7 +150,7 @@ Run both CLI harnesses interactively:
 ./android/cli/build/install/cli/bin/cli --name android-cli --port 0 --udp-port 0 --no-mdns
 ```
 
-Run the automated 13-scenario Rust ↔ Kotlin interop suite (requires `armada-cli` and `android/cli` built):
+Run the automated 14-scenario Rust ↔ Kotlin interop suite (requires `armada-cli` and `android/cli` built):
 ```bash
 python3 tests/interop/test_rust_kotlin_interop.py -v
 ```
@@ -169,6 +169,7 @@ Covered scenarios:
 11. Bidirectional text snippet messages & validation
 12. Android → Linux SMS/RCS notification mirroring & quick reply
 13. Bidirectional link sharing (`share_url`) & validation
+14. Tailscale unicast UDP probing, `hello.tailscale_ip` exchange, & `tailscale_address` persistence
 
 ---
 
