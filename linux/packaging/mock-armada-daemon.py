@@ -144,6 +144,10 @@ INTROSPECTION_XML = """
     <method name="SendDemoSms">
       <arg type="b" direction="out" name="handled"/>
     </method>
+    <method name="SetManyDevices">
+      <arg type="i" direction="in" name="count"/>
+      <arg type="i" direction="out" name="total_count"/>
+    </method>
   </interface>
 </node>
 """
@@ -327,6 +331,30 @@ class MockArmadaDaemon:
         handled2 = self._call_gnome_notifier_show(payload2)
         return handled1, handled2
 
+    def _make_many_devices(self, count):
+        extra = []
+        for idx in range(1, max(0, int(count)) + 1):
+            is_android = idx % 2 == 1
+            extra.append(
+                {
+                    "device_id": f"extra-device-{idx:02d}",
+                    "device_name": f"Test {'Phone' if is_android else 'Laptop'} {idx:02d}",
+                    "device_type": "android" if is_android else "linux",
+                    "paired": True,
+                    "state": "connected_authenticated",
+                    "known_addresses": [f"192.168.1.{100 + idx}:51716"],
+                    "discovered_addrs": [f"192.168.1.{100 + idx}:51716"],
+                    "cert_fingerprint": f"AA:BB:{idx:02X}:DD",
+                    "battery": {
+                        "level": max(15, (idx * 17) % 100),
+                        "is_charging": idx % 3 == 0,
+                        "is_present": True,
+                    },
+                    "pending_pairing": None,
+                }
+            )
+        return extra
+
     def handle_method_call(
         self,
         _connection,
@@ -351,9 +379,37 @@ class MockArmadaDaemon:
                     )
                 return
 
+            if method_name == "SetManyDevices":
+                try:
+                    count = max(0, int(args[0])) if args else 12
+                    base = self.devices[:3]
+                    extra_needed = max(0, count - len(base))
+                    self.devices = base + self._make_many_devices(extra_needed)
+                    self._emit_signal(
+                        "DevicesChanged", GLib.Variant("(s)", (json.dumps(self.devices),))
+                    )
+                    invocation.return_value(GLib.Variant("(i)", (len(self.devices),)))
+                except Exception as exc:
+                    invocation.return_dbus_error(
+                        "com.gammagamma.armada.MockError", str(exc)
+                    )
+                return
+
             if method_name == "TriggerTestEvents":
                 report = {}
                 try:
+                    # 0. Exercise a 12-device list and then restore the default devices
+                    saved_devices = list(self.devices)
+                    many_devices = saved_devices + self._make_many_devices(9)
+                    self.devices = many_devices
+                    self._emit_signal(
+                        "DevicesChanged", GLib.Variant("(s)", (json.dumps(self.devices),))
+                    )
+                    self.devices = saved_devices
+                    self._emit_signal(
+                        "DevicesChanged", GLib.Variant("(s)", (json.dumps(self.devices),))
+                    )
+
                     # 1. Drop Galaxy S24 battery from 94% charging -> 12% discharging (low battery alert)
                     self.devices[0]["battery"] = {
                         "level": 12,

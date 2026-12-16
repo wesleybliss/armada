@@ -12,6 +12,7 @@ import {
     batteryTooltipText,
     formatTransferSummary,
     isDeviceConnected,
+    summarizeDeviceTransfers,
 } from './helpers.js';
 import {
     HAS_ST_ORIENTATION,
@@ -244,6 +245,255 @@ class TransferItem extends PopupMenu.PopupBaseMenuItem {
     }
 });
 
+function reconcileTransferItems(transferItems, transfersSection, transfers, deviceId, daemon) {
+    const active = (Array.isArray(transfers) ? transfers : []).filter(
+        t =>
+            t?.peer_id === deviceId &&
+            (t.status === 'offered' || t.status === 'in_progress'),
+    );
+
+    const activeIds = new Set(active.map(t => t.transfer_id));
+    for (const [tid, item] of transferItems.entries()) {
+        if (!activeIds.has(tid)) {
+            item.destroy();
+            transferItems.delete(tid);
+        }
+    }
+
+    for (const t of active) {
+        const existing = transferItems.get(t.transfer_id);
+        if (existing) {
+            existing.update(t);
+        } else {
+            const item = new TransferItem(t, daemon);
+            transferItems.set(t.transfer_id, item);
+            transfersSection.addMenuItem(item);
+        }
+    }
+
+    const hasTransfers = active.length > 0;
+    transfersSection.actor.visible = hasTransfers;
+    return hasTransfers;
+}
+
+export const DeviceListItem = GObject.registerClass(
+class DeviceListItem extends PopupMenu.PopupBaseMenuItem {
+    _init({ device, settings, onSelect }) {
+        super._init({ style_class: 'armada-device-row' });
+
+        this._device = device;
+        this._settings = settings;
+        this._onSelect = onSelect;
+
+        this._icon = new St.Icon({
+            icon_name: getDeviceIconName(device.device_type),
+            style_class: 'popup-menu-icon',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        this.add_child(this._icon);
+
+        this._nameLabel = new St.Label({
+            text: device.device_name || device.device_id,
+            x_expand: true,
+            y_align: Clutter.ActorAlign.CENTER,
+            style_class: 'armada-device-row-name',
+        });
+        this._nameLabel.clutter_text.ellipsize = Pango.EllipsizeMode.END;
+        this.add_child(this._nameLabel);
+        this.label_actor = this._nameLabel;
+
+        this._transferBadge = new St.Label({
+            style_class: 'armada-transfer-badge',
+            y_align: Clutter.ActorAlign.CENTER,
+            visible: false,
+        });
+        this.add_child(this._transferBadge);
+
+        this._unreadBadge = new St.Label({
+            style_class: 'armada-unread-badge',
+            y_align: Clutter.ActorAlign.CENTER,
+            visible: false,
+        });
+        this.add_child(this._unreadBadge);
+
+        this._statusLabel = new St.Label({
+            text: 'Offline',
+            y_align: Clutter.ActorAlign.CENTER,
+            style_class: 'armada-device-status',
+            visible: false,
+        });
+        this.add_child(this._statusLabel);
+
+        this._battery = new BatteryWidget();
+        this.add_child(this._battery);
+
+        this._chevron = new St.Icon({
+            icon_name: this.text_direction === Clutter.TextDirection.RTL
+                ? 'go-previous-symbolic'
+                : 'go-next-symbolic',
+            style_class: 'armada-nav-chevron',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        this.add_child(this._chevron);
+    }
+
+    // Navigate into the device sub-view without calling super.activate(), which
+    // would emit 'activate' and cause PopupMenuBase.itemActivated() to close the menu.
+    activate(_event) {
+        this._onSelect?.(this._device);
+    }
+
+    vfunc_key_press_event(event) {
+        const navKey = this.text_direction === Clutter.TextDirection.RTL
+            ? Clutter.KEY_Left
+            : Clutter.KEY_Right;
+        if (event.get_key_symbol() === navKey) {
+            this.activate(event);
+            return Clutter.EVENT_STOP;
+        }
+        return super.vfunc_key_press_event(event);
+    }
+
+    update(device, transfers, unreadCount) {
+        this._device = device;
+        this._icon.icon_name = getDeviceIconName(device.device_type);
+        this._nameLabel.text = device.device_name || device.device_id;
+
+        const connected = isDeviceConnected(device);
+        const isAndroid = device.device_type === 'android';
+        const showPct = this._settings.get_boolean('show-battery-percentage');
+
+        this._statusLabel.visible = !connected;
+        this._battery.update(connected ? device.battery : null, showPct);
+
+        const count = Number(unreadCount) || 0;
+        this._unreadBadge.visible = isAndroid && count > 0;
+        if (this._unreadBadge.visible)
+            this._unreadBadge.text = String(count);
+
+        const tx = summarizeDeviceTransfers(transfers, device.device_id);
+        this._transferBadge.visible = Boolean(tx);
+        if (tx)
+            this._transferBadge.text = tx.label;
+    }
+});
+
+export class DeviceDetailSection extends PopupMenu.PopupMenuSection {
+    constructor({ daemon, extensionPath, onSendClipboard }) {
+        super();
+
+        this._daemon = daemon;
+        this._extensionPath = extensionPath;
+        this._onSendClipboard = onSendClipboard;
+        this._device = null;
+        this._transferItems = new Map();
+
+        this.actor.add_style_class_name('armada-device-menu');
+
+        this._messagingItem = new PopupMenu.PopupImageMenuItem(
+            'RCS Messages',
+            getSmsIcon(this._extensionPath),
+        );
+        this._unreadBadge = new St.Label({
+            style_class: 'armada-unread-badge',
+            y_align: Clutter.ActorAlign.CENTER,
+            x_align: Clutter.ActorAlign.END,
+            x_expand: true,
+            visible: false,
+        });
+        this._messagingItem.add_child(this._unreadBadge);
+        this._messagingItem.connect('activate', () => {
+            if (!this._device)
+                return;
+            closeQuickSettings();
+            this._daemon.openSmsChat(this._device.device_id, '', getActivationToken());
+        });
+        this.addMenuItem(this._messagingItem);
+
+        this._messagesItem = new PopupMenu.PopupImageMenuItem('Messages', 'mail-send-symbolic');
+        this._messagesItem.connect('activate', () => {
+            if (!this._device)
+                return;
+            closeQuickSettings();
+            this._daemon.openMessages(this._device.device_id, getActivationToken());
+        });
+        this.addMenuItem(this._messagesItem);
+
+        this._clipboardItem = new PopupMenu.PopupImageMenuItem('Send Clipboard', 'edit-paste-symbolic');
+        this._clipboardItem.connect('activate', () => {
+            if (!this._device)
+                return;
+            closeQuickSettings();
+            this._onSendClipboard?.(this._device);
+        });
+        this.addMenuItem(this._clipboardItem);
+
+        this._sendFilesItem = new PopupMenu.PopupImageMenuItem('Send Files', 'document-send-symbolic');
+        this._sendFilesItem.connect('activate', () => {
+            if (!this._device)
+                return;
+            closeQuickSettings();
+            this._daemon.openSendFiles(this._device.device_id, getActivationToken());
+        });
+        this.addMenuItem(this._sendFilesItem);
+
+        this._transfersSeparator = new PopupMenu.PopupSeparatorMenuItem();
+        this._transfersSeparator.visible = false;
+        this.addMenuItem(this._transfersSeparator);
+
+        this._transfersSection = new PopupMenu.PopupMenuSection();
+        this._transfersSection.actor.visible = false;
+        this.addMenuItem(this._transfersSection);
+    }
+
+    update(device, transfers, unreadCount) {
+        this._device = device;
+        if (!device) {
+            this.clear();
+            return;
+        }
+
+        const connected = isDeviceConnected(device);
+        const isAndroid = device.device_type === 'android';
+        const count = Number(unreadCount) || 0;
+
+        this._messagingItem.visible = isAndroid;
+        this._unreadBadge.visible = isAndroid && count > 0;
+        if (this._unreadBadge.visible)
+            this._unreadBadge.text = String(count);
+
+        this._clipboardItem.visible = connected;
+        this._sendFilesItem.visible = connected;
+
+        const hasTransfers = reconcileTransferItems(
+            this._transferItems,
+            this._transfersSection,
+            transfers,
+            device.device_id,
+            this._daemon,
+        );
+        this._transfersSeparator.visible = hasTransfers;
+    }
+
+    clear() {
+        this._device = null;
+        for (const item of this._transferItems.values())
+            item.destroy();
+        this._transferItems.clear();
+        this._transfersSeparator.visible = false;
+        this._transfersSection.actor.visible = false;
+    }
+
+    isEmpty() {
+        return !this._device;
+    }
+
+    destroy() {
+        this._transferItems.clear();
+        super.destroy();
+    }
+}
+
 export class DeviceMenu extends PopupMenu.PopupMenuSection {
     constructor({ device, daemon, settings, extensionPath, mode = 'list', onSendClipboard }) {
         super();
@@ -422,32 +672,13 @@ export class DeviceMenu extends PopupMenu.PopupMenuSection {
     }
 
     _syncTransfers(transfers) {
-        const active = (Array.isArray(transfers) ? transfers : []).filter(
-            t =>
-                t?.peer_id === this._device.device_id &&
-                (t.status === 'offered' || t.status === 'in_progress'),
+        reconcileTransferItems(
+            this._transferItems,
+            this._transfersSection,
+            transfers,
+            this._device.device_id,
+            this._daemon,
         );
-
-        const activeIds = new Set(active.map(t => t.transfer_id));
-        for (const [tid, item] of this._transferItems.entries()) {
-            if (!activeIds.has(tid)) {
-                item.destroy();
-                this._transferItems.delete(tid);
-            }
-        }
-
-        for (const t of active) {
-            const existing = this._transferItems.get(t.transfer_id);
-            if (existing) {
-                existing.update(t);
-            } else {
-                const item = new TransferItem(t, this._daemon);
-                this._transferItems.set(t.transfer_id, item);
-                this._transfersSection.addMenuItem(item);
-            }
-        }
-
-        this._transfersSection.actor.visible = active.length > 0;
     }
 
     isEmpty() {

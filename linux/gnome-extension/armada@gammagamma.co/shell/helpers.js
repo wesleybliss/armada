@@ -111,6 +111,83 @@ export function formatTransferSummary(transfer) {
     return `${verb} ${target} — ${pct}%`;
 }
 
+export function formatDeviceSubtitle(device, showBatteryPercentage = true) {
+    if (!isDeviceConnected(device))
+        return 'Offline';
+
+    if (showBatteryPercentage) {
+        const batteryText = batteryTooltipText(device.battery);
+        if (batteryText)
+            return `Connected · ${batteryText}`;
+    } else if (device?.battery?.is_present && device.battery.is_charging) {
+        return 'Connected · Charging';
+    }
+
+    return 'Connected';
+}
+
+export function summarizeDeviceTransfers(transfers, deviceId) {
+    const active = (Array.isArray(transfers) ? transfers : []).filter(
+        t =>
+            t?.peer_id === deviceId &&
+            (t.status === 'offered' || t.status === 'in_progress'),
+    );
+    if (active.length === 0)
+        return null;
+
+    let total = 0;
+    let done = 0;
+    let hasIncoming = false;
+    let hasOutgoing = false;
+
+    for (const t of active) {
+        total += Number(t.total_bytes) || 0;
+        done += Number(t.bytes_transferred) || 0;
+        if (t.direction === 'incoming')
+            hasIncoming = true;
+        else
+            hasOutgoing = true;
+    }
+
+    const pct = total > 0 ? Math.min(100, Math.max(0, Math.round((done / total) * 100))) : 0;
+    const arrow = hasIncoming && hasOutgoing ? '↕' : hasIncoming ? '↓' : '↑';
+    const label = active.length === 1 ? `${arrow} ${pct}%` : `${arrow} ${active.length} (${pct}%)`;
+
+    return {
+        count: active.length,
+        pct,
+        label,
+    };
+}
+
+export function computeScrollMaxHeight({
+    workAreaHeight,
+    closedQuickSettingsHeight,
+    menuChromeHeight,
+    minScrollHeight = 104,
+    topMargin = 20,
+    bottomMargin = 24,
+    menuOuterMargin = 16,
+}) {
+    if (!Number.isFinite(workAreaHeight) || workAreaHeight <= 0)
+        return 260;
+
+    const safeClosedQs =
+        Number.isFinite(closedQuickSettingsHeight) && closedQuickSettingsHeight > 0
+            ? closedQuickSettingsHeight
+            : Math.round(workAreaHeight * 0.48);
+    const safeChrome =
+        Number.isFinite(menuChromeHeight) && menuChromeHeight > 0
+            ? menuChromeHeight
+            : 120;
+
+    const available =
+        workAreaHeight - topMargin - bottomMargin - safeClosedQs - menuOuterMargin - safeChrome;
+    const ceiling = Math.max(minScrollHeight, Math.round(workAreaHeight * 0.55));
+
+    return Math.max(minScrollHeight, Math.min(ceiling, Math.floor(available)));
+}
+
 export function evaluateLowBatteryTransition(prevState, battery, threshold) {
     const prev = prevState || { lastLevel: null, notified: false };
 
