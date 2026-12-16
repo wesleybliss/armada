@@ -206,6 +206,10 @@ pub struct DaemonSettings {
     pub notify_message_received: bool,
     #[serde(default = "default_true")]
     pub notify_sms_received: bool,
+    #[serde(default = "default_true")]
+    pub auto_open_shared_links: bool,
+    #[serde(default = "default_true")]
+    pub notify_link_received: bool,
     pub enter_to_send: bool,
 }
 

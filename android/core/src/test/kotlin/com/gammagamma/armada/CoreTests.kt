@@ -32,6 +32,7 @@ import com.gammagamma.armada.protocol.PairRequestPayload
 import com.gammagamma.armada.protocol.PairResponsePayload
 import com.gammagamma.armada.protocol.ProtocolConstants
 import com.gammagamma.armada.protocol.ProtocolException
+import com.gammagamma.armada.protocol.ShareUrlPayload
 import com.gammagamma.armada.protocol.SmsAttachmentInfo
 import com.gammagamma.armada.protocol.SmsConversationSummary
 import com.gammagamma.armada.protocol.SmsConversationsRequestPayload
@@ -48,7 +49,10 @@ import com.gammagamma.armada.protocol.SmsStyleSpan
 import com.gammagamma.armada.protocol.SmsTransport
 import com.gammagamma.armada.protocol.TextMessagePayload
 import com.gammagamma.armada.protocol.isValidMessageText
+import com.gammagamma.armada.protocol.isValidShareUrl
 import com.gammagamma.armada.protocol.isValidSmsReplyText
+import com.gammagamma.armada.protocol.normalizeShareTitle
+import com.gammagamma.armada.protocol.validateAndNormalizeShareUrl
 import com.gammagamma.armada.store.AtomicFilePairedDeviceStore
 import com.gammagamma.armada.store.InMemoryMessageStore
 import com.gammagamma.armada.store.MessageStore
@@ -321,6 +325,13 @@ class CoreTests {
         val err3 = FrameCodec.readControlMessage(inp) as ControlMessage.Error
         assertEquals("UNAUTHENTICATED", err3.payload.code)
         assertTrue(mgrA.listMessages().isEmpty())
+
+        FrameCodec.writeControlMessage(
+            out,
+            ControlMessage.ShareUrl(ShareUrlPayload("s1", "https://example.com", "Example")),
+        )
+        val err4 = FrameCodec.readControlMessage(inp) as ControlMessage.Error
+        assertEquals("UNAUTHENTICATED", err4.payload.code)
 
         sock.close()
         mgrA.shutdown()
@@ -1331,5 +1342,170 @@ class CoreTests {
 
         mgrA.shutdown()
         mgrB.shutdown()
+    }
+
+    @Test
+    fun shareUrlProtocolRoundTripAndValidation() {
+        val msg = ControlMessage.ShareUrl(ShareUrlPayload("s-1", "https://example.com/a?b=1&c=2", "Example"))
+        assertEquals("share_url", msg.msgType)
+        assertTrue(msg.requiresAuthentication)
+        val env = msg.toEnvelope()
+        assertEquals("share_url", env.type)
+        val baos = ByteArrayOutputStream()
+        FrameCodec.writeControlMessage(DataOutputStream(baos), msg)
+        val decoded = FrameCodec.readControlMessage(DataInputStream(ByteArrayInputStream(baos.toByteArray())))
+        assertEquals(msg, decoded)
+
+        assertEquals(
+            "https://example.com/path?a=1#frag",
+            validateAndNormalizeShareUrl("https://example.com/path?a=1#frag"),
+        )
+        assertEquals(
+            "http://Localhost:8080/test",
+            validateAndNormalizeShareUrl("HTTP://Localhost:8080/test"),
+        )
+        assertEquals(
+            "https://[::1]:8443/v6",
+            validateAndNormalizeShareUrl("HTTPS://[::1]:8443/v6"),
+        )
+        assertEquals(
+            "https://en.wikipedia.org/wiki/Kotlin_(programming_language)",
+            validateAndNormalizeShareUrl("https://en.wikipedia.org/wiki/Kotlin_(programming_language)"),
+        )
+
+        for (bad in listOf(
+            "",
+            "example.com",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "ftp://example.com/file",
+            "mailto:user@example.com",
+            "https://",
+            "https:///path",
+            "https://user@",
+            "https://.",
+            "https://..",
+            "https://[::1",
+            "https://[]/",
+            "https://[zzzz]/",
+            "https://example.com:0/foo",
+            "https://example.com:99999/foo",
+            "https://example.com:abc/foo",
+            "https://example.com/has space",
+            "https://example.com/\nnewline",
+            "--help",
+        )) {
+            assertFalse("expected invalid URL: $bad", isValidShareUrl(bad))
+        }
+
+        val maxUrl = "https://example.com/" + "a".repeat(ProtocolConstants.MAX_SHARE_URL_BYTES - "https://example.com/".length)
+        assertTrue(isValidShareUrl(maxUrl))
+        assertFalse(isValidShareUrl(maxUrl + "b"))
+
+        assertEquals(null, normalizeShareTitle(null))
+        assertEquals(null, normalizeShareTitle("   \t\n  "))
+        assertEquals("Hello World", normalizeShareTitle("  Hello\n\tWorld \u0007 "))
+        val longTitle = "x".repeat(ProtocolConstants.MAX_SHARE_TITLE_CHARS + 40)
+        assertEquals(ProtocolConstants.MAX_SHARE_TITLE_CHARS, normalizeShareTitle(longTitle)!!.length)
+    }
+
+    @Test
+    fun shareUrlSendReceiveAndInvalidWireDrop() = runBlocking {
+        val mgrA = createManager(tmp.newFolder("url_a"), "node-a")
+        val mgrB = createManager(tmp.newFolder("url_b"), "node-b")
+        mgrA.start()
+        mgrB.start()
+        val infoA = mgrA.localInfo()
+        val infoB = mgrB.localInfo()
+
+        // Unpaired rejected
+        assertTrue(runCatching { mgrA.shareUrl(infoB.deviceId, "https://example.com") }.isFailure)
+
+        pairManagers(mgrA, mgrB)
+
+        // Invalid URLs rejected locally
+        assertTrue(runCatching { mgrA.shareUrl(infoB.deviceId, "file:///etc/passwd") }.isFailure)
+        assertTrue(runCatching { mgrA.shareUrl(infoB.deviceId, "javascript:alert(1)") }.isFailure)
+
+        var sentEvt: ArmadaEvent.UrlSent? = null
+        var recvEvt: ArmadaEvent.UrlShared? = null
+        val sentJob = launch(start = CoroutineStart.UNDISPATCHED) {
+            sentEvt = waitForEvent<ArmadaEvent.UrlSent>(mgrA)
+        }
+        val recvJob = launch(start = CoroutineStart.UNDISPATCHED) {
+            recvEvt = waitForEvent<ArmadaEvent.UrlShared>(mgrB)
+        }
+        val sent = mgrA.shareUrl(infoB.deviceId, "HTTPS://Example.org/news?id=1", "Breaking\nNews")
+        assertEquals("https://Example.org/news?id=1", sent.url)
+        assertEquals("Breaking News", sent.title)
+        sentJob.join()
+        recvJob.join()
+        val received = requireNotNull(recvEvt)
+        assertEquals(sent.shareId, requireNotNull(sentEvt).share.shareId)
+        assertEquals(sent.shareId, received.share.shareId)
+        assertEquals(infoA.deviceId, received.share.deviceId)
+        assertEquals("https://Example.org/news?id=1", received.share.url)
+        assertEquals("Breaking News", received.share.title)
+
+        mgrA.shutdown()
+        mgrB.shutdown()
+
+        // Verify malformed incoming wire ShareUrl is dropped without disconnecting
+        val dirSrv = tmp.newFolder("url_srv")
+        val dirCli = tmp.newFolder("url_cli")
+        val mgrSrv = createManager(dirSrv, "srv")
+        mgrSrv.start()
+        val infoSrv = mgrSrv.localInfo()
+        val idCli = FileIdentityStore(dirCli).loadOrCreate()
+        val sock = ArmadaTlsContext(idCli).connect(InetSocketAddress("127.0.0.1", infoSrv.tcpPort))
+        val out = DataOutputStream(BufferedOutputStream(sock.outputStream))
+        val inp = DataInputStream(BufferedInputStream(sock.inputStream))
+        out.writeByte(ProtocolConstants.STREAM_CONTROL.toInt())
+        FrameCodec.writeControlMessage(
+            out,
+            ControlMessage.Hello(
+                HelloPayload(idCli.deviceId, "raw-peer", DeviceType.LINUX, ProtocolConstants.PROTOCOL_VERSION, 55557, idCli.certFingerprint),
+            ),
+        )
+        assertTrue(FrameCodec.readControlMessage(inp) is ControlMessage.Hello)
+        val reqWait = launch(start = CoroutineStart.UNDISPATCHED) {
+            waitForEvent<ArmadaEvent.PairingRequested>(mgrSrv)
+            mgrSrv.approvePair(idCli.deviceId)
+        }
+        withContext(Dispatchers.IO) {
+            FrameCodec.writeControlMessage(
+                out,
+                ControlMessage.PairRequest(
+                    PairRequestPayload(
+                        idCli.deviceId, "raw-peer", DeviceType.LINUX, idCli.certFingerprint,
+                        computeSas(idCli.certFingerprint, infoSrv.certFingerprint),
+                    ),
+                ),
+            )
+        }
+        reqWait.join()
+        withContext(Dispatchers.IO) {
+            while (true) {
+                val m = FrameCodec.readControlMessage(inp)
+                if (m is ControlMessage.PairResponse) {
+                    assertTrue(m.payload.accepted)
+                    break
+                }
+            }
+        }
+
+        val goodRecv = launch(start = CoroutineStart.UNDISPATCHED) {
+            waitForEvent<ArmadaEvent.UrlShared>(mgrSrv) { it.share.shareId == "good-url-1" }
+        }
+        withContext(Dispatchers.IO) {
+            FrameCodec.writeControlMessage(out, ControlMessage.ShareUrl(ShareUrlPayload("bad-1", "file:///etc/passwd", null)))
+            FrameCodec.writeControlMessage(out, ControlMessage.ShareUrl(ShareUrlPayload("bad-2", "javascript:alert(1)", null)))
+            FrameCodec.writeControlMessage(out, ControlMessage.ShareUrl(ShareUrlPayload("good-url-1", "https://example.org/ok", "  OK  ")))
+        }
+        goodRecv.join()
+        assertEquals(ConnectionState.CONNECTED_AUTHENTICATED, mgrSrv.listPeers().first { it.deviceId == idCli.deviceId }.state)
+
+        sock.close()
+        mgrSrv.shutdown()
     }
 }

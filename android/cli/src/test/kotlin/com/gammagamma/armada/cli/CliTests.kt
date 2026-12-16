@@ -14,6 +14,7 @@ import com.gammagamma.armada.protocol.BatteryState
 import com.gammagamma.armada.protocol.ConnectionState
 import com.gammagamma.armada.protocol.DeviceType
 import com.gammagamma.armada.protocol.HostPort
+import com.gammagamma.armada.protocol.SharedUrlRecord
 import com.gammagamma.armada.store.AtomicFilePairedDeviceStore
 import com.gammagamma.armada.transfer.DirectoryFileOutputSink
 import com.gammagamma.armada.transfer.TransferDirection
@@ -200,6 +201,18 @@ class CliTests {
         assertEquals("message_sent", mSent["event"]?.jsonPrimitive?.content)
         assertEquals("outgoing", mSent["message"]!!.jsonObject["direction"]?.jsonPrimitive?.content)
 
+        val shareRec = SharedUrlRecord("s1", "d2", "https://example.com/a", "Example", 5678L)
+        val uRecv = eventToJson(ArmadaEvent.UrlShared(shareRec))
+        assertEquals("url_shared", uRecv["event"]?.jsonPrimitive?.content)
+        val uObj = uRecv["share"]!!.jsonObject
+        assertEquals("s1", uObj["share_id"]?.jsonPrimitive?.content)
+        assertEquals("d2", uObj["device_id"]?.jsonPrimitive?.content)
+        assertEquals("https://example.com/a", uObj["url"]?.jsonPrimitive?.content)
+        assertEquals("Example", uObj["title"]?.jsonPrimitive?.content)
+        assertEquals(5678L, uObj["timestamp_ms"]?.jsonPrimitive?.long)
+        val uSent = eventToJson(ArmadaEvent.UrlSent(shareRec))
+        assertEquals("url_sent", uSent["event"]?.jsonPrimitive?.content)
+
         val tFail = eventToJson(ArmadaEvent.TransferFailed(snap))
         assertEquals("transfer_failed", tFail["event"]?.jsonPrimitive?.content)
         assertEquals("boom", tFail["error"]?.jsonPrimitive?.content)
@@ -335,6 +348,20 @@ class CliTests {
             assertTrue(executeCommand("messages", mgrB, emitterB))
             assertTrue(executeCommand("send-message ${infoB.deviceId}", mgrA, emitterA))
             assertTrue(executeCommand("send-message ${infoB.deviceId} \"\"", mgrA, emitterA))
+
+            val urlReceivedB = withTimeout(5000L) {
+                val waiter = CompletableDeferred<JsonObject>()
+                val w = launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
+                    mgrB.events.collect { e -> if (e is ArmadaEvent.UrlShared) waiter.complete(eventToJson(e)) }
+                }
+                assertTrue(executeCommand("share-url ${infoB.deviceId} HTTPS://Example.org/post \"Cool Post\"", mgrA, emitterA))
+                val r = waiter.await()
+                w.cancelAndJoin()
+                r
+            }
+            assertEquals("https://Example.org/post", urlReceivedB["share"]!!.jsonObject["url"]?.jsonPrimitive?.content)
+            assertEquals("Cool Post", urlReceivedB["share"]!!.jsonObject["title"]?.jsonPrimitive?.content)
+            assertTrue(executeCommand("share-url ${infoB.deviceId} file:///etc/passwd", mgrA, emitterA))
 
             assertTrue(executeCommand("peers", mgrA, emitterA))
             assertTrue(executeCommand("battery none false", mgrA, emitterA))

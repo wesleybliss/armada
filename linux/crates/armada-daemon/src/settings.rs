@@ -24,6 +24,10 @@ pub struct DaemonSettings {
     #[serde(default = "default_true")]
     pub notify_sms_received: bool,
     #[serde(default = "default_true")]
+    pub auto_open_shared_links: bool,
+    #[serde(default = "default_true")]
+    pub notify_link_received: bool,
+    #[serde(default = "default_true")]
     pub enter_to_send: bool,
 }
 
@@ -36,6 +40,8 @@ struct PartialDaemonSettings {
     notify_file_received: Option<bool>,
     notify_message_received: Option<bool>,
     notify_sms_received: Option<bool>,
+    auto_open_shared_links: Option<bool>,
+    notify_link_received: Option<bool>,
     enter_to_send: Option<bool>,
 }
 
@@ -67,6 +73,8 @@ impl SettingsStore {
             notify_file_received: true,
             notify_message_received: true,
             notify_sms_received: true,
+            auto_open_shared_links: true,
+            notify_link_received: true,
             enter_to_send: true,
         };
 
@@ -96,6 +104,12 @@ impl SettingsStore {
                 notify_sms_received: partial
                     .notify_sms_received
                     .unwrap_or(defaults.notify_sms_received),
+                auto_open_shared_links: partial
+                    .auto_open_shared_links
+                    .unwrap_or(defaults.auto_open_shared_links),
+                notify_link_received: partial
+                    .notify_link_received
+                    .unwrap_or(defaults.notify_link_received),
                 enter_to_send: partial.enter_to_send.unwrap_or(defaults.enter_to_send),
             }
         } else {
@@ -151,6 +165,8 @@ mod tests {
         assert!(initial.notify_file_received);
         assert!(initial.notify_message_received);
         assert!(initial.notify_sms_received);
+        assert!(initial.auto_open_shared_links);
+        assert!(initial.notify_link_received);
         assert!(initial.enter_to_send);
 
         // Save updated settings -> persists across reload
@@ -158,6 +174,8 @@ mod tests {
         updated.device_name = "workstation".into();
         updated.message_storage = MessageStorageMode::Markdown;
         updated.markdown_dir = dir.path().join("md");
+        updated.auto_open_shared_links = false;
+        updated.notify_link_received = false;
         updated.enter_to_send = false;
         store.save(updated.clone()).unwrap();
 
@@ -178,6 +196,8 @@ mod tests {
         assert!(!p.notify_message_received);
         assert!(p.notify_sms_received);
         assert!(p.notify_file_received);
+        assert!(p.auto_open_shared_links);
+        assert!(p.notify_link_received);
         assert!(p.enter_to_send);
     }
 }

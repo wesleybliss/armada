@@ -38,6 +38,7 @@ import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Smartphone
@@ -86,6 +87,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.gammagamma.armada.SharedLink
 import com.gammagamma.armada.data.DownloadLocation
 import com.gammagamma.armada.manager.LocalInfo
 import com.gammagamma.armada.manager.MessageDirection
@@ -137,11 +139,15 @@ fun ArmadaScreen(
     onConsumeInitialMessagesDeviceId: () -> Unit = {},
     sharedFileCount: Int = 0,
     sharedText: String? = null,
+    sharedLink: SharedLink? = null,
     onlinePairedPeers: List<PeerSnapshot> = emptyList(),
     onShareToDevice: (String) -> Unit = {},
     onDismissShare: () -> Unit = {},
     onShareTextToDevice: (String) -> Unit = {},
     onDismissSharedText: () -> Unit = {},
+    onShareLinkToDevice: (String) -> Unit = {},
+    onSendSharedLinkAsText: () -> Unit = {},
+    onDismissSharedLink: () -> Unit = {},
     onUpdateDeviceName: (String) -> Unit = {},
     onSetMessageStorageMode: (MessageStorageMode) -> Unit = {},
     onSetNotifyMessages: (Boolean) -> Unit = {},
@@ -444,6 +450,17 @@ fun ArmadaScreen(
             peers = onlinePairedPeers,
             onSelect = onShareTextToDevice,
             onDismiss = onDismissSharedText,
+        )
+    }
+
+    if (sharedLink != null) {
+        ShareLinkToDeviceSheet(
+            link = sharedLink,
+            peers = onlinePairedPeers,
+            onSelect = onShareLinkToDevice,
+            onRefresh = onRefresh,
+            onSendAsText = onSendSharedLinkAsText,
+            onDismiss = onDismissSharedLink,
         )
     }
 
@@ -1042,24 +1059,7 @@ private fun ShareToDeviceSheet(
                 )
             } else {
                 peers.forEach { peer ->
-                    TextButton(
-                        onClick = { onSelect(peer.deviceId) },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            DeviceTypeIcon(peer.deviceType)
-                            Spacer(Modifier.width(12.dp))
-                            Text(
-                                text = peer.deviceName,
-                                style = MaterialTheme.typography.titleMedium,
-                                modifier = Modifier.weight(1f),
-                            )
-                            StatusPill(peer.state)
-                        }
-                    }
+                    SharePeerRow(peer = peer, onSelect = onSelect)
                 }
             }
         }
@@ -1341,24 +1341,138 @@ private fun ShareTextToDeviceSheet(
                 )
             } else {
                 peers.forEach { peer ->
-                    TextButton(
-                        onClick = { onSelect(peer.deviceId) },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            DeviceTypeIcon(peer.deviceType)
-                            Spacer(Modifier.width(12.dp))
+                    SharePeerRow(peer = peer, onSelect = onSelect)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SharePeerRow(
+    peer: PeerSnapshot,
+    onSelect: (String) -> Unit,
+) {
+    TextButton(
+        onClick = { onSelect(peer.deviceId) },
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            DeviceTypeIcon(peer.deviceType)
+            Spacer(Modifier.width(12.dp))
+            Text(
+                text = peer.deviceName,
+                style = MaterialTheme.typography.titleMedium,
+                modifier = Modifier.weight(1f),
+            )
+            StatusPill(peer.state)
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ShareLinkToDeviceSheet(
+    link: SharedLink,
+    peers: List<PeerSnapshot>,
+    onSelect: (String) -> Unit,
+    onRefresh: () -> Unit,
+    onSendAsText: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 24.dp),
+        ) {
+            Text(
+                text = "Open Link On…",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                text = "Opens automatically in the device's default browser",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 4.dp),
+            )
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 10.dp, bottom = 12.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                ),
+            ) {
+                Row(
+                    modifier = Modifier.padding(12.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.OpenInBrowser,
+                        contentDescription = null,
+                        modifier = Modifier
+                            .padding(top = 2.dp)
+                            .size(20.dp),
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        link.title?.let { title ->
                             Text(
-                                text = peer.deviceName,
-                                style = MaterialTheme.typography.titleMedium,
-                                modifier = Modifier.weight(1f),
+                                text = title,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
                             )
-                            StatusPill(peer.state)
+                            Spacer(Modifier.height(2.dp))
                         }
+                        Text(
+                            text = link.url,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
+                }
+            }
+            HorizontalDivider()
+            if (peers.isEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "No paired online devices available.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = onRefresh) {
+                        Text("Refresh")
+                    }
+                }
+            } else {
+                peers.forEach { peer ->
+                    SharePeerRow(peer = peer, onSelect = onSelect)
+                }
+            }
+            HorizontalDivider()
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp),
+                horizontalArrangement = Arrangement.End,
+            ) {
+                TextButton(onClick = onSendAsText) {
+                    Text("Send as text snippet instead")
                 }
             }
         }

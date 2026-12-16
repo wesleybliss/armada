@@ -30,6 +30,8 @@ import com.gammagamma.armada.protocol.PairResponsePayload
 import com.gammagamma.armada.protocol.PingPayload
 import com.gammagamma.armada.protocol.PongPayload
 import com.gammagamma.armada.protocol.ProtocolConstants
+import com.gammagamma.armada.protocol.ShareUrlPayload
+import com.gammagamma.armada.protocol.SharedUrlRecord
 import com.gammagamma.armada.protocol.SmsConversationsRequestPayload
 import com.gammagamma.armada.protocol.SmsConversationsResponsePayload
 import com.gammagamma.armada.protocol.SmsMessagesRequestPayload
@@ -42,6 +44,8 @@ import com.gammagamma.armada.protocol.TextMessagePayload
 import com.gammagamma.armada.protocol.UnpairPayload
 import com.gammagamma.armada.protocol.isValidMessageText
 import com.gammagamma.armada.protocol.isValidSmsReplyText
+import com.gammagamma.armada.protocol.normalizeShareTitle
+import com.gammagamma.armada.protocol.validateAndNormalizeShareUrl
 import com.gammagamma.armada.store.InMemoryMessageStore
 import com.gammagamma.armada.store.MessageStore
 import com.gammagamma.armada.store.PairedDeviceRecord
@@ -225,6 +229,8 @@ sealed interface ArmadaEvent {
     data class TransferFailed(val transfer: TransferSnapshot) : ArmadaEvent
     data class MessageReceived(val message: MessageRecord) : ArmadaEvent
     data class MessageSent(val message: MessageRecord) : ArmadaEvent
+    data class UrlShared(val share: SharedUrlRecord) : ArmadaEvent
+    data class UrlSent(val share: SharedUrlRecord) : ArmadaEvent
     data class SmsNotificationReceived(val deviceId: String, val notification: SmsNotificationPayload) : ArmadaEvent
     data class SmsNotificationDismissed(val deviceId: String, val dismissed: SmsNotificationDismissedPayload) : ArmadaEvent
     data class SmsReplyRequested(val deviceId: String, val request: SmsReplyPayload) : ArmadaEvent
@@ -785,6 +791,36 @@ class ArmadaManager(
         recordMessage(rec)
         emit(ArmadaEvent.MessageSent(rec))
         refreshSnapshot()
+        return rec
+    }
+
+    suspend fun shareUrl(deviceId: String, url: String, title: String? = null): SharedUrlRecord {
+        val normalizedUrl = validateAndNormalizeShareUrl(url)
+            ?: throw IllegalArgumentException(
+                "invalid share URL: only http:// and https:// URLs up to ${ProtocolConstants.MAX_SHARE_URL_BYTES} bytes are allowed",
+            )
+        val normalizedTitle = normalizeShareTitle(title)
+        if (!pairedStore.isPaired(deviceId)) throw IllegalStateException("device $deviceId is not paired")
+
+        val outbound = peersMutex.withLock {
+            val p = peers[deviceId] ?: throw IOException("device not found: $deviceId")
+            if (p.state != ConnectionState.CONNECTED_AUTHENTICATED) {
+                throw IOException("device $deviceId is not authenticated")
+            }
+            p.activeConn?.takeIf { !it.closed.get() }?.outboundChannel
+                ?: throw IOException("device $deviceId is not connected")
+        }
+
+        val id = UUID.randomUUID().toString()
+        outbound.send(ControlMessage.ShareUrl(ShareUrlPayload(id, normalizedUrl, normalizedTitle)))
+        val rec = SharedUrlRecord(
+            shareId = id,
+            deviceId = deviceId,
+            url = normalizedUrl,
+            title = normalizedTitle,
+            timestampMs = System.currentTimeMillis(),
+        )
+        emit(ArmadaEvent.UrlSent(rec))
         return rec
     }
 
@@ -1546,6 +1582,22 @@ class ArmadaManager(
                 recordMessage(rec)
                 emit(ArmadaEvent.MessageReceived(rec))
                 refreshSnapshot()
+            }
+            is ControlMessage.ShareUrl -> {
+                val s = msg.payload
+                val normalizedUrl = validateAndNormalizeShareUrl(s.url)
+                if (normalizedUrl == null) {
+                    System.err.println("armada: dropping invalid share_url from $peerId")
+                    return true
+                }
+                val rec = SharedUrlRecord(
+                    shareId = s.shareId,
+                    deviceId = peerId,
+                    url = normalizedUrl,
+                    title = normalizeShareTitle(s.title),
+                    timestampMs = System.currentTimeMillis(),
+                )
+                emit(ArmadaEvent.UrlShared(rec))
             }
             is ControlMessage.SmsNotification -> {
                 emit(ArmadaEvent.SmsNotificationReceived(peerId, msg.payload))

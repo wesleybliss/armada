@@ -19,8 +19,14 @@ pub use messages::{
     MarkdownMessageStore, MessageDirection, MessageHistory, MessageRecord, MessageStorageMode,
     MessageStore, SqliteMessageStore, EPHEMERAL_MAX_MESSAGES, PERSISTENT_MAX_MESSAGES,
 };
-pub use manager::{ArmadaConfig, ArmadaEvent, ArmadaNode, LocalInfo, PeerSnapshot, PendingPairInfo};
-pub use protocol::{BatteryState, ConnectionState, DeviceType};
+pub use manager::{
+    ArmadaConfig, ArmadaEvent, ArmadaNode, LocalInfo, PeerSnapshot, PendingPairInfo,
+    SharedUrlRecord,
+};
+pub use protocol::{
+    normalize_share_title, validate_share_url, BatteryState, ConnectionState, DeviceType,
+    ShareUrlPayload, MAX_SHARE_TITLE_CHARS, MAX_SHARE_URL_BYTES,
+};
 pub use sms::{
     extract_otp_code, format_sms_pango_markup, validate_sms_reply_text, xml_escape,
     SmsAttachmentInfo, SmsConversationSummary, SmsConversationsRequestPayload,

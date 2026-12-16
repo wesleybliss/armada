@@ -297,6 +297,14 @@ fn event_to_json(event: &ArmadaEvent) -> Value {
         ArmadaEvent::MessagesChanged => json!({
             "event": "messages_changed",
         }),
+        ArmadaEvent::UrlShared { share } => json!({
+            "event": "url_shared",
+            "share": share,
+        }),
+        ArmadaEvent::UrlSent { share } => json!({
+            "event": "url_sent",
+            "share": share,
+        }),
         ArmadaEvent::SmsNotificationReceived {
             device_id,
             notification,
@@ -675,6 +683,37 @@ async fn handle_command(
             let device_id = &rest[0];
             let text = rest[1..].join(" ");
             match node.send_message(device_id, &text).await {
+                Ok(rec) => {
+                    let data = serde_json::to_value(&rec).unwrap_or(Value::Null);
+                    writer.command_result(cmd, true, data, None).await;
+                }
+                Err(e) => {
+                    writer
+                        .command_result(cmd, false, Value::Null, Some(e.to_string()))
+                        .await;
+                }
+            }
+        }
+        "share-url" => {
+            if rest.len() < 2 {
+                writer
+                    .command_result(
+                        cmd,
+                        false,
+                        Value::Null,
+                        Some("usage: share-url <device_id> <url> [title...]".into()),
+                    )
+                    .await;
+                return false;
+            }
+            let device_id = &rest[0];
+            let url = &rest[1];
+            let title = if rest.len() > 2 {
+                Some(rest[2..].join(" "))
+            } else {
+                None
+            };
+            match node.share_url(device_id, url, title.as_deref()).await {
                 Ok(rec) => {
                     let data = serde_json::to_value(&rec).unwrap_or(Value::Null);
                     writer.command_result(cmd, true, data, None).await;

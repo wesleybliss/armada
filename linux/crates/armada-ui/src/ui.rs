@@ -2158,6 +2158,17 @@ fn show_settings_dialog(h: &UiHandles) {
     files_group.add(&dl_row);
     general_page.add(&files_group);
 
+    let links_group = adw::PreferencesGroup::builder()
+        .title("Links")
+        .build();
+    let auto_open_links_row = adw::SwitchRow::builder()
+        .title("Auto-Open Shared Links")
+        .subtitle("Automatically open links shared from paired devices in your browser")
+        .build();
+    auto_open_links_row.set_active(initial.auto_open_shared_links);
+    links_group.add(&auto_open_links_row);
+    general_page.add(&links_group);
+
     let general_notif_group = adw::PreferencesGroup::builder()
         .title("Notifications")
         .build();
@@ -2165,7 +2176,12 @@ fn show_settings_dialog(h: &UiHandles) {
         .title("Incoming File Notifications")
         .build();
     file_notif_row.set_active(initial.notify_file_received);
+    let link_notif_row = adw::SwitchRow::builder()
+        .title("Incoming Link Notifications")
+        .build();
+    link_notif_row.set_active(initial.notify_link_received);
     general_notif_group.add(&file_notif_row);
+    general_notif_group.add(&link_notif_row);
     general_page.add(&general_notif_group);
 
     let (initial_kind, initial_update) = {
@@ -2362,12 +2378,50 @@ fn show_settings_dialog(h: &UiHandles) {
 
     {
         let h_clone = h.clone();
+        auto_open_links_row.connect_active_notify(move |row| {
+            let active = row.is_active();
+            let maybe_next = {
+                let mut st = h_clone.state.borrow_mut();
+                if let Some(s) = st.settings.as_mut() {
+                    s.auto_open_shared_links = active;
+                    Some(s.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(next) = maybe_next {
+                let _ = h_clone.cmd_tx.send(DaemonCommand::UpdateSettings(next));
+            }
+        });
+    }
+
+    {
+        let h_clone = h.clone();
         file_notif_row.connect_active_notify(move |row| {
             let active = row.is_active();
             let maybe_next = {
                 let mut st = h_clone.state.borrow_mut();
                 if let Some(s) = st.settings.as_mut() {
                     s.notify_file_received = active;
+                    Some(s.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(next) = maybe_next {
+                let _ = h_clone.cmd_tx.send(DaemonCommand::UpdateSettings(next));
+            }
+        });
+    }
+
+    {
+        let h_clone = h.clone();
+        link_notif_row.connect_active_notify(move |row| {
+            let active = row.is_active();
+            let maybe_next = {
+                let mut st = h_clone.state.borrow_mut();
+                if let Some(s) = st.settings.as_mut() {
+                    s.notify_link_received = active;
                     Some(s.clone())
                 } else {
                     None

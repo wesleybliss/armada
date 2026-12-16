@@ -326,9 +326,21 @@ Receivers MUST drop (and MAY log) messages with empty `text` or `text` longer th
 }
 ```
 
+22. `share_url` (authenticated only, bidirectional): shares an HTTP/HTTPS URL with the peer so the receiver can open it automatically in its default browser or surface a notification.
+```json
+{
+  "share_id": "uuid-v4",
+  "url": "https://example.com/article",
+  "title": "Optional Page Title"
+}
+```
+- `url` MUST be `1..=8192` UTF-8 bytes, use scheme `http` or `https` only (case-insensitive on input, normalized to lowercase `http://` or `https://`), contain a non-empty valid host and valid optional port (`1..=65535`), and contain no whitespace or ASCII control characters.
+- `title` is optional (`null` or omitted); control characters are replaced with spaces, leading/trailing whitespace is trimmed (empty becomes `null`), and it is truncated to at most `256` characters.
+- Fire-and-forget; senders MUST reject invalid URLs locally, and receivers MUST drop (and MAY log) invalid `share_url` payloads without closing the connection.
+
 ### Strict Auth Gate
 On a connection in `ConnectedUnpaired` state, ONLY `hello`, `pair_request`, `pair_response`, `ping`, `pong`, and `error` are permitted.
-Receiving ANY other message (`unpair`, `battery_status`, `file_offer`, `file_accept`, `file_progress`, `file_cancel`, `file_complete`, `text_message`, `sms_*`, etc.) on an unpaired connection MUST reply with `error(code="UNAUTHENTICATED")` and MUST NOT execute the action.
+Receiving ANY other message (`unpair`, `battery_status`, `file_offer`, `file_accept`, `file_progress`, `file_cancel`, `file_complete`, `text_message`, `share_url`, `sms_*`, etc.) on an unpaired connection MUST reply with `error(code="UNAUTHENTICATED")` and MUST NOT execute the action.
 
 ### Simultaneous-Connect Tie-Breaker
 If Peer A and Peer B open control connections to each other simultaneously:

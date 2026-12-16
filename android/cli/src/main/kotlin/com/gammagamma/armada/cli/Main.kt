@@ -383,6 +383,14 @@ internal fun eventToJson(event: ArmadaEvent): JsonObject = when (event) {
         put("event", "message_sent")
         put("message", ArmadaJson.encodeToJsonElement(event.message))
     }
+    is ArmadaEvent.UrlShared -> buildJsonObject {
+        put("event", "url_shared")
+        put("share", ArmadaJson.encodeToJsonElement(event.share))
+    }
+    is ArmadaEvent.UrlSent -> buildJsonObject {
+        put("event", "url_sent")
+        put("share", ArmadaJson.encodeToJsonElement(event.share))
+    }
     is ArmadaEvent.SmsNotificationReceived -> buildJsonObject {
         put("event", "sms_notification_received")
         put("device_id", event.deviceId)
@@ -458,6 +466,10 @@ private fun formatEventHuman(event: ArmadaEvent): String = when (event) {
         "event message_received device_id=${event.message.deviceId} id=${event.message.id} text=${event.message.text}"
     is ArmadaEvent.MessageSent ->
         "event message_sent device_id=${event.message.deviceId} id=${event.message.id} text=${event.message.text}"
+    is ArmadaEvent.UrlShared ->
+        "event url_shared device_id=${event.share.deviceId} id=${event.share.shareId} url=${event.share.url} title=${event.share.title}"
+    is ArmadaEvent.UrlSent ->
+        "event url_sent device_id=${event.share.deviceId} id=${event.share.shareId} url=${event.share.url} title=${event.share.title}"
     is ArmadaEvent.SmsNotificationReceived ->
         "event sms_notification_received device_id=${event.deviceId} thread=${event.notification.threadKey} sender=${event.notification.senderName}"
     is ArmadaEvent.SmsNotificationDismissed ->
@@ -641,6 +653,12 @@ internal suspend fun executeCommand(
             "send-message" -> {
                 require(args.size >= 2) { "usage: send-message <device_id> <text...>" }
                 val rec = manager.sendMessage(args[0], args.drop(1).joinToString(" "))
+                ArmadaJson.encodeToJsonElement(rec)
+            }
+            "share-url" -> {
+                require(args.size >= 2) { "usage: share-url <device_id> <url> [title...]" }
+                val title = if (args.size > 2) args.drop(2).joinToString(" ") else null
+                val rec = manager.shareUrl(args[0], args[1], title)
                 ArmadaJson.encodeToJsonElement(rec)
             }
             "messages" -> {

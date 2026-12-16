@@ -20,6 +20,10 @@ pub const DATA_CHUNK_SIZE: usize = 65_536;
 pub const UDP_MAGIC: &str = "ARMADA_DISC";
 /// Maximum size (UTF-8 bytes) of a single text message snippet.
 pub const MAX_TEXT_MESSAGE_BYTES: usize = 16_384;
+/// Maximum size (UTF-8 bytes) of a shared URL.
+pub const MAX_SHARE_URL_BYTES: usize = 8_192;
+/// Maximum number of characters in an optional shared link title.
+pub const MAX_SHARE_TITLE_CHARS: usize = 256;
 
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -165,6 +169,153 @@ pub struct TextMessagePayload {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShareUrlPayload {
+    pub share_id: String,
+    pub url: String,
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+fn validate_share_port(port_str: &str) -> Result<()> {
+    if port_str.is_empty()
+        || port_str.len() > 5
+        || !port_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(ArmadaError::InvalidState(
+            "share URL has invalid port".into(),
+        ));
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| ArmadaError::InvalidState("share URL has invalid port".into()))?;
+    if port == 0 {
+        return Err(ArmadaError::InvalidState(
+            "share URL port must be >= 1".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate an HTTP(S) share URL and normalize its scheme to lowercase `http://` or `https://`.
+pub fn validate_share_url(url: &str) -> Result<String> {
+    if url.is_empty() {
+        return Err(ArmadaError::InvalidState("share URL is empty".into()));
+    }
+    if url.len() > MAX_SHARE_URL_BYTES {
+        return Err(ArmadaError::InvalidState(format!(
+            "share URL too long ({} > {MAX_SHARE_URL_BYTES} bytes)",
+            url.len()
+        )));
+    }
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(ArmadaError::InvalidState(
+            "share URL must not contain whitespace or control characters".into(),
+        ));
+    }
+    let bytes = url.as_bytes();
+    let (scheme, after_scheme) = if bytes
+        .get(..8)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"https://"))
+    {
+        ("https://", &url[8..])
+    } else if bytes
+        .get(..7)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"http://"))
+    {
+        ("http://", &url[7..])
+    } else {
+        return Err(ArmadaError::InvalidState(
+            "share URL must start with http:// or https://".into(),
+        ));
+    };
+
+    let auth_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..auth_end];
+    if authority.is_empty() {
+        return Err(ArmadaError::InvalidState(
+            "share URL is missing a host".into(),
+        ));
+    }
+    let hostport = match authority.rsplit_once('@') {
+        Some((_, hp)) => hp,
+        None => authority,
+    };
+    if hostport.is_empty() {
+        return Err(ArmadaError::InvalidState(
+            "share URL is missing a host".into(),
+        ));
+    }
+
+    if hostport.starts_with('[') {
+        let close = hostport.find(']').ok_or_else(|| {
+            ArmadaError::InvalidState("share URL has unclosed IPv6 host".into())
+        })?;
+        if close <= 1 {
+            return Err(ArmadaError::InvalidState(
+                "share URL has empty IPv6 host".into(),
+            ));
+        }
+        let ipv6_inner = &hostport[1..close];
+        if !ipv6_inner
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+        {
+            return Err(ArmadaError::InvalidState(
+                "share URL has invalid IPv6 host".into(),
+            ));
+        }
+        let rest = &hostport[close + 1..];
+        if !rest.is_empty() {
+            let port_str = rest.strip_prefix(':').ok_or_else(|| {
+                ArmadaError::InvalidState("share URL has invalid host suffix".into())
+            })?;
+            validate_share_port(port_str)?;
+        }
+    } else {
+        let (host, port_opt) = match hostport.split_once(':') {
+            Some((h, p)) => {
+                if p.contains(':') {
+                    return Err(ArmadaError::InvalidState(
+                        "share URL has invalid host/port".into(),
+                    ));
+                }
+                (h, Some(p))
+            }
+            None => (hostport, None),
+        };
+        if host.is_empty()
+            || host.contains(['[', ']', '\\'])
+            || !host.chars().any(|c| c.is_alphanumeric())
+        {
+            return Err(ArmadaError::InvalidState(
+                "share URL has invalid host".into(),
+            ));
+        }
+        if let Some(port_str) = port_opt {
+            validate_share_port(port_str)?;
+        }
+    }
+
+    Ok(format!("{scheme}{after_scheme}"))
+}
+
+/// Normalize an optional shared link title (strip control chars, collapse whitespace, cap length).
+pub fn normalize_share_title(title: Option<&str>) -> Option<String> {
+    let raw = title?;
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(MAX_SHARE_TITLE_CHARS).collect())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorPayload {
     pub code: String,
     pub message: String,
@@ -185,6 +336,7 @@ pub enum ControlMessage {
     FileCancel(FileCancelPayload),
     FileComplete(FileCompletePayload),
     TextMessage(TextMessagePayload),
+    ShareUrl(ShareUrlPayload),
     SmsNotification(SmsNotificationPayload),
     SmsNotificationDismissed(SmsNotificationDismissedPayload),
     SmsReply(SmsReplyPayload),
@@ -212,6 +364,7 @@ impl ControlMessage {
             Self::FileCancel(_) => "file_cancel",
             Self::FileComplete(_) => "file_complete",
             Self::TextMessage(_) => "text_message",
+            Self::ShareUrl(_) => "share_url",
             Self::SmsNotification(_) => "sms_notification",
             Self::SmsNotificationDismissed(_) => "sms_notification_dismissed",
             Self::SmsReply(_) => "sms_reply",
@@ -251,6 +404,7 @@ impl ControlMessage {
             Self::FileCancel(p) => serde_json::to_value(p)?,
             Self::FileComplete(p) => serde_json::to_value(p)?,
             Self::TextMessage(p) => serde_json::to_value(p)?,
+            Self::ShareUrl(p) => serde_json::to_value(p)?,
             Self::SmsNotification(p) => serde_json::to_value(p)?,
             Self::SmsNotificationDismissed(p) => serde_json::to_value(p)?,
             Self::SmsReply(p) => serde_json::to_value(p)?,
@@ -292,6 +446,7 @@ impl ControlMessage {
             "file_cancel" => Ok(Self::FileCancel(serde_json::from_value(p)?)),
             "file_complete" => Ok(Self::FileComplete(serde_json::from_value(p)?)),
             "text_message" => Ok(Self::TextMessage(serde_json::from_value(p)?)),
+            "share_url" => Ok(Self::ShareUrl(serde_json::from_value(p)?)),
             "sms_notification" => Ok(Self::SmsNotification(serde_json::from_value(p)?)),
             "sms_notification_dismissed" => {
                 Ok(Self::SmsNotificationDismissed(serde_json::from_value(p)?))

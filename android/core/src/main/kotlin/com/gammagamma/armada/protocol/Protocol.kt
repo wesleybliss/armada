@@ -25,6 +25,8 @@ object ProtocolConstants {
     const val DATA_CHUNK_SIZE: Int = 65_536
     const val UDP_MAGIC: String = "ARMADA_DISC"
     const val MAX_TEXT_MESSAGE_BYTES: Int = 16_384
+    const val MAX_SHARE_URL_BYTES: Int = 8_192
+    const val MAX_SHARE_TITLE_CHARS: Int = 256
 }
 
 val ArmadaJson: Json = Json {
@@ -194,6 +196,117 @@ data class TextMessagePayload(
     @SerialName("message_id") val messageId: String,
     val text: String,
 )
+
+@Serializable
+data class ShareUrlPayload(
+    @SerialName("share_id") val shareId: String,
+    val url: String,
+    val title: String? = null,
+)
+
+@Serializable
+data class SharedUrlRecord(
+    @SerialName("share_id") val shareId: String,
+    @SerialName("device_id") val deviceId: String,
+    val url: String,
+    val title: String? = null,
+    @SerialName("timestamp_ms") val timestampMs: Long,
+)
+
+private fun hasAsciiPrefixIgnoreCase(s: String, prefix: String): Boolean {
+    if (s.length < prefix.length) return false
+    for (i in prefix.indices) {
+        val a = s[i]
+        val b = prefix[i]
+        val lowerA = if (a in 'A'..'Z') (a.code + 32).toChar() else a
+        val lowerB = if (b in 'A'..'Z') (b.code + 32).toChar() else b
+        if (lowerA != lowerB) return false
+    }
+    return true
+}
+
+private fun isValidSharePort(portStr: String): Boolean {
+    if (portStr.isEmpty() || portStr.length > 5 || !portStr.all { it in '0'..'9' }) return false
+    val port = portStr.toIntOrNull() ?: return false
+    return port in 1..65535
+}
+
+/**
+ * Validates an HTTP(S) share URL (`1..=8192` UTF-8 bytes, no whitespace/control chars, valid host/port)
+ * and normalizes the scheme to lowercase `http://` or `https://`. Returns `null` if invalid.
+ */
+fun validateAndNormalizeShareUrl(url: String): String? {
+    if (url.isEmpty()) return null
+    if (url.toByteArray(Charsets.UTF_8).size > ProtocolConstants.MAX_SHARE_URL_BYTES) return null
+    for (ch in url) {
+        if (ch.isWhitespace() || Character.isISOControl(ch.code)) return null
+    }
+    val (scheme, afterScheme) = when {
+        hasAsciiPrefixIgnoreCase(url, "https://") -> "https://" to url.substring(8)
+        hasAsciiPrefixIgnoreCase(url, "http://") -> "http://" to url.substring(7)
+        else -> return null
+    }
+    val authEnd = afterScheme.indexOfAny(charArrayOf('/', '?', '#')).let {
+        if (it < 0) afterScheme.length else it
+    }
+    val authority = afterScheme.substring(0, authEnd)
+    if (authority.isEmpty()) return null
+    val atIdx = authority.lastIndexOf('@')
+    val hostport = if (atIdx >= 0) authority.substring(atIdx + 1) else authority
+    if (hostport.isEmpty()) return null
+
+    if (hostport.startsWith('[')) {
+        val close = hostport.indexOf(']')
+        if (close <= 1) return null
+        val ipv6Inner = hostport.substring(1, close)
+        if (!ipv6Inner.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }) {
+            return null
+        }
+        val rest = hostport.substring(close + 1)
+        if (rest.isNotEmpty()) {
+            if (!rest.startsWith(':') || !isValidSharePort(rest.substring(1))) return null
+        }
+    } else {
+        val colon = hostport.indexOf(':')
+        val host: String
+        val portOpt: String?
+        if (colon >= 0) {
+            host = hostport.substring(0, colon)
+            portOpt = hostport.substring(colon + 1)
+            if (portOpt.contains(':')) return null
+        } else {
+            host = hostport
+            portOpt = null
+        }
+        if (host.isEmpty() ||
+            host.any { it == '[' || it == ']' || it == '\\' } ||
+            !host.any { it.isLetterOrDigit() }
+        ) {
+            return null
+        }
+        if (portOpt != null && !isValidSharePort(portOpt)) return null
+    }
+
+    return scheme + afterScheme
+}
+
+fun isValidShareUrl(url: String): Boolean = validateAndNormalizeShareUrl(url) != null
+
+/** Normalizes an optional shared link title (control chars -> space, trim, cap to 256 code points). */
+fun normalizeShareTitle(title: String?): String? {
+    if (title == null) return null
+    val sb = StringBuilder(title.length)
+    for (ch in title) {
+        sb.append(if (Character.isISOControl(ch.code)) ' ' else ch)
+    }
+    val tokens = sb.toString().trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+    if (tokens.isEmpty()) return null
+    val joined = tokens.joinToString(" ")
+    val cpCount = joined.codePointCount(0, joined.length)
+    if (cpCount <= ProtocolConstants.MAX_SHARE_TITLE_CHARS) return joined
+    val endIndex = joined.offsetByCodePoints(0, ProtocolConstants.MAX_SHARE_TITLE_CHARS)
+    return joined.substring(0, endIndex)
+}
 
 /** Returns true if [text] is a valid `text_message` body: 1..=16384 UTF-8 bytes. */
 fun isValidMessageText(text: String): Boolean {
@@ -436,6 +549,11 @@ sealed interface ControlMessage {
         override val requiresAuthentication = true
     }
 
+    data class ShareUrl(val payload: ShareUrlPayload) : ControlMessage {
+        override val msgType = "share_url"
+        override val requiresAuthentication = true
+    }
+
     data class SmsNotification(val payload: SmsNotificationPayload) : ControlMessage {
         override val msgType = "sms_notification"
         override val requiresAuthentication = true
@@ -496,6 +614,7 @@ sealed interface ControlMessage {
             is FileCancel -> ArmadaJson.encodeToJsonElement(payload)
             is FileComplete -> ArmadaJson.encodeToJsonElement(payload)
             is TextMessage -> ArmadaJson.encodeToJsonElement(payload)
+            is ShareUrl -> ArmadaJson.encodeToJsonElement(payload)
             is SmsNotification -> ArmadaJson.encodeToJsonElement(payload)
             is SmsNotificationDismissed -> ArmadaJson.encodeToJsonElement(payload)
             is SmsReply -> ArmadaJson.encodeToJsonElement(payload)
@@ -534,6 +653,7 @@ sealed interface ControlMessage {
                 "file_cancel" -> FileCancel(ArmadaJson.decodeFromJsonElement(env.payload))
                 "file_complete" -> FileComplete(ArmadaJson.decodeFromJsonElement(env.payload))
                 "text_message" -> TextMessage(ArmadaJson.decodeFromJsonElement(env.payload))
+                "share_url" -> ShareUrl(ArmadaJson.decodeFromJsonElement(env.payload))
                 "sms_notification" -> SmsNotification(ArmadaJson.decodeFromJsonElement(env.payload))
                 "sms_notification_dismissed" -> SmsNotificationDismissed(ArmadaJson.decodeFromJsonElement(env.payload))
                 "sms_reply" -> SmsReply(ArmadaJson.decodeFromJsonElement(env.payload))

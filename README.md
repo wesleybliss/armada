@@ -1,6 +1,6 @@
 # Armada (`com.gammagamma.armada`)
 
-Lightweight, reliable cross-device connectivity between Linux (Fedora/GNOME) and Android, focused on redundant discovery, persistent cryptographic pairing, automatic reconnection, bidirectional streaming file transfers, quick text snippet messages, and battery reporting.
+Lightweight, reliable cross-device connectivity between Linux (Fedora/GNOME) and Android, focused on redundant discovery, persistent cryptographic pairing, automatic reconnection, bidirectional streaming file transfers, quick text snippet messages, automatic browser link sharing, and battery reporting.
 
 > Note: Tailscale integration is intentionally deferred to a follow-up phase.
 
@@ -150,7 +150,7 @@ Run both CLI harnesses interactively:
 ./android/cli/build/install/cli/bin/cli --name android-cli --port 0 --udp-port 0 --no-mdns
 ```
 
-Run the automated 11-scenario Rust ↔ Kotlin interop suite (requires `armada-cli` and `android/cli` built):
+Run the automated 13-scenario Rust ↔ Kotlin interop suite (requires `armada-cli` and `android/cli` built):
 ```bash
 python3 tests/interop/test_rust_kotlin_interop.py -v
 ```
@@ -168,6 +168,7 @@ Covered scenarios:
 10. Unpairing & trust revocation
 11. Bidirectional text snippet messages & validation
 12. Android → Linux SMS/RCS notification mirroring & quick reply
+13. Bidirectional link sharing (`share_url`) & validation
 
 ---
 

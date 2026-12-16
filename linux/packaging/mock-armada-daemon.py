@@ -467,6 +467,8 @@ class MockArmadaDaemon:
                                 "notify_file_received": True,
                                 "notify_message_received": True,
                                 "notify_sms_received": True,
+                                "auto_open_shared_links": True,
+                                "notify_link_received": True,
                                 "enter_to_send": True,
                             }
                         ),

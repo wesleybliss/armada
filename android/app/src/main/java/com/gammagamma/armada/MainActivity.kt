@@ -13,6 +13,7 @@ import android.os.IBinder
 import android.os.PowerManager
 import android.provider.DocumentsContract
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -42,6 +43,8 @@ class MainActivity : ComponentActivity() {
     private var smsPermissionsGranted by mutableStateOf(false)
     private var pendingShareUris by mutableStateOf<List<Uri>>(emptyList())
     private var pendingShareText by mutableStateOf<String?>(null)
+    private var pendingShareLink by mutableStateOf<SharedLink?>(null)
+    private var finishAfterLinkShare by mutableStateOf(false)
     private var openMessagesDeviceId by mutableStateOf<String?>(null)
     private var activityStarted = false
     private var sendTargetDeviceId: String? = null
@@ -160,6 +163,7 @@ class MainActivity : ComponentActivity() {
                     onConsumeInitialMessagesDeviceId = { openMessagesDeviceId = null },
                     sharedFileCount = pendingShareUris.size,
                     sharedText = pendingShareText,
+                    sharedLink = pendingShareLink,
                     onlinePairedPeers = onlinePaired,
                     onShareToDevice = { deviceId ->
                         val uris = pendingShareUris
@@ -178,6 +182,31 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     onDismissSharedText = { pendingShareText = null },
+                    onShareLinkToDevice = { deviceId ->
+                        val link = pendingShareLink
+                        pendingShareLink = null
+                        if (link != null) {
+                            val peerName = onlinePaired.firstOrNull { it.deviceId == deviceId }?.deviceName ?: "device"
+                            controller?.shareUrl(deviceId, link.url, link.title)
+                            Toast.makeText(this@MainActivity, "Opening link on $peerName", Toast.LENGTH_SHORT).show()
+                        }
+                        if (finishAfterLinkShare) {
+                            finishAfterLinkShare = false
+                            finish()
+                        }
+                    },
+                    onSendSharedLinkAsText = {
+                        val raw = pendingShareLink?.rawText
+                        pendingShareLink = null
+                        finishAfterLinkShare = false
+                        if (!raw.isNullOrBlank()) {
+                            pendingShareText = raw
+                        }
+                    },
+                    onDismissSharedLink = {
+                        pendingShareLink = null
+                        finishAfterLinkShare = false
+                    },
                     onUpdateDeviceName = { name -> controller?.updateDeviceName(name) },
                     onSetMessageStorageMode = { mode -> controller?.setMessageStorageMode(mode) },
                     onSetNotifyMessages = { enabled -> controller?.setNotifyMessages(enabled) },
@@ -324,10 +353,26 @@ class MainActivity : ComponentActivity() {
         }
         if (uris.isNotEmpty()) {
             pendingShareUris = uris
+            pendingShareText = null
+            pendingShareLink = null
+            finishAfterLinkShare = false
         } else if (intent.action == Intent.ACTION_SEND) {
             val shared = intent.getStringExtra(Intent.EXTRA_TEXT)
+                ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()
+            val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT)
+                ?: intent.getStringExtra(Intent.EXTRA_TITLE)
             if (!shared.isNullOrBlank()) {
-                pendingShareText = shared
+                pendingShareUris = emptyList()
+                val extracted = extractSharedLink(shared, subject)
+                if (extracted != null) {
+                    pendingShareLink = extracted
+                    pendingShareText = null
+                    finishAfterLinkShare = true
+                } else {
+                    pendingShareText = shared
+                    pendingShareLink = null
+                    finishAfterLinkShare = false
+                }
             }
         }
     }

@@ -687,6 +687,64 @@ class ArmadaInteropTests(unittest.TestCase):
         self.assertEqual(ev_res["result"]["message"]["body"], "On my way!")
         self.assertTrue(ev_res["result"]["message"]["is_outgoing"])
 
+    def test_13_bidirectional_url_sharing_and_validation(self) -> None:
+        rust, r_info = self.spawn_rust("fedora-r", self.tmp / "r_data", self.tmp / "r_dl", ["--port", "0", "--no-udp"])
+        kotlin, k_info = self.spawn_kotlin("pixel-k", self.tmp / "k_data", self.tmp / "k_dl", ["--port", "0", "--no-udp"])
+        self.pair_nodes(rust, r_info, kotlin, k_info)
+
+        # Kotlin -> Rust with title
+        r_mark = rust.mark()
+        k_mark = kotlin.mark()
+        url_kr = "https://example.com/article?id=1&ref=armada"
+        title_kr = "Great Article"
+        res1 = kotlin.cmd(f'share-url {r_info["device_id"]} {url_kr} "{title_kr}"', cmd_name="share-url")
+        self.assertTrue(res1["ok"], res1)
+        s1 = res1["data"]
+        self.assertEqual(s1["device_id"], r_info["device_id"])
+        self.assertEqual(s1["url"], url_kr)
+        self.assertEqual(s1["title"], title_kr)
+
+        ev_k_sent, _ = kotlin.wait_for(
+            lambda e: e.get("event") == "url_sent" and e["share"]["share_id"] == s1["share_id"],
+            start_idx=k_mark,
+        )
+        self.assertEqual(ev_k_sent["share"]["url"], url_kr)
+
+        ev_r_recv, _ = rust.wait_for(
+            lambda e: e.get("event") == "url_shared" and e["share"]["share_id"] == s1["share_id"],
+            start_idx=r_mark,
+        )
+        self.assertEqual(ev_r_recv["share"]["device_id"], k_info["device_id"])
+        self.assertEqual(ev_r_recv["share"]["url"], url_kr)
+        self.assertEqual(ev_r_recv["share"]["title"], title_kr)
+
+        # Rust -> Kotlin with uppercase scheme normalization and no title
+        r_mark2 = rust.mark()
+        k_mark2 = kotlin.mark()
+        res2 = rust.cmd(f'share-url {k_info["device_id"]} HTTPS://Rust-Lang.org/learn', cmd_name="share-url")
+        self.assertTrue(res2["ok"], res2)
+        s2 = res2["data"]
+        self.assertEqual(s2["device_id"], k_info["device_id"])
+        self.assertEqual(s2["url"], "https://Rust-Lang.org/learn")
+        self.assertIsNone(s2.get("title"))
+
+        rust.wait_for(
+            lambda e: e.get("event") == "url_sent" and e["share"]["share_id"] == s2["share_id"],
+            start_idx=r_mark2,
+        )
+        ev_k_recv, _ = kotlin.wait_for(
+            lambda e: e.get("event") == "url_shared" and e["share"]["share_id"] == s2["share_id"],
+            start_idx=k_mark2,
+        )
+        self.assertEqual(ev_k_recv["share"]["device_id"], r_info["device_id"])
+        self.assertEqual(ev_k_recv["share"]["url"], "https://Rust-Lang.org/learn")
+        self.assertIsNone(ev_k_recv["share"].get("title"))
+
+        # Invalid URLs rejected locally on both sides without breaking session
+        for bad in ("file:///etc/passwd", "javascript:alert(1)", "not-a-url"):
+            self.assertFalse(rust.cmd(f'share-url {k_info["device_id"]} {bad}', cmd_name="share-url")["ok"])
+            self.assertFalse(kotlin.cmd(f'share-url {r_info["device_id"]} {bad}', cmd_name="share-url")["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -35,6 +35,7 @@ interface ArmadaController {
     fun unpairDevice(deviceId: String)
     fun sendFiles(deviceId: String, uris: List<Uri>)
     fun sendMessage(deviceId: String, text: String)
+    fun shareUrl(deviceId: String, url: String, title: String? = null)
     fun cancelTransfer(transferId: String)
     fun updateDeviceName(name: String)
     fun setMessageStorageMode(mode: MessageStorageMode)

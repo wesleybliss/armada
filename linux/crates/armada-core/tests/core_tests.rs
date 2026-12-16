@@ -12,11 +12,13 @@ use tokio::sync::broadcast;
 use armada_core::identity::{compute_sas, DeviceIdentity};
 use armada_core::messages::MAX_MESSAGE_HISTORY;
 use armada_core::protocol::{
-    read_control_message, read_frame, read_json_frame, write_control_message, write_frame,
-    write_json_frame, BatteryState, BatteryStatusPayload, ConnectionState, ControlMessage,
-    DataStreamFooter, DataStreamHeader, DeviceType, FileAcceptPayload, FileOfferItem,
-    FileOfferPayload, HelloPayload, PairRequestPayload, PairResponsePayload, TextMessagePayload,
-    MAX_FRAME_LEN, MAX_TEXT_MESSAGE_BYTES, PROTOCOL_VERSION, STREAM_CONTROL, STREAM_DATA,
+    normalize_share_title, read_control_message, read_frame, read_json_frame, validate_share_url,
+    write_control_message, write_frame, write_json_frame, BatteryState, BatteryStatusPayload,
+    ConnectionState, ControlMessage, DataStreamFooter, DataStreamHeader, DeviceType,
+    FileAcceptPayload, FileOfferItem, FileOfferPayload, HelloPayload, PairRequestPayload,
+    PairResponsePayload, ShareUrlPayload, TextMessagePayload, MAX_FRAME_LEN,
+    MAX_SHARE_TITLE_CHARS, MAX_SHARE_URL_BYTES, MAX_TEXT_MESSAGE_BYTES, PROTOCOL_VERSION,
+    STREAM_CONTROL, STREAM_DATA,
 };
 use armada_core::sms::{
     SmsAttachmentInfo, SmsConversationSummary, SmsConversationsRequestPayload,
@@ -115,6 +117,20 @@ async fn protocol_framing_and_sas_determinism() {
     let mut txt_cur = &txt_buf[..];
     let txt_decoded = read_control_message(&mut txt_cur).await.unwrap();
     assert_eq!(txt, txt_decoded);
+
+    // ShareUrl framing & auth flag
+    let share = ControlMessage::ShareUrl(ShareUrlPayload {
+        share_id: "share-1".into(),
+        url: "https://example.com/a?b=1&c=2".into(),
+        title: Some("Example Title".into()),
+    });
+    assert_eq!(share.msg_type(), "share_url");
+    assert!(share.requires_authentication());
+    let mut share_buf = Vec::new();
+    write_control_message(&mut share_buf, &share).await.unwrap();
+    let mut share_cur = &share_buf[..];
+    let share_decoded = read_control_message(&mut share_cur).await.unwrap();
+    assert_eq!(share, share_decoded);
 }
 
 #[tokio::test]
@@ -256,6 +272,23 @@ async fn unpaired_auth_gate_rejects_privileged_messages() {
         other => panic!("expected UNAUTHENTICATED error, got {other:?}"),
     }
     assert!(node_a.list_messages(None).await.is_empty());
+
+    // Try ShareUrl while unpaired
+    write_control_message(
+        &mut stream,
+        &ControlMessage::ShareUrl(ShareUrlPayload {
+            share_id: "s1".into(),
+            url: "https://example.com".into(),
+            title: Some("Example".into()),
+        }),
+    )
+    .await
+    .unwrap();
+    let err4 = read_control_message(&mut stream).await.unwrap();
+    match err4 {
+        ControlMessage::Error(e) => assert_eq!(e.code, "UNAUTHENTICATED"),
+        other => panic!("expected UNAUTHENTICATED error, got {other:?}"),
+    }
 
     node_a.shutdown().await;
 }
@@ -1610,4 +1643,252 @@ async fn endpoint_takeover_evicts_stale_unpaired_peer_on_same_port() {
 
     node_a.shutdown().await;
     node_b2.shutdown().await;
+}
+
+#[test]
+fn share_url_validation_and_title_normalization() {
+    assert_eq!(
+        validate_share_url("https://example.com/path?a=1&b=2#frag").unwrap(),
+        "https://example.com/path?a=1&b=2#frag"
+    );
+    assert_eq!(
+        validate_share_url("HTTP://Localhost:8080/test").unwrap(),
+        "http://Localhost:8080/test"
+    );
+    assert_eq!(
+        validate_share_url("HTTPS://192.168.1.50:51716/foo").unwrap(),
+        "https://192.168.1.50:51716/foo"
+    );
+    assert_eq!(
+        validate_share_url("https://[::1]:8443/v6").unwrap(),
+        "https://[::1]:8443/v6"
+    );
+    assert_eq!(
+        validate_share_url("https://en.wikipedia.org/wiki/Rust_(programming_language)").unwrap(),
+        "https://en.wikipedia.org/wiki/Rust_(programming_language)"
+    );
+
+    // Rejected schemes, empty hosts, control chars, bad ports, oversized
+    for bad in [
+        "",
+        "example.com",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "ftp://example.com/file",
+        "mailto:user@example.com",
+        "https://",
+        "https:///path",
+        "https://user@",
+        "https://.",
+        "https://..",
+        "https://[::1",
+        "https://[]/",
+        "https://[zzzz]/",
+        "https://example.com:0/foo",
+        "https://example.com:99999/foo",
+        "https://example.com:abc/foo",
+        "https://example.com/has space",
+        "https://example.com/\nnewline",
+        "--help",
+    ] {
+        assert!(
+            validate_share_url(bad).is_err(),
+            "expected invalid URL to fail: {bad:?}"
+        );
+    }
+
+    let max_url = format!(
+        "https://example.com/{}",
+        "a".repeat(MAX_SHARE_URL_BYTES - "https://example.com/".len())
+    );
+    assert_eq!(max_url.len(), MAX_SHARE_URL_BYTES);
+    assert!(validate_share_url(&max_url).is_ok());
+    let too_long = format!("{max_url}b");
+    assert!(validate_share_url(&too_long).is_err());
+
+    // Title normalization
+    assert_eq!(normalize_share_title(None), None);
+    assert_eq!(normalize_share_title(Some("   \t\n  ")), None);
+    assert_eq!(
+        normalize_share_title(Some("  Hello\n\tWorld \u{0007} ")),
+        Some("Hello World".into())
+    );
+    let long_title = "x".repeat(MAX_SHARE_TITLE_CHARS + 50);
+    let norm = normalize_share_title(Some(&long_title)).unwrap();
+    assert_eq!(norm.chars().count(), MAX_SHARE_TITLE_CHARS);
+}
+
+#[tokio::test]
+async fn share_url_roundtrip_and_invalid_wire_drop() {
+    let dir_a = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+
+    let node_a = ArmadaNode::start(test_config("node-a", dir_a.path()), None)
+        .await
+        .unwrap();
+    let node_b = ArmadaNode::start(test_config("node-b", dir_b.path()), None)
+        .await
+        .unwrap();
+    let info_b = node_b.local_info().await;
+
+    // Unpaired / non-existent peer fails
+    assert!(node_a
+        .share_url(&info_b.device_id, "https://example.com", None)
+        .await
+        .is_err());
+
+    pair_nodes(&node_a, &node_b).await;
+
+    // Local validation rejects invalid URLs
+    assert!(node_a
+        .share_url(&info_b.device_id, "file:///etc/passwd", None)
+        .await
+        .is_err());
+    assert!(node_a
+        .share_url(&info_b.device_id, "javascript:alert(1)", Some("bad"))
+        .await
+        .is_err());
+
+    // Valid send A -> B with uppercase scheme and control chars in title
+    let mut rx_a = node_a.subscribe();
+    let mut rx_b = node_b.subscribe();
+    let sent = node_a
+        .share_url(
+            &info_b.device_id,
+            "HTTPS://Example.org/news?id=1",
+            Some("Breaking\nNews"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent.url, "https://Example.org/news?id=1");
+    assert_eq!(sent.title.as_deref(), Some("Breaking News"));
+
+    wait_for_event(&mut rx_a, Duration::from_secs(5), |e| {
+        matches!(e, ArmadaEvent::UrlSent { share } if share.share_id == sent.share_id)
+    })
+    .await;
+
+    let recv = wait_for_event(&mut rx_b, Duration::from_secs(5), |e| {
+        matches!(e, ArmadaEvent::UrlShared { share } if share.share_id == sent.share_id)
+    })
+    .await;
+    if let ArmadaEvent::UrlShared { share } = recv {
+        assert_eq!(share.url, "https://Example.org/news?id=1");
+        assert_eq!(share.title.as_deref(), Some("Breaking News"));
+    }
+
+    node_b.shutdown().await;
+    node_a.shutdown().await;
+
+    // Verify invalid ShareUrl from paired raw peer is dropped without closing connection
+    let dir_srv = TempDir::new().unwrap();
+    let dir_cli = TempDir::new().unwrap();
+    let node_srv = ArmadaNode::start(test_config("srv", dir_srv.path()), None)
+        .await
+        .unwrap();
+    let info_srv = node_srv.local_info().await;
+    let id_cli = Arc::new(DeviceIdentity::load_or_create(&dir_cli.path().join("id")).unwrap());
+    let tls_cli = ArmadaTlsContext::new(&id_cli).unwrap();
+
+    let mut rx_srv = node_srv.subscribe();
+    let tcp = TcpStream::connect(SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        info_srv.tcp_port,
+    ))
+    .await
+    .unwrap();
+    let mut ctrl = tls_cli
+        .connector
+        .connect(ArmadaTlsContext::dummy_server_name(), tcp)
+        .await
+        .unwrap();
+    ctrl.write_all(&[STREAM_CONTROL]).await.unwrap();
+    write_control_message(
+        &mut ctrl,
+        &ControlMessage::Hello(HelloPayload {
+            device_id: id_cli.device_id.clone(),
+            device_name: "raw-peer".into(),
+            device_type: DeviceType::Android,
+            protocol_version: PROTOCOL_VERSION,
+            tcp_port: 55556,
+            cert_fingerprint: id_cli.cert_fingerprint.clone(),
+        }),
+    )
+    .await
+    .unwrap();
+    let _ = read_control_message(&mut ctrl).await.unwrap();
+
+    let sas = compute_sas(&id_cli.cert_fingerprint, &info_srv.cert_fingerprint);
+    write_control_message(
+        &mut ctrl,
+        &ControlMessage::PairRequest(PairRequestPayload {
+            device_id: id_cli.device_id.clone(),
+            device_name: "raw-peer".into(),
+            device_type: DeviceType::Android,
+            cert_fingerprint: id_cli.cert_fingerprint.clone(),
+            verification_code: sas,
+        }),
+    )
+    .await
+    .unwrap();
+    wait_for_event(&mut rx_srv, Duration::from_secs(5), |e| {
+        matches!(e, ArmadaEvent::PairingRequested { .. })
+    })
+    .await;
+    node_srv.approve_pair(&id_cli.device_id).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(
+                read_control_message(&mut ctrl).await.unwrap(),
+                ControlMessage::PairResponse(PairResponsePayload { accepted: true, .. })
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    write_control_message(
+        &mut ctrl,
+        &ControlMessage::ShareUrl(ShareUrlPayload {
+            share_id: "bad-url-1".into(),
+            url: "file:///etc/passwd".into(),
+            title: None,
+        }),
+    )
+    .await
+    .unwrap();
+    write_control_message(
+        &mut ctrl,
+        &ControlMessage::ShareUrl(ShareUrlPayload {
+            share_id: "bad-url-2".into(),
+            url: "javascript:alert(1)".into(),
+            title: None,
+        }),
+    )
+    .await
+    .unwrap();
+    write_control_message(
+        &mut ctrl,
+        &ControlMessage::ShareUrl(ShareUrlPayload {
+            share_id: "good-url-1".into(),
+            url: "https://example.org/ok".into(),
+            title: Some("  OK  ".into()),
+        }),
+    )
+    .await
+    .unwrap();
+
+    let good = wait_for_event(&mut rx_srv, Duration::from_secs(5), |e| {
+        matches!(e, ArmadaEvent::UrlShared { share } if share.share_id == "good-url-1")
+    })
+    .await;
+    if let ArmadaEvent::UrlShared { share } = good {
+        assert_eq!(share.url, "https://example.org/ok");
+        assert_eq!(share.title.as_deref(), Some("OK"));
+    }
+
+    drop(ctrl);
+    node_srv.shutdown().await;
 }

@@ -28,12 +28,12 @@ use crate::messages::{
 };
 use crate::network::{start_network_monitor, NetworkMonitorHandle};
 use crate::protocol::{
-    now_ms, read_control_message, write_control_message, BatteryState, BatteryStatusPayload,
-    ConnectionState, ControlMessage, DeviceType, ErrorPayload, FileAcceptPayload,
-    FileCancelPayload, FileCompletePayload, FileOfferItem, FileOfferPayload, FileProgressPayload,
-    HelloPayload, PairRequestPayload, PairResponsePayload, PingPayload, PongPayload,
-    TextMessagePayload, UnpairPayload, DEFAULT_TCP_PORT, DEFAULT_UDP_PORT, PROTOCOL_VERSION, STREAM_CONTROL,
-    STREAM_DATA,
+    normalize_share_title, now_ms, read_control_message, validate_share_url, write_control_message,
+    BatteryState, BatteryStatusPayload, ConnectionState, ControlMessage, DeviceType, ErrorPayload,
+    FileAcceptPayload, FileCancelPayload, FileCompletePayload, FileOfferItem, FileOfferPayload,
+    FileProgressPayload, HelloPayload, PairRequestPayload, PairResponsePayload, PingPayload,
+    PongPayload, ShareUrlPayload, TextMessagePayload, UnpairPayload, DEFAULT_TCP_PORT,
+    DEFAULT_UDP_PORT, PROTOCOL_VERSION, STREAM_CONTROL, STREAM_DATA,
 };
 use crate::sms::{
     validate_sms_reply_text, SmsConversationsRequestPayload, SmsConversationsResponsePayload,
@@ -146,6 +146,16 @@ pub struct PeerSnapshot {
     pub pending_pairing: Option<PendingPairInfo>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedUrlRecord {
+    pub share_id: String,
+    pub device_id: String,
+    pub url: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    pub timestamp_ms: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum ArmadaEvent {
@@ -211,6 +221,12 @@ pub enum ArmadaEvent {
         message: MessageRecord,
     },
     MessagesChanged,
+    UrlShared {
+        share: SharedUrlRecord,
+    },
+    UrlSent {
+        share: SharedUrlRecord,
+    },
     SmsNotificationReceived {
         device_id: String,
         notification: SmsNotificationPayload,
@@ -746,6 +762,16 @@ impl ArmadaNode {
     /// Send a short text snippet to a paired, connected device.
     pub async fn send_message(&self, device_id: &str, text: &str) -> Result<MessageRecord> {
         self.inner.send_message(device_id, text).await
+    }
+
+    /// Share an HTTP(S) URL with a paired, connected device.
+    pub async fn share_url(
+        &self,
+        device_id: &str,
+        url: &str,
+        title: Option<&str>,
+    ) -> Result<SharedUrlRecord> {
+        self.inner.share_url(device_id, url, title).await
     }
 
     /// Recent messages (oldest first), optionally filtered to one device.
@@ -1850,6 +1876,23 @@ impl NodeInner {
                 }
                 self.emit(ArmadaEvent::MessageReceived { message: record });
             }
+            ControlMessage::ShareUrl(s) => {
+                let normalized_url = match validate_share_url(&s.url) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        warn!("dropping invalid share_url from {peer_id}: {e}");
+                        return true;
+                    }
+                };
+                let record = SharedUrlRecord {
+                    share_id: s.share_id,
+                    device_id: peer_id.to_string(),
+                    url: normalized_url,
+                    title: normalize_share_title(s.title.as_deref()),
+                    timestamp_ms: now_ms(),
+                };
+                self.emit(ArmadaEvent::UrlShared { share: record });
+            }
             ControlMessage::SmsNotification(notification) => {
                 self.emit(ArmadaEvent::SmsNotificationReceived {
                     device_id: peer_id.to_string(),
@@ -2636,6 +2679,52 @@ impl NodeInner {
         }
         self.emit(ArmadaEvent::MessageSent {
             message: record.clone(),
+        });
+        Ok(record)
+    }
+
+    async fn share_url(
+        &self,
+        device_id: &str,
+        url: &str,
+        title: Option<&str>,
+    ) -> Result<SharedUrlRecord> {
+        let normalized_url = validate_share_url(url)?;
+        let normalized_title = normalize_share_title(title);
+        if !self.store.is_paired(device_id) {
+            return Err(ArmadaError::NotPaired(device_id.into()));
+        }
+        let outbound_tx = {
+            let peers = self.peers.read().await;
+            let p = peers
+                .get(device_id)
+                .ok_or_else(|| ArmadaError::DeviceNotFound(device_id.into()))?;
+            if p.state != ConnectionState::ConnectedAuthenticated {
+                return Err(ArmadaError::NotConnected(device_id.into()));
+            }
+            p.active_conn
+                .as_ref()
+                .ok_or_else(|| ArmadaError::NotConnected(device_id.into()))?
+                .outbound_tx
+                .clone()
+        };
+        let record = SharedUrlRecord {
+            share_id: Uuid::new_v4().to_string(),
+            device_id: device_id.to_string(),
+            url: normalized_url.clone(),
+            title: normalized_title.clone(),
+            timestamp_ms: now_ms(),
+        };
+        outbound_tx
+            .send(ControlMessage::ShareUrl(ShareUrlPayload {
+                share_id: record.share_id.clone(),
+                url: normalized_url,
+                title: normalized_title,
+            }))
+            .await
+            .map_err(|_| ArmadaError::NotConnected(device_id.into()))?;
+        self.emit(ArmadaEvent::UrlSent {
+            share: record.clone(),
         });
         Ok(record)
     }

@@ -250,6 +250,21 @@ impl DaemonDbus {
         serde_json::to_string(&rec).map_err(to_fdo_err)
     }
 
+    async fn share_url(
+        &self,
+        device_id: String,
+        url: String,
+        title: String,
+    ) -> fdo::Result<String> {
+        let title_opt = (!title.trim().is_empty()).then_some(title.as_str());
+        let rec = self
+            .node
+            .share_url(&device_id, &url, title_opt)
+            .await
+            .map_err(to_fdo_err)?;
+        serde_json::to_string(&rec).map_err(to_fdo_err)
+    }
+
     async fn list_sms_conversations(&self, device_id: String) -> fdo::Result<String> {
         let convs = self.sms_state.list_conversations(&device_id).await;
         serde_json::to_string(&convs).map_err(to_fdo_err)
@@ -452,6 +467,12 @@ impl DaemonDbus {
     pub async fn messages_changed(
         emitter: &SignalEmitter<'_>,
         messages_json: &str,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    pub async fn url_shared(
+        emitter: &SignalEmitter<'_>,
+        share_json: &str,
     ) -> zbus::Result<()>;
 
     #[zbus(signal)]
@@ -746,6 +767,52 @@ pub fn spawn_dbus_event_bridge(
                             &preview,
                         )
                         .await;
+                    }
+                }
+                ArmadaEvent::UrlSent { .. } => {}
+                ArmadaEvent::UrlShared { share } => {
+                    if let Ok(json_str) = serde_json::to_string(&share) {
+                        let _ = DaemonDbus::url_shared(emitter, &json_str).await;
+                    }
+                    let cur_settings = settings.get();
+                    if cur_settings.auto_open_shared_links {
+                        let c = conn.clone();
+                        let url = share.url.clone();
+                        tokio::spawn(async move {
+                            crate::notify::open_url(&c, &url, None).await;
+                        });
+                    }
+                    if !cur_settings.notify_link_received {
+                        continue;
+                    }
+                    let sender_name = node
+                        .list_peers()
+                        .await
+                        .into_iter()
+                        .find(|p| p.device_id == share.device_id)
+                        .map(|p| p.device_name)
+                        .unwrap_or_else(|| share.device_id.clone());
+                    if let Some(n) = notifier_cell.get() {
+                        n.link_received(
+                            &sender_name,
+                            &share.url,
+                            share.title.as_deref(),
+                            cur_settings.auto_open_shared_links,
+                        )
+                        .await;
+                    } else {
+                        let title = if cur_settings.auto_open_shared_links {
+                            format!("Opened link from {sender_name}")
+                        } else {
+                            format!("Link from {sender_name}")
+                        };
+                        let preview = match share.title.as_deref() {
+                            Some(t) if !t.trim().is_empty() => {
+                                format!("{t}\n{}", message_preview(&share.url))
+                            }
+                            _ => message_preview(&share.url),
+                        };
+                        let _ = DaemonDbus::notification(emitter, &title, &preview).await;
                     }
                 }
                 ArmadaEvent::SmsNotificationReceived {

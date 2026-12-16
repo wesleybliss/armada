@@ -48,6 +48,7 @@ import com.gammagamma.armada.protocol.DeviceType
 import com.gammagamma.armada.protocol.HostPort
 import com.gammagamma.armada.protocol.SmsConversationsResponsePayload
 import com.gammagamma.armada.protocol.SmsMessagesResponsePayload
+import com.gammagamma.armada.protocol.validateAndNormalizeShareUrl
 import com.gammagamma.armada.sms.ArmadaNotificationListenerService
 import com.gammagamma.armada.sms.SmsAvatarHelper
 import com.gammagamma.armada.sms.SmsBridgeEvent
@@ -352,6 +353,17 @@ class ArmadaForegroundService : Service(), ArmadaController {
         }
     }
 
+    override fun shareUrl(deviceId: String, url: String, title: String?) {
+        scope.launch {
+            runCatching {
+                manager.shareUrl(deviceId, url, title)
+            }.onFailure {
+                Log.w(tag, "shareUrl failed", it)
+                setError(it.message ?: "Share link failed")
+            }
+        }
+    }
+
     override fun cancelTransfer(transferId: String) {
         scope.launch {
             runCatching {
@@ -526,6 +538,23 @@ class ArmadaForegroundService : Service(), ArmadaController {
                     showMessageNotification(evt)
                 }
             }
+            is ArmadaEvent.UrlShared -> {
+                val url = validateAndNormalizeShareUrl(evt.share.url) ?: return
+                if (uiVisible) {
+                    val opened = runCatching {
+                        startActivity(
+                            Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            },
+                        )
+                    }.isSuccess
+                    if (!opened) {
+                        showSharedLinkNotification(evt, url)
+                    }
+                } else {
+                    showSharedLinkNotification(evt, url)
+                }
+            }
             is ArmadaEvent.SmsNotificationDismissed -> {
                 ArmadaNotificationListenerService.cancelPhoneNotification(evt.dismissed.notificationKey)
             }
@@ -604,7 +633,14 @@ class ArmadaForegroundService : Service(), ArmadaController {
         ).apply {
             description = "Incoming text snippets from paired devices"
         }
-        nm.createNotificationChannels(listOf(serviceChan, pairingChan, transferChan, messagesChan))
+        val linksChan = NotificationChannel(
+            CHANNEL_LINKS,
+            "Shared Links",
+            NotificationManager.IMPORTANCE_HIGH,
+        ).apply {
+            description = "Links shared from paired devices"
+        }
+        nm.createNotificationChannels(listOf(serviceChan, pairingChan, transferChan, messagesChan, linksChan))
     }
 
     private fun buildServiceNotification(text: String): Notification {
@@ -735,6 +771,32 @@ class ArmadaForegroundService : Service(), ArmadaController {
         runCatching { nm.notify(messageNotifId(msg.id), builder.build()) }
     }
 
+    private fun showSharedLinkNotification(evt: ArmadaEvent.UrlShared, validatedUrl: String) {
+        if (!canPostNotifications()) return
+        val senderName = _uiState.value.peers
+            .firstOrNull { it.deviceId == evt.share.deviceId }
+            ?.deviceName
+            ?: evt.share.deviceId
+        val openIntent = PendingIntent.getActivity(
+            this,
+            linkNotifId(evt.share.shareId),
+            Intent(Intent.ACTION_VIEW, Uri.parse(validatedUrl)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val bodyText = evt.share.title?.takeIf { it.isNotBlank() } ?: validatedUrl
+        val notif = NotificationCompat.Builder(this, CHANNEL_LINKS)
+            .setSmallIcon(R.drawable.ic_stat_armada)
+            .setContentTitle("Link from $senderName")
+            .setContentText(bodyText)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(openIntent)
+            .build()
+        runCatching { nm.notify(linkNotifId(evt.share.shareId), notif) }
+    }
+
     private fun canPostNotifications(): Boolean {
         if (Build.VERSION.SDK_INT >= 33) {
             return ContextCompat.checkSelfPermission(this, android.Manifest.permission.POST_NOTIFICATIONS) ==
@@ -748,6 +810,7 @@ class ArmadaForegroundService : Service(), ArmadaController {
         const val CHANNEL_PAIRING = "armada_pairing"
         const val CHANNEL_TRANSFERS = "armada_transfers"
         const val CHANNEL_MESSAGES = "armada_messages"
+        const val CHANNEL_LINKS = "armada_links"
         const val NOTIF_SERVICE_ID = 1001
         const val ACTION_APPROVE_PAIR = "com.gammagamma.armada.ACTION_APPROVE_PAIR"
         const val ACTION_REJECT_PAIR = "com.gammagamma.armada.ACTION_REJECT_PAIR"
@@ -757,6 +820,7 @@ class ArmadaForegroundService : Service(), ArmadaController {
         private fun pairingNotifId(deviceId: String): Int = 2000 + (deviceId.hashCode() and 0x0fff)
         private fun transferNotifId(transferId: String): Int = 4000 + (transferId.hashCode() and 0x0fff)
         private fun messageNotifId(id: String): Int = 6000 + (id.hashCode() and 0x0fff)
+        private fun linkNotifId(id: String): Int = 8000 + (id.hashCode() and 0x0fff)
 
         fun start(context: Context) {
             ContextCompat.startForegroundService(

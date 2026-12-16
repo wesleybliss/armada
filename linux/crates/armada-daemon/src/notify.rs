@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use armada_core::{
-    extract_otp_code, format_sms_pango_markup, xml_escape, ArmadaNode, SmsNotificationDismissedPayload,
-    SmsNotificationPayload,
+    extract_otp_code, format_sms_pango_markup, validate_share_url, xml_escape, ArmadaNode,
+    SmsNotificationDismissedPayload, SmsNotificationPayload,
 };
 use futures_util::StreamExt;
 use serde_json::json;
@@ -71,6 +71,8 @@ const ACTION_OPEN_DIR: &str = "open-dir";
 const ACTION_REPLY: &str = "reply";
 const ACTION_INLINE_REPLY: &str = "inline-reply";
 const ACTION_COPY_CODE: &str = "copy-code";
+const ACTION_OPEN_LINK: &str = "open-link";
+const ACTION_COPY_LINK: &str = "copy-link";
 const ACTION_UPDATE: &str = "update";
 const ACTION_DEFAULT: &str = "default";
 
@@ -94,10 +96,24 @@ struct SmsTarget {
     otp_code: Option<String>,
 }
 
+#[derive(Clone)]
+struct LinkTarget {
+    url: String,
+}
+
+struct ActionTargets {
+    file: Option<FileTarget>,
+    sms: Option<SmsTarget>,
+    link: Option<LinkTarget>,
+    is_update: bool,
+    activation_token: Option<String>,
+}
+
 struct RecentlyClosed {
     closed_at: Instant,
     file_target: Option<FileTarget>,
     sms_target: Option<SmsTarget>,
+    link_target: Option<LinkTarget>,
     is_update: bool,
     activation_token: Option<String>,
 }
@@ -106,6 +122,7 @@ struct RecentlyClosed {
 struct NotifierState {
     file_targets: HashMap<u32, FileTarget>,
     sms_targets: HashMap<u32, SmsTarget>,
+    link_targets: HashMap<u32, LinkTarget>,
     update_notifs: HashSet<u32>,
     sms_by_notif_key: HashMap<String, u32>,
     sms_by_thread: HashMap<(String, String), u32>,
@@ -148,29 +165,39 @@ impl NotifierState {
         }
     }
 
-    fn take_action_targets(
-        &mut self,
-        id: u32,
-        now: Instant,
-    ) -> (Option<FileTarget>, Option<SmsTarget>, bool, Option<String>) {
+    fn take_action_targets(&mut self, id: u32, now: Instant) -> ActionTargets {
         self.prune_recently_closed(now);
         let tok = self.activation_tokens.remove(&id);
         let file_target = self.file_targets.get(&id).cloned();
         let sms_target = self.sms_targets.get(&id).cloned();
+        let link_target = self.link_targets.get(&id).cloned();
         let is_update = self.update_notifs.contains(&id);
-        if file_target.is_some() || sms_target.is_some() || is_update {
-            return (file_target, sms_target, is_update, tok);
+        if file_target.is_some() || sms_target.is_some() || link_target.is_some() || is_update {
+            return ActionTargets {
+                file: file_target,
+                sms: sms_target,
+                link: link_target,
+                is_update,
+                activation_token: tok,
+            };
         }
         if let Some(entry) = self.recently_closed.get_mut(&id) {
             let entry_tok = entry.activation_token.take().or(tok);
-            return (
-                entry.file_target.clone(),
-                entry.sms_target.clone(),
-                entry.is_update,
-                entry_tok,
-            );
+            return ActionTargets {
+                file: entry.file_target.clone(),
+                sms: entry.sms_target.clone(),
+                link: entry.link_target.clone(),
+                is_update: entry.is_update,
+                activation_token: entry_tok,
+            };
         }
-        (None, None, false, tok)
+        ActionTargets {
+            file: None,
+            sms: None,
+            link: None,
+            is_update: false,
+            activation_token: tok,
+        }
     }
 
     fn lookup_sms_target(&mut self, id: u32, now: Instant) -> Option<SmsTarget> {
@@ -186,6 +213,7 @@ impl NotifierState {
     fn handle_closed(&mut self, id: u32, now: Instant) -> Option<SmsTarget> {
         self.prune_recently_closed(now);
         let file_target = self.file_targets.remove(&id);
+        let link_target = self.link_targets.remove(&id);
         let is_update = self.update_notifs.remove(&id);
         let activation_token = self.activation_tokens.remove(&id);
         let sms_target = if let Some(sms) = self.sms_targets.remove(&id) {
@@ -200,13 +228,14 @@ impl NotifierState {
         } else {
             None
         };
-        if file_target.is_some() || sms_target.is_some() || is_update {
+        if file_target.is_some() || sms_target.is_some() || link_target.is_some() || is_update {
             self.recently_closed.insert(
                 id,
                 RecentlyClosed {
                     closed_at: now,
                     file_target,
                     sms_target: sms_target.clone(),
+                    link_target,
                     is_update,
                     activation_token,
                 },
@@ -256,9 +285,9 @@ impl Notifier {
                         let Ok((id, action_key)) = msg.body().deserialize::<(u32, String)>() else {
                             continue;
                         };
-                        let (file_target, sms_target, is_update, token) =
-                            state.lock().await.take_action_targets(id, Instant::now());
-                        if let Some(target) = file_target {
+                        let targets = state.lock().await.take_action_targets(id, Instant::now());
+                        let token = targets.activation_token;
+                        if let Some(target) = targets.file {
                             match action_key.as_str() {
                                 ACTION_OPEN_FILE | ACTION_DEFAULT => match target.file.as_ref() {
                                     Some(f) => open_path(f),
@@ -269,7 +298,26 @@ impl Notifier {
                             }
                             continue;
                         }
-                        if is_update {
+                        if let Some(link) = targets.link {
+                            match action_key.as_str() {
+                                ACTION_OPEN_LINK | ACTION_DEFAULT => {
+                                    let conn_clone = conn.clone();
+                                    tokio::spawn(async move {
+                                        open_url(&conn_clone, &link.url, token.as_deref()).await;
+                                    });
+                                }
+                                ACTION_COPY_LINK => {
+                                    let conn_clone = conn.clone();
+                                    tokio::spawn(async move {
+                                        copy_to_clipboard(&conn_clone, &link.url, token.as_deref())
+                                            .await;
+                                    });
+                                }
+                                other => debug!("unknown link notification action {other}"),
+                            }
+                            continue;
+                        }
+                        if targets.is_update {
                             match action_key.as_str() {
                                 ACTION_UPDATE | ACTION_DEFAULT => {
                                     spawn_armada_ui(&["--update"], token.as_deref());
@@ -278,7 +326,7 @@ impl Notifier {
                             }
                             continue;
                         }
-                        if let Some(sms) = sms_target {
+                        if let Some(sms) = targets.sms {
                             match action_key.as_str() {
                                 ACTION_DEFAULT => {
                                     spawn_armada_ui(
@@ -466,6 +514,79 @@ impl Notifier {
             .await
         {
             warn!("failed to show message notification: {e}");
+        }
+    }
+
+    /// Posts a desktop notification for a shared link received from a paired peer.
+    pub async fn link_received(
+        &self,
+        sender_name: &str,
+        url: &str,
+        title: Option<&str>,
+        auto_opened: bool,
+    ) {
+        let proxy = match NotificationsProxy::new(&self.conn).await {
+            Ok(p) => p,
+            Err(e) => {
+                warn!("notification proxy unavailable: {e}");
+                return;
+            }
+        };
+        let caps = proxy.get_capabilities().await.unwrap_or_default();
+        let supports_markup = caps.iter().any(|c| c == "body-markup");
+
+        let summary = if auto_opened {
+            format!("Opened link from {sender_name}")
+        } else {
+            format!("Link from {sender_name}")
+        };
+        let url_preview = message_preview(url);
+        let raw_body = match title.map(str::trim).filter(|t| !t.is_empty()) {
+            Some(t) => format!("{t}\n{url_preview}"),
+            None => url_preview,
+        };
+        let body = if supports_markup {
+            xml_escape(&raw_body)
+        } else {
+            raw_body
+        };
+        let open_label = if auto_opened { "Open" } else { "Open Link" };
+        let actions = [
+            ACTION_OPEN_LINK,
+            open_label,
+            ACTION_COPY_LINK,
+            "Copy Link",
+            ACTION_DEFAULT,
+            "",
+        ];
+
+        let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
+        hints.insert("desktop-entry", Value::from("com.gammagamma.armada.Desktop"));
+
+        match proxy
+            .notify(
+                "Armada",
+                0,
+                "com.gammagamma.armada.Desktop",
+                &summary,
+                &body,
+                &actions,
+                hints,
+                -1,
+            )
+            .await
+        {
+            Ok(id) => {
+                let mut st = self.state.lock().await;
+                st.recently_closed.remove(&id);
+                st.link_targets.insert(
+                    id,
+                    LinkTarget {
+                        url: url.to_string(),
+                    },
+                );
+            }
+            Err(e) => warn!("failed to show link notification: {e}"),
         }
     }
 
@@ -757,6 +878,24 @@ struct GraphicalEnv {
     wayland_display: Option<String>,
     display: Option<String>,
     xdg_runtime_dir: Option<String>,
+    xdg_current_desktop: Option<String>,
+    desktop_session: Option<String>,
+    xdg_session_type: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct UrlOpenerBins {
+    xdg_open: PathBuf,
+    gio: PathBuf,
+}
+
+impl Default for UrlOpenerBins {
+    fn default() -> Self {
+        Self {
+            xdg_open: PathBuf::from("xdg-open"),
+            gio: PathBuf::from("gio"),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -785,9 +924,18 @@ async fn resolve_graphical_env(conn: &Connection) -> GraphicalEnv {
         wayland_display: env_non_empty("WAYLAND_DISPLAY"),
         display: env_non_empty("DISPLAY"),
         xdg_runtime_dir: env_non_empty("XDG_RUNTIME_DIR"),
+        xdg_current_desktop: env_non_empty("XDG_CURRENT_DESKTOP"),
+        desktop_session: env_non_empty("DESKTOP_SESSION"),
+        xdg_session_type: env_non_empty("XDG_SESSION_TYPE"),
     };
 
-    if env.wayland_display.is_none() || env.display.is_none() {
+    if env.wayland_display.is_none()
+        || env.display.is_none()
+        || env.xdg_runtime_dir.is_none()
+        || env.xdg_current_desktop.is_none()
+        || env.desktop_session.is_none()
+        || env.xdg_session_type.is_none()
+    {
         if let Ok(proxy) = SystemdManagerProxy::builder(conn)
             .cache_properties(zbus::proxy::CacheProperties::No)
             .build()
@@ -808,6 +956,15 @@ async fn resolve_graphical_env(conn: &Connection) -> GraphicalEnv {
                             }
                             "XDG_RUNTIME_DIR" if env.xdg_runtime_dir.is_none() => {
                                 env.xdg_runtime_dir = Some(v.to_string());
+                            }
+                            "XDG_CURRENT_DESKTOP" if env.xdg_current_desktop.is_none() => {
+                                env.xdg_current_desktop = Some(v.to_string());
+                            }
+                            "DESKTOP_SESSION" if env.desktop_session.is_none() => {
+                                env.desktop_session = Some(v.to_string());
+                            }
+                            "XDG_SESSION_TYPE" if env.xdg_session_type.is_none() => {
+                                env.xdg_session_type = Some(v.to_string());
                             }
                             _ => {}
                         }
@@ -964,6 +1121,110 @@ async fn copy_to_clipboard(conn: &Connection, text: &str, activation_token: Opti
     .await;
 }
 
+fn apply_graphical_env(
+    cmd: &mut std::process::Command,
+    gfx_env: &GraphicalEnv,
+    activation_token: Option<&str>,
+) {
+    if let Some(ref wayland_display) = gfx_env.wayland_display {
+        cmd.env("WAYLAND_DISPLAY", wayland_display);
+    }
+    if let Some(ref display) = gfx_env.display {
+        cmd.env("DISPLAY", display);
+    }
+    if let Some(ref rt_dir) = gfx_env.xdg_runtime_dir {
+        cmd.env("XDG_RUNTIME_DIR", rt_dir);
+    }
+    if let Some(ref de) = gfx_env.xdg_current_desktop {
+        cmd.env("XDG_CURRENT_DESKTOP", de);
+    }
+    if let Some(ref session) = gfx_env.desktop_session {
+        cmd.env("DESKTOP_SESSION", session);
+    }
+    if let Some(ref stype) = gfx_env.xdg_session_type {
+        cmd.env("XDG_SESSION_TYPE", stype);
+    }
+    if let Some(tok) = activation_token.map(str::trim).filter(|t| !t.is_empty()) {
+        cmd.env("XDG_ACTIVATION_TOKEN", tok);
+        cmd.env("DESKTOP_STARTUP_ID", tok);
+    }
+}
+
+fn spawn_and_reap(mut cmd: std::process::Command, label: &'static str) -> bool {
+    match cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(mut child) => {
+            std::thread::spawn(move || match child.wait() {
+                Ok(status) if !status.success() => {
+                    warn!("{label} exited with {status}");
+                }
+                Err(e) => warn!("failed waiting for {label}: {e}"),
+                Ok(_) => {}
+            });
+            true
+        }
+        Err(e) => {
+            debug!("{label} spawn failed: {e}");
+            false
+        }
+    }
+}
+
+fn open_url_with_bins(
+    bins: &UrlOpenerBins,
+    url: &str,
+    activation_token: Option<&str>,
+    gfx_env: &GraphicalEnv,
+) -> bool {
+    let normalized = match validate_share_url(url) {
+        Ok(u) => u,
+        Err(e) => {
+            warn!("refusing to open invalid share URL: {e}");
+            return false;
+        }
+    };
+
+    // Never pass `--` to `xdg-open` (it treats `--` as a filename); `validate_share_url`
+    // guarantees the URL starts with `http://` or `https://`.
+    let mut xdg_cmd = std::process::Command::new(&bins.xdg_open);
+    xdg_cmd.arg(&normalized);
+    apply_graphical_env(&mut xdg_cmd, gfx_env, activation_token);
+    if spawn_and_reap(xdg_cmd, "xdg-open") {
+        return true;
+    }
+
+    let mut gio_cmd = std::process::Command::new(&bins.gio);
+    gio_cmd.args(["open", &normalized]);
+    apply_graphical_env(&mut gio_cmd, gfx_env, activation_token);
+    if spawn_and_reap(gio_cmd, "gio open") {
+        return true;
+    }
+
+    warn!("failed to open shared URL {normalized}: neither xdg-open nor gio could be launched");
+    false
+}
+
+/// Validates and opens an HTTP(S) URL in the user's default browser using resolved session env.
+pub async fn open_url(conn: &Connection, url: &str, activation_token: Option<&str>) -> bool {
+    let gfx_env = resolve_graphical_env(conn).await;
+    let payload = url.to_string();
+    let token = activation_token.map(str::to_string);
+    tokio::task::spawn_blocking(move || {
+        open_url_with_bins(
+            &UrlOpenerBins::default(),
+            &payload,
+            token.as_deref(),
+            &gfx_env,
+        )
+    })
+    .await
+    .unwrap_or(false)
+}
+
 fn open_path(path: &Path) {
     match std::process::Command::new("xdg-open")
         .arg(path)
@@ -1025,14 +1286,15 @@ mod tests {
         assert!(!st.sms_targets.contains_key(&42));
         assert!(!st.activation_tokens.contains_key(&42));
 
-        let (file, sms, is_update, tok) = st.take_action_targets(42, t0 + Duration::from_millis(5));
-        assert!(file.is_none());
-        assert!(!is_update);
+        let targets = st.take_action_targets(42, t0 + Duration::from_millis(5));
+        assert!(targets.file.is_none());
+        assert!(targets.link.is_none());
+        assert!(!targets.is_update);
         assert_eq!(
-            sms.as_ref().and_then(|s| s.otp_code.as_deref()),
+            targets.sms.as_ref().and_then(|s| s.otp_code.as_deref()),
             Some("482910")
         );
-        assert_eq!(tok.as_deref(), Some("tok-abc"));
+        assert_eq!(targets.activation_token.as_deref(), Some("tok-abc"));
     }
 
     #[test]
@@ -1042,14 +1304,15 @@ mod tests {
         st.insert_sms_target(7, sample_sms_target("notif-7", Some("991122")));
         st.record_activation_token(7, "tok-777".to_string());
 
-        let (file, sms, is_update, tok) = st.take_action_targets(7, t0);
-        assert!(file.is_none());
-        assert!(!is_update);
+        let targets = st.take_action_targets(7, t0);
+        assert!(targets.file.is_none());
+        assert!(targets.link.is_none());
+        assert!(!targets.is_update);
         assert_eq!(
-            sms.as_ref().and_then(|s| s.otp_code.as_deref()),
+            targets.sms.as_ref().and_then(|s| s.otp_code.as_deref()),
             Some("991122")
         );
-        assert_eq!(tok.as_deref(), Some("tok-777"));
+        assert_eq!(targets.activation_token.as_deref(), Some("tok-777"));
         assert!(!st.activation_tokens.contains_key(&7));
         assert!(st.sms_targets.contains_key(&7));
 
@@ -1068,11 +1331,12 @@ mod tests {
         st.handle_closed(9, t0);
 
         let expired_at = t0 + RECENTLY_CLOSED_TTL + Duration::from_millis(1);
-        let (file, sms, is_update, tok) = st.take_action_targets(9, expired_at);
-        assert!(file.is_none());
-        assert!(sms.is_none());
-        assert!(!is_update);
-        assert!(tok.is_none());
+        let targets = st.take_action_targets(9, expired_at);
+        assert!(targets.file.is_none());
+        assert!(targets.sms.is_none());
+        assert!(targets.link.is_none());
+        assert!(!targets.is_update);
+        assert!(targets.activation_token.is_none());
         assert!(!st.recently_closed.contains_key(&9));
     }
 
@@ -1086,11 +1350,38 @@ mod tests {
         assert!(st.handle_closed(88, t0).is_none());
         assert!(!st.update_notifs.contains(&88));
 
-        let (file, sms, is_update, tok) = st.take_action_targets(88, t0 + Duration::from_millis(5));
-        assert!(file.is_none());
-        assert!(sms.is_none());
-        assert!(is_update);
-        assert_eq!(tok.as_deref(), Some("tok-upd"));
+        let targets = st.take_action_targets(88, t0 + Duration::from_millis(5));
+        assert!(targets.file.is_none());
+        assert!(targets.sms.is_none());
+        assert!(targets.link.is_none());
+        assert!(targets.is_update);
+        assert_eq!(targets.activation_token.as_deref(), Some("tok-upd"));
+    }
+
+    #[test]
+    fn state_preserves_link_target_when_closed_before_action() {
+        let mut st = NotifierState::default();
+        let t0 = Instant::now();
+        st.link_targets.insert(
+            99,
+            LinkTarget {
+                url: "https://example.org/watch?v=1&t=2".to_string(),
+            },
+        );
+        st.record_activation_token(99, "tok-link".to_string());
+
+        assert!(st.handle_closed(99, t0).is_none());
+        assert!(!st.link_targets.contains_key(&99));
+
+        let targets = st.take_action_targets(99, t0 + Duration::from_millis(5));
+        assert!(targets.file.is_none());
+        assert!(targets.sms.is_none());
+        assert!(!targets.is_update);
+        assert_eq!(
+            targets.link.as_ref().map(|l| l.url.as_str()),
+            Some("https://example.org/watch?v=1&t=2")
+        );
+        assert_eq!(targets.activation_token.as_deref(), Some("tok-link"));
     }
 
     #[test]
@@ -1130,6 +1421,9 @@ mod tests {
             wayland_display: Some("wayland-0".to_string()),
             display: Some(":0".to_string()),
             xdg_runtime_dir: Some(dir.path().display().to_string()),
+            xdg_current_desktop: None,
+            desktop_session: None,
+            xdg_session_type: None,
         };
 
         let ok = copy_to_clipboard_with_bins(
@@ -1178,6 +1472,9 @@ mod tests {
             wayland_display: Some("wayland-0".to_string()),
             display: Some(":0".to_string()),
             xdg_runtime_dir: None,
+            xdg_current_desktop: None,
+            desktop_session: None,
+            xdg_session_type: None,
         };
         assert!(copy_to_clipboard_with_bins(
             &bins_timeout,
@@ -1213,6 +1510,105 @@ mod tests {
             Duration::from_millis(200),
         ));
         assert_eq!(std::fs::read_to_string(&xsel_record).unwrap(), "654321");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_url_passes_env_falls_back_to_gio_and_rejects_non_http() {
+        let dir = TempDir::new().unwrap();
+        let xdg_record = dir.path().join("xdg_open_record.txt");
+        let gio_record = dir.path().join("gio_record.txt");
+
+        let mock_xdg = write_mock_script(
+            dir.path(),
+            "xdg-open",
+            &format!(
+                "#!/usr/bin/env bash\nset -euo pipefail\n{{\n  printf 'ARG1=%s\\n' \"${{1:-}}\"\n  printf 'WAYLAND_DISPLAY=%s\\n' \"${{WAYLAND_DISPLAY:-}}\"\n  printf 'DISPLAY=%s\\n' \"${{DISPLAY:-}}\"\n  printf 'XDG_RUNTIME_DIR=%s\\n' \"${{XDG_RUNTIME_DIR:-}}\"\n  printf 'XDG_CURRENT_DESKTOP=%s\\n' \"${{XDG_CURRENT_DESKTOP:-}}\"\n  printf 'DESKTOP_SESSION=%s\\n' \"${{DESKTOP_SESSION:-}}\"\n  printf 'XDG_SESSION_TYPE=%s\\n' \"${{XDG_SESSION_TYPE:-}}\"\n  printf 'XDG_ACTIVATION_TOKEN=%s\\n' \"${{XDG_ACTIVATION_TOKEN:-}}\"\n}} > \"{}\"\n",
+                xdg_record.display()
+            ),
+        );
+        let mock_gio = write_mock_script(
+            dir.path(),
+            "gio",
+            &format!(
+                "#!/usr/bin/env bash\nset -euo pipefail\nprintf 'ARGS=%s\\n' \"$*\" > \"{}\"\n",
+                gio_record.display()
+            ),
+        );
+
+        let gfx_env = GraphicalEnv {
+            wayland_display: Some("wayland-0".to_string()),
+            display: Some(":0".to_string()),
+            xdg_runtime_dir: Some("/run/user/1000".to_string()),
+            xdg_current_desktop: Some("GNOME".to_string()),
+            desktop_session: Some("gnome".to_string()),
+            xdg_session_type: Some("wayland".to_string()),
+        };
+
+        let bins = UrlOpenerBins {
+            xdg_open: mock_xdg.clone(),
+            gio: mock_gio.clone(),
+        };
+
+        // 1. Valid HTTPS URL uses xdg-open with normalized scheme and full graphical env
+        assert!(open_url_with_bins(
+            &bins,
+            "HTTPS://Example.org/watch?v=1&t=2",
+            Some("tok-url-1"),
+            &gfx_env,
+        ));
+        for _ in 0..50 {
+            if xdg_record.exists() && std::fs::metadata(&xdg_record).unwrap().len() > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let rec = std::fs::read_to_string(&xdg_record).unwrap();
+        assert!(rec.contains("ARG1=https://Example.org/watch?v=1&t=2\n"), "{rec}");
+        assert!(rec.contains("WAYLAND_DISPLAY=wayland-0\n"), "{rec}");
+        assert!(rec.contains("DISPLAY=:0\n"), "{rec}");
+        assert!(rec.contains("XDG_RUNTIME_DIR=/run/user/1000\n"), "{rec}");
+        assert!(rec.contains("XDG_CURRENT_DESKTOP=GNOME\n"), "{rec}");
+        assert!(rec.contains("DESKTOP_SESSION=gnome\n"), "{rec}");
+        assert!(rec.contains("XDG_SESSION_TYPE=wayland\n"), "{rec}");
+        assert!(rec.contains("XDG_ACTIVATION_TOKEN=tok-url-1\n"), "{rec}");
+
+        // 2. Missing xdg-open falls back to gio open
+        let fallback_bins = UrlOpenerBins {
+            xdg_open: dir.path().join("missing-xdg-open"),
+            gio: mock_gio,
+        };
+        assert!(open_url_with_bins(
+            &fallback_bins,
+            "http://localhost:8080/hello",
+            None,
+            &gfx_env,
+        ));
+        for _ in 0..50 {
+            if gio_record.exists() && std::fs::metadata(&gio_record).unwrap().len() > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let gio_rec = std::fs::read_to_string(&gio_record).unwrap();
+        assert_eq!(gio_rec, "ARGS=open http://localhost:8080/hello\n");
+
+        // 3. Unsafe / non-http URLs never spawn either binary
+        let sentinel = dir.path().join("should_not_run.txt");
+        let trap_script = write_mock_script(
+            dir.path(),
+            "trap",
+            &format!("#!/usr/bin/env bash\ntouch \"{}\"\n", sentinel.display()),
+        );
+        let trap_bins = UrlOpenerBins {
+            xdg_open: trap_script.clone(),
+            gio: trap_script,
+        };
+        for bad in ["file:///etc/passwd", "javascript:alert(1)", "--help", "ftp://example.com"] {
+            assert!(!open_url_with_bins(&trap_bins, bad, None, &gfx_env));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!sentinel.exists());
     }
 
     /// Manual smoke test: needs a session bus and notification server.
