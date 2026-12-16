@@ -83,6 +83,12 @@ class MainActivity : ComponentActivity() {
         refreshPermissionState()
     }
 
+    private val batteryOptimizationLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) {
+        refreshPermissionState()
+    }
+
     private val openDocumentsLauncher = registerForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments(),
     ) { uris ->
@@ -302,13 +308,27 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestIgnoreBatteryOptimizations() {
-        runCatching {
-            startActivity(
-                Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                    data = Uri.parse("package:$packageName")
-                },
-            )
+        refreshPermissionState()
+        if (batteryOptIgnored) return
+
+        val hasDirectRequestPermission = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+        ) == PackageManager.PERMISSION_GRANTED
+
+        var lastError: Throwable? = null
+        for (spec in batteryOptimizationIntentSpecs(packageName, hasDirectRequestPermission)) {
+            val intent = Intent(spec.action).apply {
+                spec.dataUri?.let { data = Uri.parse(it) }
+            }
+            val result = runCatching { batteryOptimizationLauncher.launch(intent) }
+            if (result.isSuccess) return
+            lastError = result.exceptionOrNull()
         }
+
+        val msg = lastError?.message ?: "Unable to open battery optimization settings"
+        val active = controller
+        if (active != null) active.reportError(msg) else pendingError = msg
     }
 
     private fun launchCustomDownloadFolderPicker() {
@@ -376,4 +396,30 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+}
+
+internal data class BatteryOptimizationIntentSpec(
+    val action: String,
+    val dataUri: String? = null,
+)
+
+internal fun batteryOptimizationIntentSpecs(
+    packageName: String,
+    hasDirectRequestPermission: Boolean,
+): List<BatteryOptimizationIntentSpec> = buildList {
+    if (hasDirectRequestPermission) {
+        add(
+            BatteryOptimizationIntentSpec(
+                action = Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                dataUri = "package:$packageName",
+            ),
+        )
+    }
+    add(BatteryOptimizationIntentSpec(action = Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+    add(
+        BatteryOptimizationIntentSpec(
+            action = Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            dataUri = "package:$packageName",
+        ),
+    )
 }
