@@ -100,6 +100,14 @@ class ArmadaQuickMenuToggle extends QuickSettings.QuickMenuToggle {
         });
         this.menu.addMenuItem(this._startDaemonItem);
 
+        this._updateItem = new PopupMenu.PopupMenuItem('Update Armada…');
+        this._updateItem.visible = false;
+        this._updateItem.connect('activate', () => {
+            closeQuickSettings();
+            this._daemon.openApp('update', getActivationToken());
+        });
+        this.menu.addMenuItem(this._updateItem);
+
         this._openAppItem = new PopupMenu.PopupMenuItem('Open Armada');
         this._openAppItem.connect('activate', () => {
             closeQuickSettings();
@@ -118,6 +126,7 @@ class ArmadaQuickMenuToggle extends QuickSettings.QuickMenuToggle {
             'pending-pairs-changed',
             'unread-changed',
             'download-dir-changed',
+            'update-available-changed',
         ]) {
             this._daemonSignalIds.push(
                 this._daemon.connect(sig, () => this._sync()),
@@ -239,6 +248,14 @@ class ArmadaQuickMenuToggle extends QuickSettings.QuickMenuToggle {
         this._scanItem.visible = online;
         this._downloadsItem.visible = online && Boolean(this._daemon.downloadDir);
         this._startDaemonItem.visible = !online;
+
+        const upd = online ? this._daemon.availableUpdate : null;
+        if (upd?.version) {
+            this._updateItem.label.text = `Update to v${upd.version}…`;
+            this._updateItem.visible = true;
+        } else {
+            this._updateItem.visible = false;
+        }
     }
 
     _syncPairingRequests(pending) {

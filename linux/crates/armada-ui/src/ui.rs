@@ -1,10 +1,15 @@
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use adw::gio;
 use adw::glib;
 use adw::gtk;
 use adw::prelude::*;
+use armada_updater::{
+    update_check_toast, AppUpdateState, InstallKind, UpdateCheckResult, UpdatePhase,
+    CURRENT_VERSION,
+};
 use libadwaita as adw;
 use tokio::sync::mpsc;
 
@@ -15,6 +20,7 @@ use crate::models::{
     TransferSnapshot, TransferStatus, MAX_TEXT_MESSAGE_BYTES,
 };
 use crate::sms_ui::{self, SmsUiStore};
+use crate::updater_worker::UpdateCommand;
 
 #[derive(Clone)]
 struct OpenMessagesDialog {
@@ -41,6 +47,9 @@ struct OpenSettingsDialog {
     dl_row: adw::ActionRow,
     md_dir_row: adw::ActionRow,
     stored_row: adw::ActionRow,
+    update_row: adw::ActionRow,
+    check_updates_btn: gtk::Button,
+    install_update_btn: gtk::Button,
 }
 
 pub struct AppState {
@@ -51,6 +60,10 @@ pub struct AppState {
     pub transfers: Vec<TransferSnapshot>,
     pub messages: Vec<MessageRecord>,
     pub incoming_pairs: Vec<PendingPairInfo>,
+    pub install_kind: Option<InstallKind>,
+    pub app_update: Option<AppUpdateState>,
+    auto_prompt_update: bool,
+    update_confirm_open: bool,
     open_messages: Option<OpenMessagesDialog>,
     open_settings: Option<OpenSettingsDialog>,
     pending_action: Option<PendingUiAction>,
@@ -73,6 +86,10 @@ impl AppState {
             transfers: Vec::new(),
             messages: Vec::new(),
             incoming_pairs: Vec::new(),
+            install_kind: None,
+            app_update: None,
+            auto_prompt_update: false,
+            update_confirm_open: false,
             open_messages: None,
             open_settings: None,
             pending_action: None,
@@ -106,9 +123,11 @@ struct MainWindowHandles {
     toast_overlay: adw::ToastOverlay,
     window_title: adw::WindowTitle,
     banner: adw::Banner,
+    update_banner: adw::Banner,
     discover_btn: gtk::Button,
     connect_ip_btn: gtk::Button,
     info_btn: gtk::Button,
+    update_btn: gtk::Button,
     settings_btn: gtk::Button,
     incoming_group: adw::PreferencesGroup,
     paired_group: adw::PreferencesGroup,
@@ -122,18 +141,24 @@ pub struct UiHandles {
     pub app: adw::Application,
     main_win: Rc<RefCell<Option<MainWindowHandles>>>,
     pub cmd_tx: mpsc::UnboundedSender<DaemonCommand>,
+    pub update_cmd_tx: mpsc::UnboundedSender<UpdateCommand>,
+    pub relaunch_target: Rc<RefCell<Option<(PathBuf, InstallKind)>>>,
     pub state: Rc<RefCell<AppState>>,
 }
 
 pub fn init_app(
     app: &adw::Application,
     cmd_tx: mpsc::UnboundedSender<DaemonCommand>,
+    update_cmd_tx: mpsc::UnboundedSender<UpdateCommand>,
     mut ui_rx: mpsc::UnboundedReceiver<UiEvent>,
+    relaunch_target: Rc<RefCell<Option<(PathBuf, InstallKind)>>>,
 ) -> UiHandles {
     let handles = UiHandles {
         app: app.clone(),
         main_win: Rc::new(RefCell::new(None)),
         cmd_tx,
+        update_cmd_tx,
+        relaunch_target,
         state: Rc::new(RefCell::new(AppState::new())),
     };
 
@@ -145,6 +170,34 @@ pub fn init_app(
     });
 
     handles
+}
+
+pub fn open_main_window_for_update(h: &UiHandles, startup_id: Option<String>) {
+    open_main_window(h, startup_id);
+    let action = {
+        let mut st = h.state.borrow_mut();
+        match st.app_update.as_ref().map(|u| u.phase) {
+            Some(UpdatePhase::Available | UpdatePhase::Failed) => {
+                st.auto_prompt_update = false;
+                Some(true)
+            }
+            Some(UpdatePhase::Downloading | UpdatePhase::Installing | UpdatePhase::Restart) => {
+                st.auto_prompt_update = false;
+                None
+            }
+            None => {
+                st.auto_prompt_update = true;
+                Some(false)
+            }
+        }
+    };
+    match action {
+        Some(true) => show_update_confirm_dialog(h),
+        Some(false) => {
+            let _ = h.update_cmd_tx.send(UpdateCommand::CheckNow);
+        }
+        None => {}
+    }
 }
 
 pub fn open_main_window_with_action(
@@ -218,11 +271,18 @@ pub fn open_main_window(h: &UiHandles, startup_id: Option<String>) {
         .sensitive(false)
         .build();
 
+    let update_btn = gtk::Button::builder()
+        .icon_name("software-update-available-symbolic")
+        .tooltip_text("Update available")
+        .visible(false)
+        .build();
+
     let header = adw::HeaderBar::builder()
         .title_widget(&window_title)
         .build();
     header.pack_start(&discover_btn);
     header.pack_end(&settings_btn);
+    header.pack_end(&update_btn);
     header.pack_end(&info_btn);
     header.pack_end(&connect_ip_btn);
 
@@ -230,6 +290,12 @@ pub fn open_main_window(h: &UiHandles, startup_id: Option<String>) {
         .title("Armada background daemon is not running. Start armada-daemon or run systemctl --user start armada-daemon.")
         .button_label("Retry")
         .revealed(true)
+        .build();
+
+    let update_banner = adw::Banner::builder()
+        .title("An Armada update is available")
+        .button_label("Update…")
+        .revealed(false)
         .build();
 
     let incoming_group = adw::PreferencesGroup::builder()
@@ -282,6 +348,7 @@ pub fn open_main_window(h: &UiHandles, startup_id: Option<String>) {
     let toolbar_view = adw::ToolbarView::new();
     toolbar_view.add_top_bar(&header);
     toolbar_view.add_top_bar(&banner);
+    toolbar_view.add_top_bar(&update_banner);
     toolbar_view.set_content(Some(&scrolled));
 
     let toast_overlay = adw::ToastOverlay::new();
@@ -300,9 +367,11 @@ pub fn open_main_window(h: &UiHandles, startup_id: Option<String>) {
         toast_overlay,
         window_title,
         banner: banner.clone(),
+        update_banner: update_banner.clone(),
         discover_btn: discover_btn.clone(),
         connect_ip_btn: connect_ip_btn.clone(),
         info_btn: info_btn.clone(),
+        update_btn: update_btn.clone(),
         settings_btn: settings_btn.clone(),
         incoming_group,
         paired_group,
@@ -317,6 +386,12 @@ pub fn open_main_window(h: &UiHandles, startup_id: Option<String>) {
         let tx = h.cmd_tx.clone();
         banner.connect_button_clicked(move |_| {
             let _ = tx.send(DaemonCommand::Reconnect);
+        });
+    }
+    {
+        let h_c = h.clone();
+        update_banner.connect_button_clicked(move |_| {
+            show_update_confirm_dialog(&h_c);
         });
     }
     {
@@ -335,6 +410,12 @@ pub fn open_main_window(h: &UiHandles, startup_id: Option<String>) {
         let h_c = h.clone();
         info_btn.connect_clicked(move |_| {
             show_local_info_dialog(&h_c);
+        });
+    }
+    {
+        let h_c = h.clone();
+        update_btn.connect_clicked(move |_| {
+            show_update_confirm_dialog(&h_c);
         });
     }
     {
@@ -360,6 +441,7 @@ pub fn open_main_window(h: &UiHandles, startup_id: Option<String>) {
     }
 
     sync_main_window_chrome(h);
+    sync_update_ui(h);
     render_all(h);
 
     if let Some(ref tok) = startup_id {
@@ -543,7 +625,195 @@ fn handle_ui_event(h: &UiHandles, event: UiEvent) {
         UiEvent::Toast(msg) => {
             show_toast(h, &msg);
         }
+        UiEvent::UpdateInstallKindDetected(kind) => {
+            h.state.borrow_mut().install_kind = kind;
+            sync_open_settings_dialog(h);
+        }
+        UiEvent::UpdateStateChanged(next) => {
+            let should_prompt = {
+                let mut st = h.state.borrow_mut();
+                st.app_update = next.clone();
+                if st.auto_prompt_update
+                    && matches!(
+                        next.as_ref().map(|u| u.phase),
+                        Some(UpdatePhase::Available | UpdatePhase::Failed)
+                    )
+                {
+                    st.auto_prompt_update = false;
+                    true
+                } else {
+                    false
+                }
+            };
+            sync_update_ui(h);
+            if should_prompt {
+                show_update_confirm_dialog(h);
+            }
+        }
+        UiEvent::UpdateClearedIfAvailable => {
+            let changed = {
+                let mut st = h.state.borrow_mut();
+                if st
+                    .app_update
+                    .as_ref()
+                    .is_some_and(|u| u.phase == UpdatePhase::Available)
+                {
+                    st.app_update = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                sync_update_ui(h);
+            }
+        }
+        UiEvent::UpdateCheckFinished { result, version } => {
+            let (was_auto, confirm_open) = {
+                let mut st = h.state.borrow_mut();
+                let was_auto = st.auto_prompt_update;
+                st.auto_prompt_update = false;
+                (was_auto, st.update_confirm_open)
+            };
+            if was_auto && result == UpdateCheckResult::Found {
+                show_update_confirm_dialog(h);
+            } else if !(result == UpdateCheckResult::Found && confirm_open) {
+                show_toast(h, &update_check_toast(result, version.as_deref()));
+            }
+        }
+        UiEvent::UpdateReadyToRestart {
+            relaunch_path,
+            kind,
+        } => {
+            *h.relaunch_target.borrow_mut() = Some((relaunch_path, kind));
+            h.app.quit();
+        }
     }
+}
+
+fn sync_update_ui(h: &UiHandles) {
+    if let Some(mw) = h.main_win.borrow().clone() {
+        let app_update = h.state.borrow().app_update.clone();
+        match app_update {
+            None => {
+                mw.update_banner.set_revealed(false);
+                mw.update_btn.set_visible(false);
+            }
+            Some(u) => {
+                mw.update_banner.set_revealed(true);
+                mw.update_btn.set_visible(true);
+                let is_working = matches!(
+                    u.phase,
+                    UpdatePhase::Downloading | UpdatePhase::Installing | UpdatePhase::Restart
+                );
+                mw.update_btn.set_sensitive(!is_working);
+                if is_working {
+                    mw.update_btn.remove_css_class("accent");
+                    mw.update_btn.remove_css_class("error");
+                    let spinner = gtk::Spinner::builder().spinning(true).build();
+                    mw.update_btn.set_child(Some(&spinner));
+                } else {
+                    if u.phase == UpdatePhase::Failed {
+                        mw.update_btn.remove_css_class("accent");
+                        mw.update_btn.add_css_class("error");
+                    } else {
+                        mw.update_btn.remove_css_class("error");
+                        mw.update_btn.add_css_class("accent");
+                    }
+                    let icon = gtk::Image::from_icon_name("software-update-available-symbolic");
+                    mw.update_btn.set_child(Some(&icon));
+                }
+
+                match u.phase {
+                    UpdatePhase::Available => {
+                        mw.update_banner
+                            .set_title(&format!("Armada v{} is available", u.version));
+                        mw.update_banner.set_button_label(Some("Update…"));
+                        mw.update_btn
+                            .set_tooltip_text(Some(&format!("Update to v{}", u.version)));
+                    }
+                    UpdatePhase::Downloading => {
+                        mw.update_banner
+                            .set_title(&format!("Downloading Armada v{}…", u.version));
+                        mw.update_banner.set_button_label(None);
+                        mw.update_btn.set_tooltip_text(Some("Downloading update…"));
+                    }
+                    UpdatePhase::Installing => {
+                        mw.update_banner
+                            .set_title(&format!("Installing Armada v{}…", u.version));
+                        mw.update_banner.set_button_label(None);
+                        mw.update_btn.set_tooltip_text(Some("Installing update…"));
+                    }
+                    UpdatePhase::Restart => {
+                        mw.update_banner.set_title("Restarting Armada…");
+                        mw.update_banner.set_button_label(None);
+                        mw.update_btn.set_tooltip_text(Some("Restarting…"));
+                    }
+                    UpdatePhase::Failed => {
+                        mw.update_banner.set_title(&format!(
+                            "Update to v{} failed: {}",
+                            u.version, u.message
+                        ));
+                        mw.update_banner.set_button_label(Some("Retry…"));
+                        mw.update_btn
+                            .set_tooltip_text(Some(&format!("{}. Click to try again", u.message)));
+                    }
+                }
+            }
+        }
+    }
+    sync_open_settings_dialog(h);
+}
+
+fn show_update_confirm_dialog(h: &UiHandles) {
+    let Some(mw) = h.main_win.borrow().clone() else {
+        return;
+    };
+    let (version, has_active_transfers, parent_widget) = {
+        let mut st = h.state.borrow_mut();
+        if st.update_confirm_open {
+            return;
+        }
+        let version = {
+            let Some(ref u) = st.app_update else {
+                return;
+            };
+            if !matches!(u.phase, UpdatePhase::Available | UpdatePhase::Failed) {
+                return;
+            }
+            u.version.clone()
+        };
+        st.update_confirm_open = true;
+        let active = st.transfers.iter().any(|t| t.status.is_active());
+        let parent: gtk::Widget = st
+            .open_settings
+            .as_ref()
+            .map(|s| s.dialog.clone().upcast())
+            .unwrap_or_else(|| mw.window.clone().upcast());
+        (version, active, parent)
+    };
+
+    let mut body = String::from("Armada will download the update, verify its checksum, install it, and restart.");
+    if has_active_transfers {
+        body.push_str("\n\nActive file transfers may be interrupted while the background daemon restarts.");
+    }
+
+    let dialog = adw::AlertDialog::builder()
+        .heading(format!("Install Armada v{version}?"))
+        .body(body)
+        .build();
+    dialog.add_responses(&[("cancel", "Cancel"), ("install", "Download & Install")]);
+    dialog.set_response_appearance("install", adw::ResponseAppearance::Suggested);
+    dialog.set_default_response(Some("install"));
+    dialog.set_close_response("cancel");
+
+    let h_clone = h.clone();
+    dialog.choose(Some(&parent_widget), gio::Cancellable::NONE, move |response| {
+        h_clone.state.borrow_mut().update_confirm_open = false;
+        if response == "install" {
+            let _ = h_clone.update_cmd_tx.send(UpdateCommand::Apply);
+        }
+    });
 }
 
 fn merge_incoming_pairs(
@@ -1680,6 +1950,7 @@ fn show_local_info_dialog(h: &UiHandles) {
         .summary()
         .unwrap_or_else(|| "Not present".to_string());
 
+    list_box.append(&info_row("Version", &format!("v{CURRENT_VERSION}")));
     list_box.append(&info_row("Device Name", &format!("{} ({})", info.device_name, info.device_type.label())));
     list_box.append(&info_row("Device UUID", &info.device_id));
     list_box.append(&info_row("Ports", &ports));
@@ -1780,13 +2051,37 @@ fn storage_mode_from_index(idx: u32) -> MessageStorageMode {
     }
 }
 
+fn update_row_subtitle(
+    install_kind: Option<InstallKind>,
+    app_update: Option<&AppUpdateState>,
+) -> String {
+    if let Some(u) = app_update {
+        return match u.phase {
+            UpdatePhase::Available => format!("Update available: v{}", u.version),
+            UpdatePhase::Downloading => format!("Downloading v{}…", u.version),
+            UpdatePhase::Installing => format!("Installing v{}…", u.version),
+            UpdatePhase::Restart => format!("Restarting to v{}…", u.version),
+            UpdatePhase::Failed => format!("Update to v{} failed: {}", u.version, u.message),
+        };
+    }
+    match install_kind {
+        Some(kind) => format!("Automatic updates enabled ({})", kind.label()),
+        None => "Automatic updates unavailable for this install".to_string(),
+    }
+}
+
 fn sync_open_settings_dialog(h: &UiHandles) {
     let Some(open) = h.state.borrow().open_settings.clone() else {
         return;
     };
-    let (settings_opt, count) = {
+    let (settings_opt, count, install_kind, app_update) = {
         let st = h.state.borrow();
-        (st.settings.clone(), st.messages.len())
+        (
+            st.settings.clone(),
+            st.messages.len(),
+            st.install_kind,
+            st.app_update.clone(),
+        )
     };
     if let Some(s) = settings_opt {
         open.dl_row.set_subtitle(&glib::markup_escape_text(&s.download_dir));
@@ -1797,6 +2092,19 @@ fn sync_open_settings_dialog(h: &UiHandles) {
         open.stored_row
             .set_subtitle(&format!("{count} / {}", s.message_storage.max_messages()));
     }
+    let subtitle = update_row_subtitle(install_kind, app_update.as_ref());
+    open.update_row
+        .set_subtitle(&glib::markup_escape_text(&subtitle));
+    let is_working = matches!(
+        app_update.as_ref().map(|u| u.phase),
+        Some(UpdatePhase::Downloading | UpdatePhase::Installing | UpdatePhase::Restart)
+    );
+    let can_install = matches!(
+        app_update.as_ref().map(|u| u.phase),
+        Some(UpdatePhase::Available | UpdatePhase::Failed)
+    );
+    open.check_updates_btn.set_sensitive(!is_working);
+    open.install_update_btn.set_visible(can_install);
 }
 
 fn show_settings_dialog(h: &UiHandles) {
@@ -1859,6 +2167,48 @@ fn show_settings_dialog(h: &UiHandles) {
     file_notif_row.set_active(initial.notify_file_received);
     general_notif_group.add(&file_notif_row);
     general_page.add(&general_notif_group);
+
+    let (initial_kind, initial_update) = {
+        let st = h.state.borrow();
+        (st.install_kind, st.app_update.clone())
+    };
+    let updates_group = adw::PreferencesGroup::builder()
+        .title("Updates")
+        .build();
+    let initial_update_sub = update_row_subtitle(initial_kind, initial_update.as_ref());
+    let update_row = adw::ActionRow::builder()
+        .title(glib::markup_escape_text(&format!("Armada v{CURRENT_VERSION}")))
+        .subtitle(glib::markup_escape_text(&initial_update_sub))
+        .build();
+    let initial_working = matches!(
+        initial_update.as_ref().map(|u| u.phase),
+        Some(UpdatePhase::Downloading | UpdatePhase::Installing | UpdatePhase::Restart)
+    );
+    let initial_can_install = matches!(
+        initial_update.as_ref().map(|u| u.phase),
+        Some(UpdatePhase::Available | UpdatePhase::Failed)
+    );
+    let check_updates_btn = gtk::Button::builder()
+        .label("Check for Updates")
+        .valign(gtk::Align::Center)
+        .sensitive(!initial_working)
+        .build();
+    let install_update_btn = gtk::Button::builder()
+        .label("Update…")
+        .valign(gtk::Align::Center)
+        .visible(initial_can_install)
+        .build();
+    install_update_btn.add_css_class("suggested-action");
+    let update_actions = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .valign(gtk::Align::Center)
+        .build();
+    update_actions.append(&check_updates_btn);
+    update_actions.append(&install_update_btn);
+    update_row.add_suffix(&update_actions);
+    updates_group.add(&update_row);
+    general_page.add(&updates_group);
 
     // --- Messages page ---
     let messages_page = adw::PreferencesPage::builder()
@@ -2203,6 +2553,21 @@ fn show_settings_dialog(h: &UiHandles) {
 
     {
         let h_clone = h.clone();
+        check_updates_btn.connect_clicked(move |_| {
+            show_toast(&h_clone, "Checking for updates…");
+            let _ = h_clone.update_cmd_tx.send(UpdateCommand::CheckNow);
+        });
+    }
+
+    {
+        let h_clone = h.clone();
+        install_update_btn.connect_clicked(move |_| {
+            show_update_confirm_dialog(&h_clone);
+        });
+    }
+
+    {
+        let h_clone = h.clone();
         let dlg_ref = dialog.clone();
         dialog.connect_closed(move |_| {
             let mut st = h_clone.state.borrow_mut();
@@ -2221,6 +2586,9 @@ fn show_settings_dialog(h: &UiHandles) {
         dl_row,
         md_dir_row,
         stored_row,
+        update_row,
+        check_updates_btn,
+        install_update_btn,
     });
 
     dialog.present(Some(&mw.window));

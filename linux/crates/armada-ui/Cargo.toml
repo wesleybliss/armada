@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+armada-updater = { path = "../armada-updater" }
 base64 = "0.22"
 futures-util = "0.3"
 libadwaita = { version = "0.9", features = ["v1_5", "gtk_v4_10"] }

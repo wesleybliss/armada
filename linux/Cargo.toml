@@ -5,6 +5,7 @@ members = [
     "crates/armada-cli",
     "crates/armada-daemon",
     "crates/armada-ui",
+    "crates/armada-updater",
 ]
 
 [workspace.package]

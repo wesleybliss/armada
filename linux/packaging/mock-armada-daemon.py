@@ -98,6 +98,9 @@ INTROSPECTION_XML = """
       <arg type="s" direction="in" name="page"/>
       <arg type="s" direction="in" name="activation_token"/>
     </method>
+    <method name="GetAvailableUpdate">
+      <arg type="s" direction="out" name="update_json"/>
+    </method>
     <method name="OpenMessages">
       <arg type="s" direction="in" name="device_id"/>
       <arg type="s" direction="in" name="activation_token"/>
@@ -129,6 +132,9 @@ INTROSPECTION_XML = """
     </signal>
     <signal name="SettingsChanged">
       <arg type="s" name="settings_json"/>
+    </signal>
+    <signal name="UpdateAvailable">
+      <arg type="s" name="update_json"/>
     </signal>
   </interface>
   <interface name="com.gammagamma.armada.MockTest">
@@ -442,6 +448,8 @@ class MockArmadaDaemon:
             )
         elif method_name == "GetDownloadDir":
             invocation.return_value(GLib.Variant("(s)", (self.download_dir,)))
+        elif method_name == "GetAvailableUpdate":
+            invocation.return_value(GLib.Variant("(s)", ("",)))
         elif method_name == "SetDownloadDir":
             self.download_dir = args[0]
             invocation.return_value(None)

@@ -15,6 +15,7 @@ export const ArmadaDaemonClient = GObject.registerClass({
         'pairing-requested': { param_types: [GObject.TYPE_STRING] },
         'unread-changed': {},
         'download-dir-changed': {},
+        'update-available-changed': {},
     },
 }, class ArmadaDaemonClient extends GObject.Object {
     _init() {
@@ -30,6 +31,7 @@ export const ArmadaDaemonClient = GObject.registerClass({
         this._unreadByDevice = new Map();
         this._seededSmsDevices = new Set();
         this._downloadDir = '';
+        this._availableUpdate = null;
 
         this._signalSubId = Gio.DBus.session.signal_subscribe(
             DAEMON_BUS_NAME,
@@ -72,6 +74,10 @@ export const ArmadaDaemonClient = GObject.registerClass({
         return this._downloadDir;
     }
 
+    get availableUpdate() {
+        return this._availableUpdate;
+    }
+
     getUnreadCount(deviceId) {
         return this._unreadByDevice.get(deviceId) || 0;
     }
@@ -98,6 +104,7 @@ export const ArmadaDaemonClient = GObject.registerClass({
         this._unreadByDevice.clear();
         this._seededSmsDevices.clear();
         this._downloadDir = '';
+        this._availableUpdate = null;
 
         if (wasOnline)
             this.emit('online-changed');
@@ -106,6 +113,7 @@ export const ArmadaDaemonClient = GObject.registerClass({
         this.emit('pending-pairs-changed');
         this.emit('unread-changed');
         this.emit('download-dir-changed');
+        this.emit('update-available-changed');
     }
 
     _refreshAll() {
@@ -163,6 +171,17 @@ export const ArmadaDaemonClient = GObject.registerClass({
                 logError(e, 'Armada: failed to read GetDownloadDir');
             }
         });
+
+        this._call('GetAvailableUpdate', null, new GLib.VariantType('(s)'), 5000, (res, err) => {
+            if (err || !res)
+                return;
+            try {
+                const [updateJson] = res.deepUnpack();
+                this._applyAvailableUpdate(updateJson);
+            } catch (_e) {
+                // Ignore if daemon version does not expose GetAvailableUpdate.
+            }
+        });
     }
 
     _onDbusSignal(signalName, params) {
@@ -209,11 +228,37 @@ export const ArmadaDaemonClient = GObject.registerClass({
                     this._applySmsConversations(deviceId, convs);
                     break;
                 }
+                case 'UpdateAvailable': {
+                    const [updateJson] = unpacked;
+                    this._applyAvailableUpdate(updateJson);
+                    break;
+                }
                 default:
                     break;
             }
         } catch (e) {
             logError(e, `Armada: failed handling D-Bus signal ${signalName}`);
+        }
+    }
+
+    _applyAvailableUpdate(updateJson) {
+        let next = null;
+        if (updateJson && updateJson.trim()) {
+            try {
+                const parsed = JSON.parse(updateJson);
+                if (parsed?.version)
+                    next = parsed;
+            } catch (_e) {
+                next = null;
+            }
+        }
+        const prevKey = this._availableUpdate
+            ? `${this._availableUpdate.version}:${this._availableUpdate.install_kind ?? ''}`
+            : '';
+        const nextKey = next ? `${next.version}:${next.install_kind ?? ''}` : '';
+        if (prevKey !== nextKey) {
+            this._availableUpdate = next;
+            this.emit('update-available-changed');
         }
     }
 

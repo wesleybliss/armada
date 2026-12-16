@@ -2,6 +2,7 @@ mod dbus_api;
 mod notify;
 mod settings;
 mod sms_store;
+mod updater;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,6 +18,7 @@ use zbus::connection::Builder as ConnectionBuilder;
 use crate::dbus_api::{spawn_dbus_event_bridge, DaemonDbus, DBUS_BUS_NAME, DBUS_OBJECT_PATH};
 use crate::settings::SettingsStore;
 use crate::sms_store::SmsDaemonState;
+use crate::updater::DaemonUpdaterState;
 
 #[derive(Debug, Parser)]
 #[command(name = "armada-daemon", about = "Armada Linux background connectivity daemon")]
@@ -118,6 +120,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sms_state = Arc::new(SmsDaemonState::new(SmsDaemonState::default_avatar_dir(&data_dir)));
     let conn_cell = Arc::new(OnceCell::new());
     let notifier_cell = Arc::new(OnceCell::new());
+    let updater_state = Arc::new(DaemonUpdaterState::default());
 
     let dbus_service = DaemonDbus::new(
         conn_cell.clone(),
@@ -126,6 +129,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         settings_store.clone(),
         sms_state.clone(),
         notifier_cell.clone(),
+        updater_state.clone(),
     );
 
     let conn = ConnectionBuilder::session()?
@@ -145,7 +149,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         sms_state.clone(),
     );
 
-    match crate::notify::Notifier::start(conn, node.clone(), sms_state).await {
+    match crate::notify::Notifier::start(conn.clone(), node.clone(), sms_state).await {
         Ok(n) => {
             let _ = notifier_cell.set(n);
         }
@@ -153,6 +157,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             warn!("desktop notifications unavailable: {e}");
         }
     }
+
+    updater::spawn_daemon_update_checker(conn, notifier_cell, updater_state, data_dir);
 
     #[cfg(unix)]
     {

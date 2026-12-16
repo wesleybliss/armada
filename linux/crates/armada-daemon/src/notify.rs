@@ -71,6 +71,7 @@ const ACTION_OPEN_DIR: &str = "open-dir";
 const ACTION_REPLY: &str = "reply";
 const ACTION_INLINE_REPLY: &str = "inline-reply";
 const ACTION_COPY_CODE: &str = "copy-code";
+const ACTION_UPDATE: &str = "update";
 const ACTION_DEFAULT: &str = "default";
 
 const CLOSED_REASON_DISMISSED: u32 = 2;
@@ -97,6 +98,7 @@ struct RecentlyClosed {
     closed_at: Instant,
     file_target: Option<FileTarget>,
     sms_target: Option<SmsTarget>,
+    is_update: bool,
     activation_token: Option<String>,
 }
 
@@ -104,6 +106,7 @@ struct RecentlyClosed {
 struct NotifierState {
     file_targets: HashMap<u32, FileTarget>,
     sms_targets: HashMap<u32, SmsTarget>,
+    update_notifs: HashSet<u32>,
     sms_by_notif_key: HashMap<String, u32>,
     sms_by_thread: HashMap<(String, String), u32>,
     gnome_handled_keys: HashSet<String>,
@@ -149,23 +152,25 @@ impl NotifierState {
         &mut self,
         id: u32,
         now: Instant,
-    ) -> (Option<FileTarget>, Option<SmsTarget>, Option<String>) {
+    ) -> (Option<FileTarget>, Option<SmsTarget>, bool, Option<String>) {
         self.prune_recently_closed(now);
         let tok = self.activation_tokens.remove(&id);
         let file_target = self.file_targets.get(&id).cloned();
         let sms_target = self.sms_targets.get(&id).cloned();
-        if file_target.is_some() || sms_target.is_some() {
-            return (file_target, sms_target, tok);
+        let is_update = self.update_notifs.contains(&id);
+        if file_target.is_some() || sms_target.is_some() || is_update {
+            return (file_target, sms_target, is_update, tok);
         }
         if let Some(entry) = self.recently_closed.get_mut(&id) {
             let entry_tok = entry.activation_token.take().or(tok);
             return (
                 entry.file_target.clone(),
                 entry.sms_target.clone(),
+                entry.is_update,
                 entry_tok,
             );
         }
-        (None, None, tok)
+        (None, None, false, tok)
     }
 
     fn lookup_sms_target(&mut self, id: u32, now: Instant) -> Option<SmsTarget> {
@@ -181,6 +186,7 @@ impl NotifierState {
     fn handle_closed(&mut self, id: u32, now: Instant) -> Option<SmsTarget> {
         self.prune_recently_closed(now);
         let file_target = self.file_targets.remove(&id);
+        let is_update = self.update_notifs.remove(&id);
         let activation_token = self.activation_tokens.remove(&id);
         let sms_target = if let Some(sms) = self.sms_targets.remove(&id) {
             if self.sms_by_notif_key.get(&sms.notification_key) == Some(&id) {
@@ -194,13 +200,14 @@ impl NotifierState {
         } else {
             None
         };
-        if file_target.is_some() || sms_target.is_some() {
+        if file_target.is_some() || sms_target.is_some() || is_update {
             self.recently_closed.insert(
                 id,
                 RecentlyClosed {
                     closed_at: now,
                     file_target,
                     sms_target: sms_target.clone(),
+                    is_update,
                     activation_token,
                 },
             );
@@ -249,7 +256,7 @@ impl Notifier {
                         let Ok((id, action_key)) = msg.body().deserialize::<(u32, String)>() else {
                             continue;
                         };
-                        let (file_target, sms_target, token) =
+                        let (file_target, sms_target, is_update, token) =
                             state.lock().await.take_action_targets(id, Instant::now());
                         if let Some(target) = file_target {
                             match action_key.as_str() {
@@ -259,6 +266,15 @@ impl Notifier {
                                 },
                                 ACTION_OPEN_DIR => open_path(&target.dir),
                                 other => debug!("unknown file notification action {other}"),
+                            }
+                            continue;
+                        }
+                        if is_update {
+                            match action_key.as_str() {
+                                ACTION_UPDATE | ACTION_DEFAULT => {
+                                    spawn_armada_ui(&["--update"], token.as_deref());
+                                }
+                                other => debug!("unknown update notification action {other}"),
                             }
                             continue;
                         }
@@ -450,6 +466,42 @@ impl Notifier {
             .await
         {
             warn!("failed to show message notification: {e}");
+        }
+    }
+
+    /// Posts a desktop notification when a newer packaged Armada release is available.
+    pub async fn update_available(&self, version: &str) {
+        let proxy = match NotificationsProxy::new(&self.conn).await {
+            Ok(p) => p,
+            Err(e) => {
+                warn!("notification proxy unavailable: {e}");
+                return;
+            }
+        };
+        let actions = [ACTION_UPDATE, "Update…", ACTION_DEFAULT, ""];
+        let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
+        hints.insert("category", Value::from("software.update"));
+        hints.insert("desktop-entry", Value::from("com.gammagamma.armada.Desktop"));
+
+        match proxy
+            .notify(
+                "Armada",
+                0,
+                "com.gammagamma.armada.Desktop",
+                "Armada Update Available",
+                &format!("Armada v{version} is ready to install."),
+                &actions,
+                hints,
+                -1,
+            )
+            .await
+        {
+            Ok(id) => {
+                let mut st = self.state.lock().await;
+                st.recently_closed.remove(&id);
+                st.update_notifs.insert(id);
+            }
+            Err(e) => warn!("failed to show update notification: {e}"),
         }
     }
 
@@ -973,8 +1025,9 @@ mod tests {
         assert!(!st.sms_targets.contains_key(&42));
         assert!(!st.activation_tokens.contains_key(&42));
 
-        let (file, sms, tok) = st.take_action_targets(42, t0 + Duration::from_millis(5));
+        let (file, sms, is_update, tok) = st.take_action_targets(42, t0 + Duration::from_millis(5));
         assert!(file.is_none());
+        assert!(!is_update);
         assert_eq!(
             sms.as_ref().and_then(|s| s.otp_code.as_deref()),
             Some("482910")
@@ -989,8 +1042,9 @@ mod tests {
         st.insert_sms_target(7, sample_sms_target("notif-7", Some("991122")));
         st.record_activation_token(7, "tok-777".to_string());
 
-        let (file, sms, tok) = st.take_action_targets(7, t0);
+        let (file, sms, is_update, tok) = st.take_action_targets(7, t0);
         assert!(file.is_none());
+        assert!(!is_update);
         assert_eq!(
             sms.as_ref().and_then(|s| s.otp_code.as_deref()),
             Some("991122")
@@ -1014,11 +1068,29 @@ mod tests {
         st.handle_closed(9, t0);
 
         let expired_at = t0 + RECENTLY_CLOSED_TTL + Duration::from_millis(1);
-        let (file, sms, tok) = st.take_action_targets(9, expired_at);
+        let (file, sms, is_update, tok) = st.take_action_targets(9, expired_at);
         assert!(file.is_none());
         assert!(sms.is_none());
+        assert!(!is_update);
         assert!(tok.is_none());
         assert!(!st.recently_closed.contains_key(&9));
+    }
+
+    #[test]
+    fn state_preserves_update_notification_when_closed_before_action() {
+        let mut st = NotifierState::default();
+        let t0 = Instant::now();
+        st.update_notifs.insert(88);
+        st.record_activation_token(88, "tok-upd".to_string());
+
+        assert!(st.handle_closed(88, t0).is_none());
+        assert!(!st.update_notifs.contains(&88));
+
+        let (file, sms, is_update, tok) = st.take_action_targets(88, t0 + Duration::from_millis(5));
+        assert!(file.is_none());
+        assert!(sms.is_none());
+        assert!(is_update);
+        assert_eq!(tok.as_deref(), Some("tok-upd"));
     }
 
     #[test]

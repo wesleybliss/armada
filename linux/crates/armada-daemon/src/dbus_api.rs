@@ -17,6 +17,7 @@ use zbus::{fdo, interface, Connection};
 use crate::notify::{message_preview, spawn_armada_ui, Notifier};
 use crate::settings::{DaemonSettings, SettingsStore};
 use crate::sms_store::SmsDaemonState;
+use crate::updater::DaemonUpdaterState;
 
 pub const DBUS_BUS_NAME: &str = "com.gammagamma.armada.Daemon";
 pub const DBUS_OBJECT_PATH: &str = "/com/gammagamma/armada/Daemon";
@@ -28,6 +29,7 @@ pub struct DaemonDbus {
     settings: Arc<SettingsStore>,
     sms_state: Arc<SmsDaemonState>,
     notifier: Arc<OnceCell<Notifier>>,
+    updater: Arc<DaemonUpdaterState>,
 }
 
 impl DaemonDbus {
@@ -38,6 +40,7 @@ impl DaemonDbus {
         settings: Arc<SettingsStore>,
         sms_state: Arc<SmsDaemonState>,
         notifier: Arc<OnceCell<Notifier>>,
+        updater: Arc<DaemonUpdaterState>,
     ) -> Self {
         Self {
             conn,
@@ -46,6 +49,7 @@ impl DaemonDbus {
             settings,
             sms_state,
             notifier,
+            updater,
         }
     }
 }
@@ -359,12 +363,16 @@ impl DaemonDbus {
         } else {
             Some(activation_token.as_str())
         };
-        if page.trim() == "settings" {
-            spawn_armada_ui(&["--settings"], tok);
-        } else {
-            spawn_armada_ui(&[], tok);
+        match page.trim() {
+            "settings" => spawn_armada_ui(&["--settings"], tok),
+            "update" => spawn_armada_ui(&["--update"], tok),
+            _ => spawn_armada_ui(&[], tok),
         }
         Ok(())
+    }
+
+    async fn get_available_update(&self) -> fdo::Result<String> {
+        Ok(self.updater.get_json())
     }
 
     async fn open_messages(&self, device_id: String, activation_token: String) -> fdo::Result<()> {
@@ -479,6 +487,12 @@ impl DaemonDbus {
         emitter: &SignalEmitter<'_>,
         title: &str,
         body: &str,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    pub async fn update_available(
+        emitter: &SignalEmitter<'_>,
+        update_json: &str,
     ) -> zbus::Result<()>;
 }
 

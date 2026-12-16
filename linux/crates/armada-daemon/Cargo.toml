@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 armada-core = { path = "../armada-core" }
+armada-updater = { path = "../armada-updater" }
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 dirs = "6"

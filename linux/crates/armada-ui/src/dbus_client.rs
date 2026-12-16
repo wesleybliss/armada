@@ -1,5 +1,7 @@
+use std::path::PathBuf;
 use std::time::Duration;
 
+use armada_updater::{AppUpdateState, InstallKind, UpdateCheckResult};
 use futures_util::StreamExt;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
@@ -207,6 +209,17 @@ pub enum UiEvent {
         error: Option<String>,
     },
     Toast(String),
+    UpdateInstallKindDetected(Option<InstallKind>),
+    UpdateStateChanged(Option<AppUpdateState>),
+    UpdateClearedIfAvailable,
+    UpdateCheckFinished {
+        result: UpdateCheckResult,
+        version: Option<String>,
+    },
+    UpdateReadyToRestart {
+        relaunch_path: PathBuf,
+        kind: InstallKind,
+    },
 }
 
 pub fn spawn_dbus_worker(
