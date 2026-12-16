@@ -104,6 +104,8 @@ data class ArmadaConfig(
     val baseBackoffMs: Long = 1_000L,
     val maxBackoffMs: Long = 30_000L,
     val transferIdleTimeoutMs: Long = 20_000L,
+    val discoveryStaleTimeoutMs: Long = 65_000L,
+    val mdnsLostGraceMs: Long = 5_000L,
 )
 
 @Serializable
@@ -271,12 +273,53 @@ private class PeerRuntime(
     var keyMismatchBlocked: Boolean = false,
     var activeConn: ActiveConnHandle? = null,
     val reconnectWake: Channel<Unit> = Channel(Channel.CONFLATED),
+    var mdnsActive: Boolean = false,
+    var lastMdnsSeenMs: Long = 0L,
+    var lastMdnsLostMs: Long = 0L,
+    var lastUdpSeenMs: Long = 0L,
+    var lastDiscoverySeenMs: Long = 0L,
 ) {
     fun pushDiscoveredAddr(addr: HostPort) {
         discoveredAddrs.removeAll { it == addr }
         discoveredAddrs.add(0, addr)
         while (discoveredAddrs.size > 5) discoveredAddrs.removeAt(discoveredAddrs.size - 1)
     }
+
+    fun recordDiscovery(source: DiscoverySource, nowMs: Long) {
+        lastDiscoverySeenMs = nowMs
+        when (source) {
+            DiscoverySource.MDNS -> {
+                mdnsActive = true
+                lastMdnsSeenMs = nowMs
+                lastMdnsLostMs = 0L
+            }
+            DiscoverySource.UDP -> {
+                lastUdpSeenMs = nowMs
+            }
+        }
+    }
+
+    fun recordMdnsLost(nowMs: Long) {
+        mdnsActive = false
+        lastMdnsLostMs = nowMs
+    }
+
+    fun isDiscoveryFresh(nowMs: Long, staleTimeoutMs: Long, mdnsLostGraceMs: Long): Boolean {
+        val effectiveGraceMs = min(mdnsLostGraceMs, staleTimeoutMs)
+        if (mdnsActive) return true
+        if (lastUdpSeenMs > 0L && (nowMs - lastUdpSeenMs) < staleTimeoutMs) return true
+        if (lastMdnsLostMs > 0L && effectiveGraceMs > 0L && (nowMs - lastMdnsLostMs) < effectiveGraceMs) {
+            return true
+        }
+        return false
+    }
+
+    fun primaryDiscoverySource(): DiscoverySource =
+        if (mdnsActive || (lastMdnsSeenMs > 0L && lastMdnsSeenMs >= lastUdpSeenMs)) {
+            DiscoverySource.MDNS
+        } else {
+            DiscoverySource.UDP
+        }
 }
 
 class ArmadaManager(
@@ -393,6 +436,19 @@ class ArmadaManager(
             }
         }
 
+        // Periodic stale unpaired discovery sweeper
+        val positiveWindowMs = listOf(config.discoveryStaleTimeoutMs, config.mdnsLostGraceMs)
+            .filter { it > 0L }
+            .minOrNull() ?: 5_000L
+        val sweepIntervalMs = min(5_000L, maxOf(50L, positiveWindowMs / 2L))
+        scope.launch {
+            while (isActive && !stopped.get()) {
+                delay(sweepIntervalMs)
+                if (stopped.get()) break
+                sweepStaleUnpairedPeers()
+            }
+        }
+
         refreshSnapshot()
 
         for (rec in initialPaired) {
@@ -467,7 +523,14 @@ class ArmadaManager(
 
     fun triggerDiscovery() {
         udpEngine?.triggerProbe()
-        mdnsProvider.refresh()
+        if (mdnsProvider !is NoopMdnsProvider) {
+            scope.launch {
+                markMdnsPeersPendingRefresh()
+                mdnsProvider.refresh()
+            }
+        } else {
+            mdnsProvider.refresh()
+        }
     }
 
     suspend fun onNetworkChanged() {
@@ -616,13 +679,22 @@ class ArmadaManager(
 
     suspend fun unpairDevice(deviceId: String) {
         val removed = pairedStore.remove(deviceId)
+        val now = System.currentTimeMillis()
+        var removedFromPeers = false
         val conn = peersMutex.withLock {
             val p = peers[deviceId] ?: return@withLock null
             p.battery = null
             p.pendingPairing = null
             p.keyMismatchBlocked = false
             p.state = ConnectionState.DISCONNECTED
-            p.activeConn
+            val c = p.activeConn
+            p.activeConn = null
+            if (!p.isDiscoveryFresh(now, config.discoveryStaleTimeoutMs, config.mdnsLostGraceMs)) {
+                p.reconnectWake.close()
+                peers.remove(deviceId)
+                removedFromPeers = true
+            }
+            c
         }
         if (conn != null && !conn.closed.get()) {
             runCatching {
@@ -633,6 +705,8 @@ class ArmadaManager(
         }
         if (removed != null) {
             emit(ArmadaEvent.Unpaired(deviceId, "user_removed"))
+            emit(ArmadaEvent.PeerStateChanged(deviceId, ConnectionState.DISCONNECTED))
+        } else if (removedFromPeers) {
             emit(ArmadaEvent.PeerStateChanged(deviceId, ConnectionState.DISCONNECTED))
         }
         refreshSnapshot()
@@ -838,38 +912,151 @@ class ArmadaManager(
         )
     }
 
+    private suspend fun supersedeEndpointLocked(
+        ownerId: String,
+        addr: HostPort,
+    ): List<Pair<String, DiscoverySource>> {
+        val evicted = mutableListOf<Pair<String, DiscoverySource>>()
+        val iter = peers.entries.iterator()
+        while (iter.hasNext()) {
+            val (otherId, other) = iter.next()
+            if (otherId == ownerId) continue
+            val removed = other.discoveredAddrs.removeAll { it == addr }
+            if (!removed) continue
+            val connAlive = other.activeConn?.let { !it.closed.get() } == true
+            if (!pairedStore.isPaired(otherId) &&
+                !connAlive &&
+                other.pendingPairing == null &&
+                other.discoveredAddrs.isEmpty()
+            ) {
+                evicted.add(otherId to other.primaryDiscoverySource())
+                other.reconnectWake.close()
+                iter.remove()
+            }
+        }
+        return evicted
+    }
+
+    private suspend fun sweepStaleUnpairedPeers() {
+        val now = System.currentTimeMillis()
+        val staleTimeoutMs = config.discoveryStaleTimeoutMs
+        val graceMs = min(config.mdnsLostGraceMs, staleTimeoutMs)
+        val evicted = mutableListOf<Pair<String, DiscoverySource>>()
+        peersMutex.withLock {
+            val iter = peers.entries.iterator()
+            while (iter.hasNext()) {
+                val (id, p) = iter.next()
+                val connAlive = p.activeConn?.let { !it.closed.get() } == true
+                if (!pairedStore.isPaired(id) &&
+                    !connAlive &&
+                    p.pendingPairing == null &&
+                    !p.isDiscoveryFresh(now, staleTimeoutMs, graceMs)
+                ) {
+                    evicted.add(id to p.primaryDiscoverySource())
+                    p.reconnectWake.close()
+                    iter.remove()
+                }
+            }
+        }
+        if (evicted.isNotEmpty()) {
+            for ((id, src) in evicted) {
+                emit(ArmadaEvent.DiscoveryLost(id, src))
+            }
+            refreshSnapshot()
+        }
+    }
+
+    private suspend fun markMdnsPeersPendingRefresh() {
+        val now = System.currentTimeMillis()
+        peersMutex.withLock {
+            for (p in peers.values) {
+                if (p.mdnsActive) {
+                    p.recordMdnsLost(now)
+                }
+            }
+        }
+    }
+
     private suspend fun handleDiscoveryEvent(evt: DiscoveryEvent) {
         when (evt) {
             is DiscoveryEvent.Found -> {
                 val dev = evt.device
                 if (dev.deviceId == identity.deviceId) return
                 val isPaired = pairedStore.isPaired(dev.deviceId)
-                var wakeReconnect = false
-                var blocked = false
-                peersMutex.withLock {
+                val now = System.currentTimeMillis()
+                val outcome = peersMutex.withLock {
+                    val conflictConn = peers.entries
+                        .firstOrNull { (otherId, other) ->
+                            otherId != dev.deviceId &&
+                                other.activeConn?.let { !it.closed.get() && it.remoteListenAddr == dev.addr } == true
+                        }
+                        ?.value
+                        ?.activeConn
+                    if (conflictConn != null) {
+                        val probeWindow = min(2500L, maxOf(400L, config.heartbeatIntervalMs * 2))
+                        conflictConn.probeDeadlineMs.compareAndSet(0L, now + probeWindow)
+                        conflictConn.probeTrigger.trySend(Unit)
+                        if (!isPaired) {
+                            return@withLock null
+                        }
+                    }
+
                     val entry = peers.getOrPut(dev.deviceId) {
                         PeerRuntime(dev.deviceId, dev.deviceName, dev.deviceType)
                     }
                     entry.deviceName = dev.deviceName
                     entry.deviceType = dev.deviceType
                     entry.pushDiscoveredAddr(dev.addr)
-                    blocked = entry.keyMismatchBlocked
+                    entry.recordDiscovery(dev.source, now)
+                    val evicted = supersedeEndpointLocked(dev.deviceId, dev.addr)
+                    val blocked = entry.keyMismatchBlocked
+                    var wakeReconnect = false
                     if (isPaired && !blocked && entry.state != ConnectionState.CONNECTED_AUTHENTICATED) {
                         wakeReconnect = true
                         entry.reconnectWake.trySend(Unit)
                     }
-                }
+                    Triple(wakeReconnect, blocked, evicted)
+                } ?: return
+
+                val (wakeReconnect, blocked, evicted) = outcome
                 if (isPaired) {
                     pairedStore.recordAddress(dev.deviceId, dev.addr)
                 }
                 emit(ArmadaEvent.DiscoveryFound(dev.deviceId, dev.deviceName, dev.deviceType, dev.addr, dev.source))
+                for ((evId, evSrc) in evicted) {
+                    emit(ArmadaEvent.DiscoveryLost(evId, evSrc))
+                }
                 refreshSnapshot()
                 if (wakeReconnect && !blocked) {
                     spawnReconnectLoop(dev.deviceId)
                 }
             }
             is DiscoveryEvent.Lost -> {
+                val now = System.currentTimeMillis()
+                var removedFromPeers = false
+                if (evt.source == DiscoverySource.MDNS) {
+                    val isPaired = pairedStore.isPaired(evt.deviceId)
+                    peersMutex.withLock {
+                        val entry = peers[evt.deviceId]
+                        if (entry != null) {
+                            entry.recordMdnsLost(now)
+                            val connAlive = entry.activeConn?.let { !it.closed.get() } == true
+                            if (!isPaired &&
+                                !connAlive &&
+                                entry.pendingPairing == null &&
+                                !entry.isDiscoveryFresh(now, config.discoveryStaleTimeoutMs, config.mdnsLostGraceMs)
+                            ) {
+                                entry.reconnectWake.close()
+                                peers.remove(evt.deviceId)
+                                removedFromPeers = true
+                            }
+                        }
+                    }
+                }
                 emit(ArmadaEvent.DiscoveryLost(evt.deviceId, evt.source))
+                if (removedFromPeers) {
+                    refreshSnapshot()
+                }
             }
         }
     }
@@ -1046,7 +1233,7 @@ class ArmadaManager(
             var keepThisConn = true
             val newState = if (isPaired) ConnectionState.CONNECTED_AUTHENTICATED else ConnectionState.CONNECTED_UNPAIRED
 
-            peersMutex.withLock {
+            val evicted = peersMutex.withLock {
                 val entry = peers.getOrPut(rId) {
                     PeerRuntime(rId, remoteHello.deviceName, remoteHello.deviceType)
                 }
@@ -1055,6 +1242,7 @@ class ArmadaManager(
                 entry.certFingerprint = tlsPeerFp
                 entry.keyMismatchBlocked = false
                 entry.pushDiscoveredAddr(remoteListenAddr)
+                val superseded = supersedeEndpointLocked(rId, remoteListenAddr)
 
                 val existing = entry.activeConn
                 if (existing != null && !existing.closed.get()) {
@@ -1074,9 +1262,17 @@ class ArmadaManager(
                     entry.state = newState
                     entry.activeConn = handle
                 }
+                superseded
+            }
+
+            for ((evId, evSrc) in evicted) {
+                emit(ArmadaEvent.DiscoveryLost(evId, evSrc))
             }
 
             if (!keepThisConn) {
+                if (evicted.isNotEmpty()) {
+                    refreshSnapshot()
+                }
                 ready?.complete(rId)
                 handle.closeNow()
                 return
@@ -1196,16 +1392,25 @@ class ArmadaManager(
             val rId = peerId
             if (rId != null && connHandle != null) {
                 var startReconnect = false
+                val now = System.currentTimeMillis()
+                val stillPaired = pairedStore.isPaired(rId)
                 peersMutex.withLock {
                     val entry = peers[rId]
                     if (entry != null && entry.activeConn?.connId == connId) {
                         entry.activeConn = null
-                        if (pairedStore.isPaired(rId) && !entry.keyMismatchBlocked && !stopped.get()) {
+                        if (stillPaired && !entry.keyMismatchBlocked && !stopped.get()) {
                             entry.state = ConnectionState.RECONNECTING
                             startReconnect = true
                             emit(ArmadaEvent.PeerStateChanged(rId, ConnectionState.RECONNECTING))
                         } else {
                             entry.state = ConnectionState.DISCONNECTED
+                            entry.pendingPairing = null
+                            if (!stillPaired &&
+                                !entry.isDiscoveryFresh(now, config.discoveryStaleTimeoutMs, config.mdnsLostGraceMs)
+                            ) {
+                                entry.reconnectWake.close()
+                                peers.remove(rId)
+                            }
                             emit(ArmadaEvent.PeerStateChanged(rId, ConnectionState.DISCONNECTED))
                         }
                     }
@@ -1296,14 +1501,26 @@ class ArmadaManager(
             }
             is ControlMessage.Unpair -> {
                 pairedStore.remove(peerId)
+                val now = System.currentTimeMillis()
+                var removedFromPeers = false
                 peersMutex.withLock {
-                    peers[peerId]?.apply {
-                        battery = null
-                        pendingPairing = null
-                        state = ConnectionState.DISCONNECTED
+                    val entry = peers[peerId]
+                    if (entry != null) {
+                        entry.battery = null
+                        entry.pendingPairing = null
+                        entry.state = ConnectionState.DISCONNECTED
+                        if (!entry.isDiscoveryFresh(now, config.discoveryStaleTimeoutMs, config.mdnsLostGraceMs)) {
+                            entry.activeConn = null
+                            entry.reconnectWake.close()
+                            peers.remove(peerId)
+                            removedFromPeers = true
+                        }
                     }
                 }
                 emit(ArmadaEvent.Unpaired(peerId, msg.payload.reason))
+                if (removedFromPeers) {
+                    emit(ArmadaEvent.PeerStateChanged(peerId, ConnectionState.DISCONNECTED))
+                }
                 refreshSnapshot()
                 return false
             }

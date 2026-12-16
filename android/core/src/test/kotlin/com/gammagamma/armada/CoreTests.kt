@@ -5,6 +5,11 @@ import com.gammagamma.armada.crypto.DeviceIdentity
 import com.gammagamma.armada.crypto.FileIdentityStore
 import com.gammagamma.armada.crypto.computeSas
 import com.gammagamma.armada.crypto.sha256Hex
+import com.gammagamma.armada.discovery.DiscoveredDevice
+import com.gammagamma.armada.discovery.DiscoveryEvent
+import com.gammagamma.armada.discovery.DiscoverySource
+import com.gammagamma.armada.discovery.MdnsDiscoveryProvider
+import com.gammagamma.armada.discovery.NoopMdnsProvider
 import com.gammagamma.armada.manager.ArmadaConfig
 import com.gammagamma.armada.manager.ArmadaEvent
 import com.gammagamma.armada.manager.ArmadaManager
@@ -93,14 +98,72 @@ class CoreTests {
         maxBackoffMs = 400L,
     )
 
-    private fun createManager(dir: File, name: String, bat: StaticBatteryProvider = StaticBatteryProvider()): ArmadaManager {
+    private class FakeMdnsProvider(
+        private val onRefreshCallback: (FakeMdnsProvider) -> Unit = {},
+    ) : MdnsDiscoveryProvider {
+        @Volatile
+        private var onEvent: ((DiscoveryEvent) -> Unit)? = null
+
+        override fun start(
+            deviceId: String,
+            deviceName: String,
+            deviceType: DeviceType,
+            tcpPort: Int,
+            fpPrefix: String,
+            onEvent: (DiscoveryEvent) -> Unit,
+        ) {
+            this.onEvent = onEvent
+        }
+
+        override fun refresh() {
+            onRefreshCallback(this)
+        }
+
+        override fun stop() {
+            onEvent = null
+        }
+
+        fun emitFound(
+            deviceId: String,
+            deviceName: String,
+            addr: HostPort,
+            deviceType: DeviceType = DeviceType.LINUX,
+            fpPrefix: String = "00000000",
+        ) {
+            onEvent?.invoke(
+                DiscoveryEvent.Found(
+                    DiscoveredDevice(
+                        deviceId = deviceId,
+                        deviceName = deviceName,
+                        deviceType = deviceType,
+                        addr = addr,
+                        fpPrefix = fpPrefix,
+                        source = DiscoverySource.MDNS,
+                    ),
+                ),
+            )
+        }
+
+        fun emitLost(deviceId: String) {
+            onEvent?.invoke(DiscoveryEvent.Lost(deviceId, DiscoverySource.MDNS))
+        }
+    }
+
+    private fun createManager(
+        dir: File,
+        name: String,
+        bat: StaticBatteryProvider = StaticBatteryProvider(),
+        mdnsProvider: MdnsDiscoveryProvider = NoopMdnsProvider,
+        configOverride: (ArmadaConfig) -> ArmadaConfig = { it },
+    ): ArmadaManager {
         val dataDir = File(dir, "data").apply { mkdirs() }
         val dlDir = File(dir, "downloads").apply { mkdirs() }
         return ArmadaManager(
-            config = testConfig(name),
+            config = configOverride(testConfig(name)),
             identityStore = FileIdentityStore(dataDir),
             pairedStore = AtomicFilePairedDeviceStore(dataDir),
             outputSink = DirectoryFileOutputSink(dlDir),
+            mdnsProvider = mdnsProvider,
             batteryProvider = bat,
         )
     }
@@ -1072,5 +1135,201 @@ class CoreTests {
         assertFalse(isValidSmsReplyText("   \n"))
         assertTrue(isValidSmsReplyText("Hi"))
         assertFalse(isValidSmsReplyText("x".repeat(ProtocolConstants.MAX_TEXT_MESSAGE_BYTES + 1)))
+    }
+
+    @Test
+    fun staleUnpairedUdpPeerEvictedAfterTimeout() = runBlocking {
+        val mgrA = createManager(tmp.newFolder("udp_stale_a"), "node-a") {
+            it.copy(
+                enableUdp = true,
+                udpPort = 0,
+                udpBroadcastIntervalMs = 10_000L,
+                discoveryStaleTimeoutMs = 350L,
+                mdnsLostGraceMs = 100L,
+            )
+        }
+        mgrA.start()
+        val infoA = mgrA.localInfo()
+        val udpPortA = infoA.udpPort!!
+
+        val mgrB = createManager(tmp.newFolder("udp_stale_b"), "node-b") {
+            it.copy(
+                enableUdp = true,
+                udpPort = 0,
+                udpBroadcastIntervalMs = 10_000L,
+                udpUnicastTargets = listOf(HostPort("127.0.0.1", udpPortA)),
+            )
+        }
+        val foundJob = launch(start = CoroutineStart.UNDISPATCHED) {
+            waitForEvent<ArmadaEvent.DiscoveryFound>(mgrA) { it.source == DiscoverySource.UDP }
+        }
+        mgrB.start()
+        val infoB = mgrB.localInfo()
+        foundJob.join()
+
+        withTimeout(2000L) {
+            mgrA.snapshot.first { snap -> snap.peers.any { it.deviceId == infoB.deviceId } }
+        }
+
+        val lostJob = launch(start = CoroutineStart.UNDISPATCHED) {
+            waitForEvent<ArmadaEvent.DiscoveryLost>(mgrA) { it.deviceId == infoB.deviceId }
+        }
+        mgrB.shutdown()
+        lostJob.join()
+
+        assertTrue(mgrA.listPeers().none { it.deviceId == infoB.deviceId })
+        mgrA.shutdown()
+    }
+
+    @Test
+    fun mdnsLostGracePreventsFlickerAndEvictsDeadPeer() = runBlocking {
+        val fakeMdns = FakeMdnsProvider()
+        val mgrA = createManager(
+            tmp.newFolder("mdns_grace_a"),
+            "node-a",
+            mdnsProvider = fakeMdns,
+        ) {
+            it.copy(discoveryStaleTimeoutMs = 2_000L, mdnsLostGraceMs = 180L)
+        }
+        mgrA.start()
+
+        val peer1Addr = HostPort("10.0.0.10", 51716)
+        fakeMdns.emitFound("peer-1", "laptop", peer1Addr)
+        withTimeout(2000L) {
+            mgrA.snapshot.first { snap -> snap.peers.any { it.deviceId == "peer-1" } }
+        }
+
+        // Transient mDNS TTL flicker within grace must NOT evict peer-1
+        fakeMdns.emitLost("peer-1")
+        delay(40L)
+        fakeMdns.emitFound("peer-1", "laptop", peer1Addr)
+        delay(230L)
+        assertTrue(mgrA.listPeers().any { it.deviceId == "peer-1" })
+
+        // Permanent Lost evicts after grace expires
+        fakeMdns.emitLost("peer-1")
+        withTimeout(3000L) {
+            mgrA.snapshot.first { snap -> snap.peers.none { it.deviceId == "peer-1" } }
+        }
+
+        // Manual refresh that does not re-announce an mDNS peer evicts it after grace
+        fakeMdns.emitFound("peer-2", "old-laptop", HostPort("10.0.0.11", 51716))
+        withTimeout(2000L) {
+            mgrA.snapshot.first { snap -> snap.peers.any { it.deviceId == "peer-2" } }
+        }
+        mgrA.triggerDiscovery()
+        withTimeout(3000L) {
+            mgrA.snapshot.first { snap -> snap.peers.none { it.deviceId == "peer-2" } }
+        }
+
+        mgrA.shutdown()
+    }
+
+    @Test
+    fun unpairDeadPeerRemovesItFromNearbyDevices() = runBlocking {
+        val fakeMdns = FakeMdnsProvider()
+        val mgrA = createManager(
+            tmp.newFolder("unpair_dead_a"),
+            "node-a",
+            mdnsProvider = fakeMdns,
+        )
+        val mgrB = createManager(tmp.newFolder("unpair_dead_b"), "node-b")
+        mgrA.start()
+        mgrB.start()
+        val infoB = mgrB.localInfo()
+
+        pairManagers(mgrA, mgrB)
+        mgrB.shutdown()
+
+        mgrA.unpairDevice(infoB.deviceId)
+        assertTrue(mgrA.listPeers().isEmpty())
+
+        // Now verify a freshly discovered peer remains in Nearby Devices after unpairing
+        val mgrC = createManager(tmp.newFolder("unpair_live_c"), "node-c")
+        mgrC.start()
+        val infoC = mgrC.localInfo()
+        fakeMdns.emitFound(infoC.deviceId, "node-c", HostPort("127.0.0.1", infoC.tcpPort))
+        withTimeout(2000L) {
+            mgrA.snapshot.first { snap -> snap.peers.any { it.deviceId == infoC.deviceId } }
+        }
+
+        val approveC = launch(start = CoroutineStart.UNDISPATCHED) {
+            waitForEvent<ArmadaEvent.PairingRequested>(mgrC)
+            mgrC.approvePair(mgrA.localInfo().deviceId)
+        }
+        val pairedC = launch(start = CoroutineStart.UNDISPATCHED) {
+            waitForEvent<ArmadaEvent.Paired>(mgrA) { it.deviceId == infoC.deviceId }
+        }
+        mgrA.requestPair(infoC.deviceId)
+        approveC.join()
+        pairedC.join()
+
+        mgrA.unpairDevice(infoC.deviceId)
+        val remaining = mgrA.listPeers()
+        assertEquals(1, remaining.size)
+        assertEquals(infoC.deviceId, remaining[0].deviceId)
+        assertFalse(remaining[0].paired)
+
+        mgrA.shutdown()
+        mgrC.shutdown()
+    }
+
+    @Test
+    fun endpointTakeoverEvictsStaleUnpairedPeerAndProtectsActiveConn() = runBlocking {
+        val fakeMdns = FakeMdnsProvider()
+        val mgrA = createManager(
+            tmp.newFolder("takeover_a"),
+            "node-a",
+            mdnsProvider = fakeMdns,
+        )
+        val mgrB = createManager(tmp.newFolder("takeover_b"), "node-b")
+        mgrA.start()
+        mgrB.start()
+        val infoB = mgrB.localInfo()
+
+        // Same ip:port takeover evicts stale-id immediately
+        fakeMdns.emitFound("stale-id", "laughingman", HostPort("10.0.0.142", 51716))
+        withTimeout(2000L) {
+            mgrA.snapshot.first { snap -> snap.peers.any { it.deviceId == "stale-id" } }
+        }
+
+        val lostStale = launch(start = CoroutineStart.UNDISPATCHED) {
+            waitForEvent<ArmadaEvent.DiscoveryLost>(mgrA) { it.deviceId == "stale-id" }
+        }
+        fakeMdns.emitFound("live-id", "laughingman", HostPort("10.0.0.142", 51716))
+        lostStale.join()
+        withTimeout(2000L) {
+            mgrA.snapshot.first { snap ->
+                snap.peers.none { it.deviceId == "stale-id" } &&
+                    snap.peers.any { it.deviceId == "live-id" }
+            }
+        }
+
+        // Distinct port at same IP must not evict live-id
+        fakeMdns.emitFound("other-port-id", "other-service", HostPort("10.0.0.142", 51717))
+        withTimeout(2000L) {
+            mgrA.snapshot.first { snap -> snap.peers.any { it.deviceId == "other-port-id" } }
+        }
+        assertTrue(mgrA.listPeers().any { it.deviceId == "live-id" })
+
+        // Paired peer with active connection is never evicted and blocks stale unpaired discovery on same endpoint
+        pairManagers(mgrA, mgrB)
+        fakeMdns.emitFound("ghost-id", "ghost", HostPort("127.0.0.1", infoB.tcpPort))
+        delay(150L)
+
+        val peers = mgrA.listPeers()
+        assertTrue(peers.none { it.deviceId == "ghost-id" })
+        val bPeer = peers.first { it.deviceId == infoB.deviceId }
+        assertTrue(bPeer.paired)
+        assertEquals(ConnectionState.CONNECTED_AUTHENTICATED, bPeer.state)
+
+        // Even if ghost-id was paired or another paired peer isn't removed: check unpaired peer takeover doesn't remove paired peer
+        fakeMdns.emitFound("unpaired-overlap", "overlap", HostPort("127.0.0.1", 59999))
+        withTimeout(2000L) {
+            mgrA.snapshot.first { snap -> snap.peers.any { it.deviceId == "unpaired-overlap" } }
+        }
+
+        mgrA.shutdown()
+        mgrB.shutdown()
     }
 }

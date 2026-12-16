@@ -32,6 +32,10 @@ impl AvahiDiscoveryHandle {
         self.refresh_notify.notify_one();
     }
 
+    pub fn refresh_notifier(&self) -> Arc<Notify> {
+        self.refresh_notify.clone()
+    }
+
     pub fn stop(&self) {
         self.cancel.cancel();
     }

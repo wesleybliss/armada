@@ -1,6 +1,7 @@
 [Unit]
 Description=Armada Cross-Device Connectivity Daemon
 ConditionUser=!@system
+ConditionUser=!root
 ConditionGroup=!gdm
 After=dbus.service
 

@@ -851,6 +851,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         base_backoff: Duration::from_millis(args.backoff_ms),
         max_backoff: Duration::from_millis(max_backoff_ms),
         transfer_idle_timeout: Duration::from_secs(20),
+        discovery_stale_timeout: Duration::from_secs(65),
+        mdns_lost_grace: Duration::from_secs(5),
         message_storage: armada_core::MessageStorageMode::Ephemeral,
         markdown_dir,
     };

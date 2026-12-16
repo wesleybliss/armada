@@ -1449,3 +1449,165 @@ async fn sms_protocol_round_trip_and_auth_gate() {
     }
     node_a.shutdown().await;
 }
+
+#[tokio::test]
+async fn stale_unpaired_udp_peer_evicted_after_timeout() {
+    let dir_a = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+
+    let mut cfg_a = test_config("node-a", dir_a.path());
+    cfg_a.enable_udp = true;
+    cfg_a.udp_port = 0;
+    cfg_a.udp_broadcast_interval = Duration::from_secs(10);
+    cfg_a.discovery_stale_timeout = Duration::from_millis(350);
+    cfg_a.mdns_lost_grace = Duration::from_millis(100);
+
+    let node_a = ArmadaNode::start(cfg_a, None).await.unwrap();
+    let mut rx_a = node_a.subscribe();
+    let info_a = node_a.local_info().await;
+    let udp_a = info_a.udp_port.unwrap();
+
+    let mut cfg_b = test_config("node-b", dir_b.path());
+    cfg_b.enable_udp = true;
+    cfg_b.udp_port = 0;
+    cfg_b.udp_broadcast_interval = Duration::from_secs(10);
+    cfg_b.udp_unicast_targets = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), udp_a)];
+
+    let node_b = ArmadaNode::start(cfg_b, None).await.unwrap();
+    let info_b = node_b.local_info().await;
+
+    wait_for_event(&mut rx_a, Duration::from_secs(5), |e| {
+        matches!(e, ArmadaEvent::DiscoveryFound { device_id, .. } if device_id == &info_b.device_id)
+    })
+    .await;
+    assert!(node_a
+        .list_peers()
+        .await
+        .iter()
+        .any(|p| p.device_id == info_b.device_id));
+
+    node_b.shutdown().await;
+    drop(node_b);
+
+    wait_for_event(&mut rx_a, Duration::from_secs(3), |e| {
+        matches!(e, ArmadaEvent::DiscoveryLost { device_id, .. } if device_id == &info_b.device_id)
+    })
+    .await;
+    assert!(node_a
+        .list_peers()
+        .await
+        .iter()
+        .all(|p| p.device_id != info_b.device_id));
+
+    node_a.shutdown().await;
+}
+
+#[tokio::test]
+async fn unpair_dead_peer_removes_it_from_peers() {
+    let dir_a = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+
+    let node_a = ArmadaNode::start(test_config("node-a", dir_a.path()), None)
+        .await
+        .unwrap();
+    let node_b = ArmadaNode::start(test_config("node-b", dir_b.path()), None)
+        .await
+        .unwrap();
+
+    let mut rx_a = node_a.subscribe();
+    let mut rx_b = node_b.subscribe();
+    let info_a = node_a.local_info().await;
+    let info_b = node_b.local_info().await;
+
+    node_a
+        .request_pair_by_address(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            info_b.tcp_port,
+        ))
+        .await
+        .unwrap();
+    wait_for_event(&mut rx_b, Duration::from_secs(5), |e| {
+        matches!(e, ArmadaEvent::PairingRequested { .. })
+    })
+    .await;
+    node_b.approve_pair(&info_a.device_id).await.unwrap();
+    wait_for_event(&mut rx_a, Duration::from_secs(5), |e| {
+        matches!(e, ArmadaEvent::Paired { .. })
+    })
+    .await;
+
+    node_b.shutdown().await;
+    drop(node_b);
+
+    node_a.unpair_device(&info_b.device_id).await.unwrap();
+    assert!(node_a.list_peers().await.is_empty());
+
+    node_a.shutdown().await;
+}
+
+#[tokio::test]
+async fn endpoint_takeover_evicts_stale_unpaired_peer_on_same_port() {
+    let dir_a = TempDir::new().unwrap();
+    let dir_b1 = TempDir::new().unwrap();
+    let dir_b2 = TempDir::new().unwrap();
+
+    let mut cfg_a = test_config("node-a", dir_a.path());
+    cfg_a.enable_udp = true;
+    cfg_a.udp_port = 0;
+    cfg_a.udp_broadcast_interval = Duration::from_secs(10);
+    cfg_a.discovery_stale_timeout = Duration::from_secs(60);
+
+    let node_a = ArmadaNode::start(cfg_a, None).await.unwrap();
+    let mut rx_a = node_a.subscribe();
+    let info_a = node_a.local_info().await;
+    let udp_a = info_a.udp_port.unwrap();
+
+    let mut cfg_b1 = test_config("laughingman", dir_b1.path());
+    cfg_b1.enable_udp = true;
+    cfg_b1.udp_port = 0;
+    cfg_b1.udp_broadcast_interval = Duration::from_secs(10);
+    cfg_b1.udp_unicast_targets = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), udp_a)];
+
+    let node_b1 = ArmadaNode::start(cfg_b1, None).await.unwrap();
+    let info_b1 = node_b1.local_info().await;
+
+    wait_for_event(&mut rx_a, Duration::from_secs(5), |e| {
+        matches!(e, ArmadaEvent::DiscoveryFound { device_id, .. } if device_id == &info_b1.device_id)
+    })
+    .await;
+    assert_eq!(node_a.list_peers().await.len(), 1);
+
+    node_b1.shutdown().await;
+    drop(node_b1);
+
+    let mut node_b2 = None;
+    for _ in 0..50 {
+        let mut cfg_b2 = test_config("laughingman", dir_b2.path());
+        cfg_b2.tcp_port = info_b1.tcp_port;
+        cfg_b2.enable_udp = true;
+        cfg_b2.udp_port = 0;
+        cfg_b2.udp_broadcast_interval = Duration::from_secs(10);
+        cfg_b2.udp_unicast_targets = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), udp_a)];
+        match ArmadaNode::start(cfg_b2, None).await {
+            Ok(n) => {
+                node_b2 = Some(n);
+                break;
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    }
+    let node_b2 = node_b2.expect("node_b2 failed to bind same TCP port");
+    let info_b2 = node_b2.local_info().await;
+    assert_ne!(info_b1.device_id, info_b2.device_id);
+
+    wait_for_event(&mut rx_a, Duration::from_secs(5), |e| {
+        matches!(e, ArmadaEvent::DiscoveryLost { device_id, .. } if device_id == &info_b1.device_id)
+    })
+    .await;
+    let peers = node_a.list_peers().await;
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].device_id, info_b2.device_id);
+
+    node_a.shutdown().await;
+    node_b2.shutdown().await;
+}

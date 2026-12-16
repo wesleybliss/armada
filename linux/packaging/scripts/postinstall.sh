@@ -12,6 +12,13 @@ if command -v systemctl >/dev/null 2>&1; then
     if [ -d /run/systemd/system ]; then
         for uid in $(systemctl list-units 'user@*' --state=running --no-legend --plain 2>/dev/null \
             | sed -n -r 's/^user@([0-9]+)\.service.*/\1/p'); do
+            if [ "$uid" -lt 1000 ] || [ "$uid" -gt 60000 ]; then
+                SYSTEMD_BUS_TIMEOUT=15s systemctl --user -M "${uid}@" daemon-reload >/dev/null 2>&1 || true
+                SYSTEMD_BUS_TIMEOUT=15s systemctl --user -M "${uid}@" stop armada-daemon.service >/dev/null 2>&1 || true
+            fi
+        done
+        for uid in $(systemctl list-units 'user@*' --state=running --no-legend --plain 2>/dev/null \
+            | sed -n -r 's/^user@([0-9]+)\.service.*/\1/p'); do
             [ "$uid" -ge 1000 ] && [ "$uid" -le 60000 ] || continue
             SYSTEMD_BUS_TIMEOUT=15s systemctl --user -M "${uid}@" daemon-reload >/dev/null 2>&1 || true
             if SYSTEMD_BUS_TIMEOUT=15s systemctl --user -M "${uid}@" is-active --quiet armada-daemon.service 2>/dev/null; then

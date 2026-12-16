@@ -287,7 +287,7 @@ export class DeviceMenu extends PopupMenu.PopupMenuSection {
     }
 
     _buildListActions() {
-        this._messagingItem = new PopupMenu.PopupMenuItem('Messaging');
+        this._messagingItem = new PopupMenu.PopupMenuItem('RCS Messages');
         this._unreadBadge = new St.Label({
             style_class: 'armada-unread-badge',
             y_align: Clutter.ActorAlign.CENTER,
@@ -337,7 +337,7 @@ export class DeviceMenu extends PopupMenu.PopupMenuSection {
 
         this._smsBtn = this._makeIconButton(
             new St.Icon({ gicon: getSmsIcon(this._extensionPath) }),
-            'Messaging',
+            'RCS Messages',
             () => {
                 this._getTopMenu()?.close();
                 this._daemon.openSmsChat(this._device.device_id, '', getActivationToken());

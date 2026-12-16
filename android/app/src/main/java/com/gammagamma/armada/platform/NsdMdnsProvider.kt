@@ -107,6 +107,7 @@ class NsdMdnsProvider(private val context: Context) : MdnsDiscoveryProvider {
             runCatching { nsdManager.stopServiceDiscovery(listener) }
         }
         discListener = null
+        knownServiceIds.clear()
         if (Build.VERSION.SDK_INT >= 34) {
             activeCallbacks.values.forEach { cb ->
                 @Suppress("NewApi")

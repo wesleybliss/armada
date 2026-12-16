@@ -77,6 +77,8 @@ pub struct ArmadaConfig {
     pub base_backoff: Duration,
     pub max_backoff: Duration,
     pub transfer_idle_timeout: Duration,
+    pub discovery_stale_timeout: Duration,
+    pub mdns_lost_grace: Duration,
     pub message_storage: MessageStorageMode,
     pub markdown_dir: PathBuf,
 }
@@ -100,6 +102,8 @@ impl ArmadaConfig {
             base_backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(30),
             transfer_idle_timeout: Duration::from_secs(20),
+            discovery_stale_timeout: Duration::from_secs(65),
+            mdns_lost_grace: Duration::from_secs(5),
             message_storage: MessageStorageMode::Ephemeral,
             markdown_dir,
         }
@@ -270,6 +274,11 @@ struct PeerRuntime {
     key_mismatch_blocked: bool,
     active_conn: Option<ActiveConnHandle>,
     reconnect_notify: Arc<Notify>,
+    mdns_active: bool,
+    last_mdns_seen_ms: i64,
+    last_mdns_lost_ms: i64,
+    last_udp_seen_ms: i64,
+    last_discovery_seen_ms: i64,
 }
 
 impl PeerRuntime {
@@ -286,6 +295,11 @@ impl PeerRuntime {
             key_mismatch_blocked: false,
             active_conn: None,
             reconnect_notify: Arc::new(Notify::new()),
+            mdns_active: false,
+            last_mdns_seen_ms: 0,
+            last_mdns_lost_ms: 0,
+            last_udp_seen_ms: 0,
+            last_discovery_seen_ms: 0,
         }
     }
 
@@ -293,6 +307,50 @@ impl PeerRuntime {
         self.discovered_addrs.retain(|a| *a != addr);
         self.discovered_addrs.insert(0, addr);
         self.discovered_addrs.truncate(5);
+    }
+
+    fn record_discovery(&mut self, source: DiscoverySource, now: i64) {
+        self.last_discovery_seen_ms = now;
+        match source {
+            DiscoverySource::Mdns => {
+                self.mdns_active = true;
+                self.last_mdns_seen_ms = now;
+                self.last_mdns_lost_ms = 0;
+            }
+            DiscoverySource::Udp => {
+                self.last_udp_seen_ms = now;
+            }
+        }
+    }
+
+    fn record_mdns_lost(&mut self, now: i64) {
+        self.mdns_active = false;
+        self.last_mdns_lost_ms = now;
+    }
+
+    fn is_discovery_fresh(&self, now: i64, stale_timeout_ms: i64, mdns_lost_grace_ms: i64) -> bool {
+        let effective_grace_ms = mdns_lost_grace_ms.min(stale_timeout_ms);
+        if self.mdns_active {
+            return true;
+        }
+        if self.last_udp_seen_ms > 0 && now.saturating_sub(self.last_udp_seen_ms) < stale_timeout_ms {
+            return true;
+        }
+        if self.last_mdns_lost_ms > 0
+            && effective_grace_ms > 0
+            && now.saturating_sub(self.last_mdns_lost_ms) < effective_grace_ms
+        {
+            return true;
+        }
+        false
+    }
+
+    fn primary_discovery_source(&self) -> DiscoverySource {
+        if self.mdns_active || (self.last_mdns_seen_ms > 0 && self.last_mdns_seen_ms >= self.last_udp_seen_ms) {
+            DiscoverySource::Mdns
+        } else {
+            DiscoverySource::Udp
+        }
     }
 }
 
@@ -456,6 +514,31 @@ impl ArmadaNode {
             });
         }
 
+        // Periodic stale unpaired discovery sweeper
+        {
+            let inner = inner.clone();
+            let positive_window = [config.discovery_stale_timeout, config.mdns_lost_grace]
+                .into_iter()
+                .filter(|d| !d.is_zero())
+                .min()
+                .unwrap_or_else(|| Duration::from_secs(5));
+            let sweep_interval = (positive_window / 2)
+                .clamp(Duration::from_millis(50), Duration::from_secs(5));
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(sweep_interval);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                ticker.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = inner.cancel.cancelled() => break,
+                        _ = ticker.tick() => {
+                            inner.sweep_stale_unpaired_peers().await;
+                        }
+                    }
+                }
+            });
+        }
+
         // Battery change broadcaster
         {
             let inner = inner.clone();
@@ -604,7 +687,12 @@ impl ArmadaNode {
             udp.trigger_probe();
         }
         if let Some(avahi) = &self.avahi_handle {
-            avahi.trigger_refresh();
+            let inner = self.inner.clone();
+            let refresh_notify = avahi.refresh_notifier();
+            tokio::spawn(async move {
+                inner.mark_mdns_peers_pending_refresh().await;
+                refresh_notify.notify_one();
+            });
         }
     }
 
@@ -826,6 +914,87 @@ impl NodeInner {
         out
     }
 
+    fn supersede_endpoint_locked(
+        &self,
+        peers: &mut HashMap<String, PeerRuntime>,
+        owner_id: &str,
+        addr: SocketAddr,
+    ) -> Vec<(String, DiscoverySource)> {
+        let mut candidates = Vec::new();
+        for (other_id, other) in peers.iter_mut() {
+            if other_id == owner_id {
+                continue;
+            }
+            let before = other.discovered_addrs.len();
+            other.discovered_addrs.retain(|a| *a != addr);
+            if other.discovered_addrs.len() == before {
+                continue;
+            }
+            let conn_alive = other
+                .active_conn
+                .as_ref()
+                .is_some_and(|c| !c.cancel.is_cancelled());
+            if !self.store.is_paired(other_id)
+                && !conn_alive
+                && other.pending_pairing.is_none()
+                && other.discovered_addrs.is_empty()
+            {
+                candidates.push((other_id.clone(), other.primary_discovery_source()));
+            }
+        }
+        let mut evicted = Vec::with_capacity(candidates.len());
+        for (id, src) in candidates {
+            peers.remove(&id);
+            evicted.push((id, src));
+        }
+        evicted
+    }
+
+    async fn sweep_stale_unpaired_peers(&self) {
+        let now = now_ms();
+        let (stale_timeout_ms, grace_ms) = {
+            let cfg = self.config.read().await;
+            (
+                cfg.discovery_stale_timeout.as_millis() as i64,
+                cfg.mdns_lost_grace.as_millis() as i64,
+            )
+        };
+        let evicted = {
+            let mut peers = self.peers.write().await;
+            let mut to_remove = Vec::new();
+            for (id, p) in peers.iter() {
+                let conn_alive = p
+                    .active_conn
+                    .as_ref()
+                    .is_some_and(|c| !c.cancel.is_cancelled());
+                if !self.store.is_paired(id)
+                    && !conn_alive
+                    && p.pending_pairing.is_none()
+                    && !p.is_discovery_fresh(now, stale_timeout_ms, grace_ms)
+                {
+                    to_remove.push((id.clone(), p.primary_discovery_source()));
+                }
+            }
+            for (id, _) in &to_remove {
+                peers.remove(id);
+            }
+            to_remove
+        };
+        for (device_id, source) in evicted {
+            self.emit(ArmadaEvent::DiscoveryLost { device_id, source });
+        }
+    }
+
+    async fn mark_mdns_peers_pending_refresh(&self) {
+        let now = now_ms();
+        let mut peers = self.peers.write().await;
+        for p in peers.values_mut() {
+            if p.mdns_active {
+                p.record_mdns_lost(now);
+            }
+        }
+    }
+
     async fn handle_discovery_event(self: &Arc<Self>, evt: DiscoveryEvent) {
         match evt {
             DiscoveryEvent::Found(dev) => {
@@ -833,10 +1002,35 @@ impl NodeInner {
                     return;
                 }
                 let is_paired = self.store.is_paired(&dev.device_id);
+                let now = now_ms();
+                let hb_ms = self.config.read().await.heartbeat_interval.as_millis() as i64;
                 let mut should_wake_reconnect = false;
                 let blocked;
+                let evicted;
                 {
                     let mut peers = self.peers.write().await;
+                    let conflict_conn = peers
+                        .iter()
+                        .filter(|(other_id, _)| *other_id != &dev.device_id)
+                        .find_map(|(_, other)| {
+                            other.active_conn.as_ref().filter(|c| {
+                                !c.cancel.is_cancelled() && c.remote_listen_addr == dev.addr
+                            })
+                        });
+                    if let Some(conn) = conflict_conn {
+                        let probe_window = (hb_ms * 2).min(2500).max(400);
+                        let _ = conn.probe_deadline_ms.compare_exchange(
+                            0,
+                            now + probe_window,
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                        );
+                        conn.probe_notify.notify_one();
+                        if !is_paired {
+                            return;
+                        }
+                    }
+
                     let entry = peers.entry(dev.device_id.clone()).or_insert_with(|| {
                         PeerRuntime::new(
                             dev.device_id.clone(),
@@ -847,11 +1041,13 @@ impl NodeInner {
                     entry.device_name = dev.device_name.clone();
                     entry.device_type = dev.device_type;
                     entry.push_discovered_addr(dev.addr);
+                    entry.record_discovery(dev.source, now);
                     blocked = entry.key_mismatch_blocked;
                     if is_paired && !blocked && entry.state != ConnectionState::ConnectedAuthenticated {
                         should_wake_reconnect = true;
                         entry.reconnect_notify.notify_one();
                     }
+                    evicted = self.supersede_endpoint_locked(&mut peers, &dev.device_id, dev.addr);
                 }
                 if is_paired {
                     let _ = self.store.record_address(&dev.device_id, dev.addr);
@@ -863,11 +1059,44 @@ impl NodeInner {
                     addr: dev.addr,
                     source: dev.source,
                 });
+                for (device_id, source) in evicted {
+                    self.emit(ArmadaEvent::DiscoveryLost { device_id, source });
+                }
                 if should_wake_reconnect && !blocked {
                     self.spawn_reconnect_loop(dev.device_id);
                 }
             }
             DiscoveryEvent::Lost { device_id, source } => {
+                if source == DiscoverySource::Mdns {
+                    let now = now_ms();
+                    let (stale_timeout_ms, grace_ms) = {
+                        let cfg = self.config.read().await;
+                        (
+                            cfg.discovery_stale_timeout.as_millis() as i64,
+                            cfg.mdns_lost_grace.as_millis() as i64,
+                        )
+                    };
+                    let is_paired = self.store.is_paired(&device_id);
+                    let mut peers = self.peers.write().await;
+                    let mut remove = false;
+                    if let Some(entry) = peers.get_mut(&device_id) {
+                        entry.record_mdns_lost(now);
+                        let conn_alive = entry
+                            .active_conn
+                            .as_ref()
+                            .is_some_and(|c| !c.cancel.is_cancelled());
+                        if !is_paired
+                            && !conn_alive
+                            && entry.pending_pairing.is_none()
+                            && !entry.is_discovery_fresh(now, stale_timeout_ms, grace_ms)
+                        {
+                            remove = true;
+                        }
+                    }
+                    if remove {
+                        peers.remove(&device_id);
+                    }
+                }
                 self.emit(ArmadaEvent::DiscoveryLost { device_id, source });
             }
         }
@@ -1169,51 +1398,62 @@ impl NodeInner {
             ConnectionState::ConnectedUnpaired
         };
 
-        {
+        let evicted = {
             let mut peers = self.peers.write().await;
-            let entry = peers.entry(peer_id.clone()).or_insert_with(|| {
-                PeerRuntime::new(
-                    peer_id.clone(),
-                    remote_hello.device_name.clone(),
-                    remote_hello.device_type,
-                )
-            });
-            entry.device_name = remote_hello.device_name.clone();
-            entry.device_type = remote_hello.device_type;
-            entry.cert_fingerprint = Some(tls_peer_fp.clone());
-            entry.key_mismatch_blocked = false;
-            entry.push_discovered_addr(remote_listen_addr);
+            let superseded = {
+                let entry = peers.entry(peer_id.clone()).or_insert_with(|| {
+                    PeerRuntime::new(
+                        peer_id.clone(),
+                        remote_hello.device_name.clone(),
+                        remote_hello.device_type,
+                    )
+                });
+                entry.device_name = remote_hello.device_name.clone();
+                entry.device_type = remote_hello.device_type;
+                entry.cert_fingerprint = Some(tls_peer_fp.clone());
+                entry.key_mismatch_blocked = false;
+                entry.push_discovered_addr(remote_listen_addr);
 
-            if let Some(existing) = &entry.active_conn {
-                if !existing.cancel.is_cancelled() {
-                    if existing.is_outbound != is_outbound {
-                        // Smaller device_id keeps outbound; larger device_id keeps inbound.
-                        let prefer_outbound = self.identity.device_id < peer_id;
-                        if is_outbound != prefer_outbound {
-                            keep_this_conn = false;
+                if let Some(existing) = &entry.active_conn {
+                    if !existing.cancel.is_cancelled() {
+                        if existing.is_outbound != is_outbound {
+                            // Smaller device_id keeps outbound; larger device_id keeps inbound.
+                            let prefer_outbound = self.identity.device_id < peer_id;
+                            if is_outbound != prefer_outbound {
+                                keep_this_conn = false;
+                            } else {
+                                existing.cancel.cancel();
+                            }
                         } else {
+                            // Same direction (reconnect race): replace older with newer.
                             existing.cancel.cancel();
                         }
-                    } else {
-                        // Same direction (reconnect race): replace older with newer.
-                        existing.cancel.cancel();
                     }
                 }
-            }
 
-            if keep_this_conn {
-                entry.state = new_state;
-                entry.active_conn = Some(ActiveConnHandle {
-                    conn_id,
-                    is_outbound,
-                    remote_listen_addr,
-                    tls_peer_fp: tls_peer_fp.clone(),
-                    outbound_tx: outbound_tx.clone(),
-                    cancel: conn_cancel.clone(),
-                    probe_deadline_ms: probe_deadline_ms.clone(),
-                    probe_notify: probe_notify.clone(),
-                });
-            }
+                if keep_this_conn {
+                    entry.state = new_state;
+                    entry.active_conn = Some(ActiveConnHandle {
+                        conn_id,
+                        is_outbound,
+                        remote_listen_addr,
+                        tls_peer_fp: tls_peer_fp.clone(),
+                        outbound_tx: outbound_tx.clone(),
+                        cancel: conn_cancel.clone(),
+                        probe_deadline_ms: probe_deadline_ms.clone(),
+                        probe_notify: probe_notify.clone(),
+                    });
+                }
+                self.supersede_endpoint_locked(&mut peers, &peer_id, remote_listen_addr)
+            };
+            superseded
+        };
+
+        for (ev_id, ev_src) in evicted {
+            self.emit(ArmadaEvent::DiscoveryLost {
+                device_id: ev_id,
+                source: ev_src,
+            });
         }
 
         if !keep_this_conn {
@@ -1359,12 +1599,22 @@ impl NodeInner {
 
         // Cleanup runtime slot if still ours
         let mut start_reconnect = false;
+        let now = now_ms();
+        let (stale_timeout_ms, grace_ms) = {
+            let cfg = self.config.read().await;
+            (
+                cfg.discovery_stale_timeout.as_millis() as i64,
+                cfg.mdns_lost_grace.as_millis() as i64,
+            )
+        };
+        let still_paired = self.store.is_paired(&peer_id);
         {
             let mut peers = self.peers.write().await;
+            let mut remove = false;
             if let Some(entry) = peers.get_mut(&peer_id) {
                 if entry.active_conn.as_ref().map(|c| c.conn_id) == Some(conn_id) {
                     entry.active_conn = None;
-                    if self.store.is_paired(&peer_id) && !entry.key_mismatch_blocked && !self.cancel.is_cancelled() {
+                    if still_paired && !entry.key_mismatch_blocked && !self.cancel.is_cancelled() {
                         entry.state = ConnectionState::Reconnecting;
                         start_reconnect = true;
                         self.emit(ArmadaEvent::PeerStateChanged {
@@ -1373,12 +1623,19 @@ impl NodeInner {
                         });
                     } else {
                         entry.state = ConnectionState::Disconnected;
+                        entry.pending_pairing = None;
+                        if !still_paired && !entry.is_discovery_fresh(now, stale_timeout_ms, grace_ms) {
+                            remove = true;
+                        }
                         self.emit(ArmadaEvent::PeerStateChanged {
                             device_id: peer_id.clone(),
                             state: ConnectionState::Disconnected,
                         });
                     }
                 }
+            }
+            if remove {
+                peers.remove(&peer_id);
             }
         }
 
@@ -1513,15 +1770,42 @@ impl NodeInner {
             }
             ControlMessage::Unpair(u) => {
                 let _ = self.store.remove(peer_id);
-                if let Some(entry) = self.peers.write().await.get_mut(peer_id) {
-                    entry.battery = None;
-                    entry.pending_pairing = None;
-                    entry.state = ConnectionState::Disconnected;
+                let now = now_ms();
+                let (stale_timeout_ms, grace_ms) = {
+                    let cfg = self.config.read().await;
+                    (
+                        cfg.discovery_stale_timeout.as_millis() as i64,
+                        cfg.mdns_lost_grace.as_millis() as i64,
+                    )
+                };
+                let mut removed_from_peers = false;
+                {
+                    let mut peers = self.peers.write().await;
+                    if let Some(entry) = peers.get_mut(peer_id) {
+                        entry.battery = None;
+                        entry.pending_pairing = None;
+                        entry.state = ConnectionState::Disconnected;
+                    }
+                    if peers
+                        .get(peer_id)
+                        .is_some_and(|e| !e.is_discovery_fresh(now, stale_timeout_ms, grace_ms))
+                    {
+                        if let Some(mut entry) = peers.remove(peer_id) {
+                            entry.active_conn = None;
+                        }
+                        removed_from_peers = true;
+                    }
                 }
                 self.emit(ArmadaEvent::Unpaired {
                     device_id: peer_id.to_string(),
                     reason: u.reason,
                 });
+                if removed_from_peers {
+                    self.emit(ArmadaEvent::PeerStateChanged {
+                        device_id: peer_id.to_string(),
+                        state: ConnectionState::Disconnected,
+                    });
+                }
                 return false;
             }
             ControlMessage::BatteryStatus(b) => {
@@ -2160,19 +2444,36 @@ impl NodeInner {
 
     async fn unpair_device(&self, device_id: &str) -> Result<()> {
         let removed = self.store.remove(device_id)?;
+        let now = now_ms();
+        let (stale_timeout_ms, grace_ms) = {
+            let cfg = self.config.read().await;
+            (
+                cfg.discovery_stale_timeout.as_millis() as i64,
+                cfg.mdns_lost_grace.as_millis() as i64,
+            )
+        };
+        let mut removed_from_peers = false;
         let tx_and_cancel = {
             let mut peers = self.peers.write().await;
-            if let Some(p) = peers.get_mut(device_id) {
+            let tx_cancel = if let Some(p) = peers.get_mut(device_id) {
                 p.battery = None;
                 p.pending_pairing = None;
                 p.key_mismatch_blocked = false;
                 p.state = ConnectionState::Disconnected;
                 p.active_conn
-                    .as_ref()
-                    .map(|c| (c.outbound_tx.clone(), c.cancel.clone()))
+                    .take()
+                    .map(|c| (c.outbound_tx, c.cancel))
             } else {
                 None
+            };
+            if peers
+                .get(device_id)
+                .is_some_and(|p| !p.is_discovery_fresh(now, stale_timeout_ms, grace_ms))
+            {
+                peers.remove(device_id);
+                removed_from_peers = true;
             }
+            tx_cancel
         };
 
         if let Some((tx, cancel)) = tx_and_cancel {
@@ -2190,6 +2491,11 @@ impl NodeInner {
                 device_id: device_id.to_string(),
                 reason: Some("user_removed".into()),
             });
+            self.emit(ArmadaEvent::PeerStateChanged {
+                device_id: device_id.to_string(),
+                state: ConnectionState::Disconnected,
+            });
+        } else if removed_from_peers {
             self.emit(ArmadaEvent::PeerStateChanged {
                 device_id: device_id.to_string(),
                 state: ConnectionState::Disconnected,
@@ -2494,5 +2800,160 @@ fn open_message_store(
             markdown_dir,
             PERSISTENT_MAX_MESSAGES,
         )?)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::IpAddr;
+    use super::*;
+    use crate::discovery::DiscoveredDevice;
+    use tempfile::TempDir;
+
+    fn unit_test_config(name: &str, dir: &std::path::Path) -> ArmadaConfig {
+        let mut cfg = ArmadaConfig::with_dirs(name, dir.join("data"), dir.join("downloads"));
+        cfg.tcp_port = 0;
+        cfg.udp_port = 0;
+        cfg.enable_udp = false;
+        cfg.enable_mdns = false;
+        cfg.enable_netlink = false;
+        cfg.heartbeat_interval = Duration::from_millis(250);
+        cfg.discovery_stale_timeout = Duration::from_secs(2);
+        cfg.mdns_lost_grace = Duration::from_millis(160);
+        cfg
+    }
+
+    #[tokio::test]
+    async fn mdns_lost_grace_prevents_flicker_and_refresh_sweeps_dead_peer() {
+        let dir = TempDir::new().unwrap();
+        let node = ArmadaNode::start(unit_test_config("node-a", dir.path()), None)
+            .await
+            .unwrap();
+        let mut rx = node.subscribe();
+        let peer1_addr: SocketAddr = "10.0.0.10:51716".parse().unwrap();
+
+        node.inner
+            .handle_discovery_event(DiscoveryEvent::Found(DiscoveredDevice {
+                device_id: "peer-1".into(),
+                device_name: "laptop".into(),
+                device_type: DeviceType::Linux,
+                addr: peer1_addr,
+                fp_prefix: "00000000".into(),
+                source: DiscoverySource::Mdns,
+            }))
+            .await;
+        assert_eq!(node.list_peers().await.len(), 1);
+
+        // Transient Lost -> Found within grace must NOT evict peer-1
+        node.inner
+            .handle_discovery_event(DiscoveryEvent::Lost {
+                device_id: "peer-1".into(),
+                source: DiscoverySource::Mdns,
+            })
+            .await;
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        node.inner
+            .handle_discovery_event(DiscoveryEvent::Found(DiscoveredDevice {
+                device_id: "peer-1".into(),
+                device_name: "laptop".into(),
+                device_type: DeviceType::Linux,
+                addr: peer1_addr,
+                fp_prefix: "00000000".into(),
+                source: DiscoverySource::Mdns,
+            }))
+            .await;
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        assert!(node.list_peers().await.iter().any(|p| p.device_id == "peer-1"));
+
+        // Permanent Lost is swept after grace expires
+        node.inner
+            .handle_discovery_event(DiscoveryEvent::Lost {
+                device_id: "peer-1".into(),
+                source: DiscoverySource::Mdns,
+            })
+            .await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if node.list_peers().await.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("peer-1 was not evicted after Lost grace expired");
+
+        // mark_mdns_peers_pending_refresh sweeps un-renewed mDNS peers after grace
+        node.inner
+            .handle_discovery_event(DiscoveryEvent::Found(DiscoveredDevice {
+                device_id: "peer-2".into(),
+                device_name: "old-laptop".into(),
+                device_type: DeviceType::Linux,
+                addr: "10.0.0.11:51716".parse().unwrap(),
+                fp_prefix: "00000000".into(),
+                source: DiscoverySource::Mdns,
+            }))
+            .await;
+        assert_eq!(node.list_peers().await.len(), 1);
+        node.inner.mark_mdns_peers_pending_refresh().await;
+
+        let lost_evt = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(evt) = rx.recv().await {
+                    if matches!(&evt, ArmadaEvent::DiscoveryLost { device_id, .. } if device_id == "peer-2") {
+                        return evt;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for sweeper DiscoveryLost for peer-2");
+        assert!(matches!(
+            lost_evt,
+            ArmadaEvent::DiscoveryLost {
+                source: DiscoverySource::Mdns,
+                ..
+            }
+        ));
+        assert!(node.list_peers().await.is_empty());
+
+        node.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stale_unpaired_discovery_ignored_when_active_conn_owns_endpoint() {
+        let dir_a = TempDir::new().unwrap();
+        let dir_b = TempDir::new().unwrap();
+        let node_a = ArmadaNode::start(unit_test_config("node-a", dir_a.path()), None)
+            .await
+            .unwrap();
+        let node_b = ArmadaNode::start(unit_test_config("node-b", dir_b.path()), None)
+            .await
+            .unwrap();
+        let info_b = node_b.local_info().await;
+        let b_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), info_b.tcp_port);
+
+        let connected_id = node_a.connect_by_address(b_addr).await.unwrap();
+        assert_eq!(connected_id, info_b.device_id);
+
+        node_a
+            .inner
+            .handle_discovery_event(DiscoveryEvent::Found(DiscoveredDevice {
+                device_id: "ghost-id".into(),
+                device_name: "ghost".into(),
+                device_type: DeviceType::Linux,
+                addr: b_addr,
+                fp_prefix: "00000000".into(),
+                source: DiscoverySource::Mdns,
+            }))
+            .await;
+
+        let peers = node_a.list_peers().await;
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].device_id, info_b.device_id);
+        assert_eq!(peers[0].state, ConnectionState::ConnectedUnpaired);
+
+        node_a.shutdown().await;
+        node_b.shutdown().await;
     }
 }
