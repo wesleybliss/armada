@@ -1,10 +1,11 @@
 #!/bin/bash
 
 # Note: the cut delimiter is actually a tab here
-device=$(adb devices | grep -v "offline" | grep -iE '_tcp|100\.' | cut -d '	' -f1)
+query="${1:-_tcp|100\.}"
+device=$(adb devices -l | grep -v "offline" | grep -iE "$query" | cut -d ' ' -f1)
 
 if [[ -z "$device" ]]; then
-    echo "No wireless device connected"
+    echo "No wireless device connected (query: $query)"
     echo "Result: $device"
     echo ""
     echo "Run connect-adb galaxian (or connect-adb <device>) to connect first"

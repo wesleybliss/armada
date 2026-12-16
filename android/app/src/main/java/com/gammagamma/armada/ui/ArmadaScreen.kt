@@ -5,11 +5,14 @@ import android.content.ClipboardManager
 import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -86,6 +89,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.gammagamma.armada.SharedLink
 import com.gammagamma.armada.data.DownloadLocation
@@ -108,6 +112,21 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.max
+
+internal val HOME_HORIZONTAL_PADDING = 16.dp
+internal val PAIRED_GRID_SPACING = 12.dp
+internal val PAIRED_GRID_MIN_CARD_WIDTH = 340.dp
+
+internal fun pairedDeviceGridColumns(
+    availableWidth: Dp,
+    horizontalPadding: Dp = HOME_HORIZONTAL_PADDING,
+    spacing: Dp = PAIRED_GRID_SPACING,
+    minCardWidth: Dp = PAIRED_GRID_MIN_CARD_WIDTH,
+): Int {
+    val contentWidth = availableWidth - horizontalPadding * 2
+    if (minCardWidth <= 0.dp || contentWidth <= minCardWidth) return 1
+    return ((contentWidth + spacing) / (minCardWidth + spacing)).toInt().coerceAtLeast(1)
+}
 
 private enum class ScreenRoute {
     HOME,
@@ -284,113 +303,149 @@ fun ArmadaScreen(
             }
         },
     ) { padding ->
-        LazyColumn(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            if (!notificationsGranted && !hideNotifBanner) {
-                item(key = "notif_banner") {
-                    BannerCard(
-                        title = "Notifications disabled",
-                        body = "Pairing and transfer alerts need notification permission.",
-                        actionLabel = "Grant Permission",
-                        onAction = onRequestNotifications,
-                        onDismiss = { hideNotifBanner = true },
-                    )
-                }
-            }
-            if (!batteryOptIgnored && !hideBatteryBanner) {
-                item(key = "battery_banner") {
-                    BannerCard(
-                        title = "Battery optimization",
-                        body = "Allow unrestricted background work so Armada stays connected.",
-                        actionLabel = "Allow",
-                        onAction = onRequestBatteryOpt,
-                        onDismiss = { hideBatteryBanner = true },
-                        subtle = true,
-                    )
-                }
+            val pairedColumns = pairedDeviceGridColumns(maxWidth)
+            val pairedRows = remember(paired, pairedColumns) {
+                if (pairedColumns > 1) paired.chunked(pairedColumns) else emptyList()
             }
 
-            if (state.pendingPairRequests.isNotEmpty()) {
-                item(key = "pending_header") {
-                    SectionHeader("Pending Pairing")
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(HOME_HORIZONTAL_PADDING),
+                verticalArrangement = Arrangement.spacedBy(PAIRED_GRID_SPACING),
+            ) {
+                if (!notificationsGranted && !hideNotifBanner) {
+                    item(key = "notif_banner") {
+                        BannerCard(
+                            title = "Notifications disabled",
+                            body = "Pairing and transfer alerts need notification permission.",
+                            actionLabel = "Grant Permission",
+                            onAction = onRequestNotifications,
+                            onDismiss = { hideNotifBanner = true },
+                        )
+                    }
                 }
-                items(state.pendingPairRequests, key = { "pending-${it.deviceId}" }) { pending ->
-                    PendingPairCard(
-                        pending = pending,
-                        onApprove = { onApprovePair(pending.deviceId) },
-                        onReject = { onRejectPair(pending.deviceId) },
-                    )
+                if (!batteryOptIgnored && !hideBatteryBanner) {
+                    item(key = "battery_banner") {
+                        BannerCard(
+                            title = "Battery optimization",
+                            body = "Allow unrestricted background work so Armada stays connected.",
+                            actionLabel = "Allow",
+                            onAction = onRequestBatteryOpt,
+                            onDismiss = { hideBatteryBanner = true },
+                            subtle = true,
+                        )
+                    }
                 }
-            }
 
-            item(key = "paired_header") {
-                SectionHeader("Paired Devices")
-            }
-            if (paired.isEmpty()) {
-                item(key = "paired_empty") {
-                    EmptyHint("No paired devices yet")
+                if (state.pendingPairRequests.isNotEmpty()) {
+                    item(key = "pending_header") {
+                        SectionHeader("Pending Pairing")
+                    }
+                    items(state.pendingPairRequests, key = { "pending-${it.deviceId}" }) { pending ->
+                        PendingPairCard(
+                            pending = pending,
+                            onApprove = { onApprovePair(pending.deviceId) },
+                            onReject = { onRejectPair(pending.deviceId) },
+                        )
+                    }
                 }
-            } else {
-                items(paired, key = { "paired-${it.deviceId}" }) { peer ->
-                    PairedDeviceCard(
-                        peer = peer,
-                        onSendFiles = { onSendFiles(peer.deviceId) },
-                        onOpenMessages = { messagesDeviceId = peer.deviceId },
-                        onUnpair = { unpairTarget = peer },
-                    )
-                }
-            }
 
-            if (recentMessages.isNotEmpty()) {
-                item(key = "recent_messages_header") {
-                    SectionHeader("Recent Messages")
+                item(key = "paired_header") {
+                    SectionHeader("Paired Devices")
                 }
-                items(recentMessages, key = { "msg-${it.id}" }) { msg ->
-                    val peerName = state.peers.firstOrNull { it.deviceId == msg.deviceId }?.deviceName
-                        ?: msg.deviceId
-                    RecentMessageCard(
-                        message = msg,
-                        peerName = peerName,
-                        onOpen = { messagesDeviceId = msg.deviceId },
-                        onCopy = { copyToClipboard(msg.text) },
-                    )
+                if (paired.isEmpty()) {
+                    item(key = "paired_empty") {
+                        EmptyHint("No paired devices yet")
+                    }
+                } else if (pairedColumns == 1) {
+                    items(paired, key = { "paired-${it.deviceId}" }) { peer ->
+                        PairedDeviceCard(
+                            peer = peer,
+                            onSendFiles = { onSendFiles(peer.deviceId) },
+                            onOpenMessages = { messagesDeviceId = peer.deviceId },
+                            onUnpair = { unpairTarget = peer },
+                        )
+                    }
+                } else {
+                    items(
+                        items = pairedRows,
+                        key = { row -> "paired-row-${row.first().deviceId}" },
+                    ) { rowPeers ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(IntrinsicSize.Max),
+                            horizontalArrangement = Arrangement.spacedBy(PAIRED_GRID_SPACING),
+                        ) {
+                            rowPeers.forEach { peer ->
+                                PairedDeviceCard(
+                                    peer = peer,
+                                    onSendFiles = { onSendFiles(peer.deviceId) },
+                                    onOpenMessages = { messagesDeviceId = peer.deviceId },
+                                    onUnpair = { unpairTarget = peer },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight(),
+                                )
+                            }
+                            repeat(pairedColumns - rowPeers.size) {
+                                Spacer(modifier = Modifier.weight(1f))
+                            }
+                        }
+                    }
                 }
-            }
 
-            item(key = "nearby_header") {
-                SectionHeader("Nearby Devices")
-            }
-            if (nearby.isEmpty()) {
-                item(key = "nearby_empty") {
-                    EmptyHint("No nearby unpaired devices")
+                if (recentMessages.isNotEmpty()) {
+                    item(key = "recent_messages_header") {
+                        SectionHeader("Recent Messages")
+                    }
+                    items(recentMessages, key = { "msg-${it.id}" }) { msg ->
+                        val peerName = state.peers.firstOrNull { it.deviceId == msg.deviceId }?.deviceName
+                            ?: msg.deviceId
+                        RecentMessageCard(
+                            message = msg,
+                            peerName = peerName,
+                            onOpen = { messagesDeviceId = msg.deviceId },
+                            onCopy = { copyToClipboard(msg.text) },
+                        )
+                    }
                 }
-            } else {
-                items(nearby, key = { "nearby-${it.deviceId}" }) { peer ->
-                    NearbyDeviceCard(
-                        peer = peer,
-                        onPair = { onRequestPair(peer.deviceId) },
-                    )
-                }
-            }
 
-            item(key = "transfers_header") {
-                SectionHeader("Transfers")
-            }
-            if (state.transfers.isEmpty()) {
-                item(key = "transfers_empty") {
-                    EmptyHint("No transfers yet")
+                item(key = "nearby_header") {
+                    SectionHeader("Nearby Devices")
                 }
-            } else {
-                items(state.transfers, key = { "xfer-${it.transferId}" }) { transfer ->
-                    TransferCard(
-                        transfer = transfer,
-                        onCancel = { onCancelTransfer(transfer.transferId) },
-                    )
+                if (nearby.isEmpty()) {
+                    item(key = "nearby_empty") {
+                        EmptyHint("No nearby unpaired devices")
+                    }
+                } else {
+                    items(nearby, key = { "nearby-${it.deviceId}" }) { peer ->
+                        NearbyDeviceCard(
+                            peer = peer,
+                            onPair = { onRequestPair(peer.deviceId) },
+                        )
+                    }
+                }
+
+                item(key = "transfers_header") {
+                    SectionHeader("Transfers")
+                }
+                if (state.transfers.isEmpty()) {
+                    item(key = "transfers_empty") {
+                        EmptyHint("No transfers yet")
+                    }
+                } else {
+                    items(state.transfers, key = { "xfer-${it.transferId}" }) { transfer ->
+                        TransferCard(
+                            transfer = transfer,
+                            onCancel = { onCancelTransfer(transfer.transferId) },
+                        )
+                    }
                 }
             }
         }
@@ -625,14 +680,25 @@ private fun PairedDeviceCard(
     onSendFiles: () -> Unit,
     onOpenMessages: () -> Unit,
     onUnpair: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val online = peer.state == ConnectionState.CONNECTED_AUTHENTICATED
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(12.dp),
     ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 DeviceTypeIcon(peer.deviceType)
                 Spacer(Modifier.width(8.dp))
                 Column(modifier = Modifier.weight(1f)) {
@@ -646,10 +712,11 @@ private fun PairedDeviceCard(
                         BatteryRow(bat)
                     }
                 }
+                Spacer(Modifier.width(8.dp))
                 StatusPill(peer.state)
             }
-            Spacer(Modifier.height(12.dp))
             Row(
+                modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
