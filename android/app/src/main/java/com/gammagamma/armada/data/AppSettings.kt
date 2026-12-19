@@ -32,6 +32,7 @@ data class AndroidSettings(
 class SettingsRepository(
     private val context: Context,
     private val defaultName: String = defaultAndroidDeviceName(),
+    private val defaultMirrorSms: Boolean = true,
 ) {
     private val keyDeviceName = stringPreferencesKey("device_name")
     private val keyMessageStorage = stringPreferencesKey("message_storage")
@@ -39,6 +40,7 @@ class SettingsRepository(
     private val keyShowMessagePreview = booleanPreferencesKey("show_message_preview")
     private val keyNotifyTransfers = booleanPreferencesKey("notify_transfers")
     private val keyMirrorSmsNotifications = booleanPreferencesKey("mirror_sms_notifications")
+    private val keyMirrorSmsExplicit = booleanPreferencesKey("mirror_sms_explicit")
     private val keyEnableTailscale = booleanPreferencesKey("enable_tailscale")
     private val keyDownloadLocationType = stringPreferencesKey("download_location_type")
     private val keyDownloadTreeUri = stringPreferencesKey("download_tree_uri")
@@ -50,8 +52,26 @@ class SettingsRepository(
 
     suspend fun current(): AndroidSettings = fromPrefs(context.settingsDataStore.data.first())
 
+    suspend fun setMirrorSmsNotifications(enabled: Boolean): AndroidSettings {
+        var result = AndroidSettings(
+            deviceName = defaultName,
+            mirrorSmsNotifications = defaultMirrorSms,
+        )
+        context.settingsDataStore.edit { mutable ->
+            val cur = fromPrefs(mutable)
+            val next = cur.copy(mirrorSmsNotifications = enabled)
+            mutable[keyMirrorSmsExplicit] = true
+            mutable[keyMirrorSmsNotifications] = enabled
+            result = next
+        }
+        return result
+    }
+
     suspend fun update(transform: (AndroidSettings) -> AndroidSettings): AndroidSettings {
-        var result = AndroidSettings(deviceName = defaultName)
+        var result = AndroidSettings(
+            deviceName = defaultName,
+            mirrorSmsNotifications = defaultMirrorSms,
+        )
         context.settingsDataStore.edit { mutable ->
             val cur = fromPrefs(mutable)
             val next = transform(cur)
@@ -60,6 +80,9 @@ class SettingsRepository(
             mutable[keyNotifyMessages] = next.notifyMessages
             mutable[keyShowMessagePreview] = next.showMessagePreview
             mutable[keyNotifyTransfers] = next.notifyTransfers
+            if (next.mirrorSmsNotifications != cur.mirrorSmsNotifications) {
+                mutable[keyMirrorSmsExplicit] = true
+            }
             mutable[keyMirrorSmsNotifications] = next.mirrorSmsNotifications
             mutable[keyEnableTailscale] = next.enableTailscale
             when (val loc = next.downloadLocation) {
@@ -84,20 +107,28 @@ class SettingsRepository(
         return result
     }
 
-    private fun fromPrefs(prefs: Preferences): AndroidSettings = AndroidSettings(
-        deviceName = prefs[keyDeviceName]?.takeIf { it.isNotBlank() } ?: defaultName,
-        messageStorage = stringToStorage(prefs[keyMessageStorage]),
-        notifyMessages = prefs[keyNotifyMessages] ?: true,
-        showMessagePreview = prefs[keyShowMessagePreview] ?: true,
-        notifyTransfers = prefs[keyNotifyTransfers] ?: true,
-        mirrorSmsNotifications = prefs[keyMirrorSmsNotifications] ?: true,
-        enableTailscale = prefs[keyEnableTailscale] ?: true,
-        downloadLocation = decodeDownloadLocation(
-            type = prefs[keyDownloadLocationType],
-            treeUri = prefs[keyDownloadTreeUri],
-            treeLabel = prefs[keyDownloadTreeLabel],
-        ),
-    )
+    private fun fromPrefs(prefs: Preferences): AndroidSettings {
+        val explicitMirrorSms = prefs[keyMirrorSmsExplicit] ?: false
+        val mirrorSms = if (!defaultMirrorSms && !explicitMirrorSms) {
+            false
+        } else {
+            prefs[keyMirrorSmsNotifications] ?: defaultMirrorSms
+        }
+        return AndroidSettings(
+            deviceName = prefs[keyDeviceName]?.takeIf { it.isNotBlank() } ?: defaultName,
+            messageStorage = stringToStorage(prefs[keyMessageStorage]),
+            notifyMessages = prefs[keyNotifyMessages] ?: true,
+            showMessagePreview = prefs[keyShowMessagePreview] ?: true,
+            notifyTransfers = prefs[keyNotifyTransfers] ?: true,
+            mirrorSmsNotifications = mirrorSms,
+            enableTailscale = prefs[keyEnableTailscale] ?: true,
+            downloadLocation = decodeDownloadLocation(
+                type = prefs[keyDownloadLocationType],
+                treeUri = prefs[keyDownloadTreeUri],
+                treeLabel = prefs[keyDownloadTreeLabel],
+            ),
+        )
+    }
 
     private fun storageToString(mode: MessageStorageMode): String = when (mode) {
         MessageStorageMode.EPHEMERAL -> "ephemeral"

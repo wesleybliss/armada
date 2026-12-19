@@ -9,6 +9,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.gammagamma.armada.crypto.DeviceIdentity
 import com.gammagamma.armada.crypto.IdentityStore
 import com.gammagamma.armada.protocol.ArmadaJson
+import com.gammagamma.armada.protocol.FormFactor
 import com.gammagamma.armada.protocol.HostPort
 import com.gammagamma.armada.store.PairedDeviceRecord
 import com.gammagamma.armada.store.PairedDeviceStore
@@ -108,6 +109,23 @@ class DataStorePairedDeviceStore(private val context: Context) : PairedDeviceSto
             val cur = records[deviceId] ?: return@withLock
             records[deviceId] = cur.withTailscaleAddress(addr)
             persistLocked()
+        }
+    }
+
+    override suspend fun recordMetadata(
+        deviceId: String,
+        deviceName: String?,
+        capabilities: List<String>?,
+        formFactor: FormFactor?,
+    ) {
+        mutex.withLock {
+            ensureLoadedLocked()
+            val cur = records[deviceId] ?: return@withLock
+            val next = cur.withMetadata(deviceName, capabilities, formFactor)
+            if (next != cur) {
+                records[deviceId] = next
+                persistLocked()
+            }
         }
     }
 

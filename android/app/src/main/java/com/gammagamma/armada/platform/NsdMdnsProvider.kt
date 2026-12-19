@@ -11,19 +11,27 @@ import com.gammagamma.armada.discovery.DiscoveryEvent
 import com.gammagamma.armada.discovery.DiscoverySource
 import com.gammagamma.armada.discovery.MdnsDiscoveryProvider
 import com.gammagamma.armada.protocol.DeviceType
+import com.gammagamma.armada.protocol.FormFactor
 import com.gammagamma.armada.protocol.HostPort
 import com.gammagamma.armada.protocol.ProtocolConstants
+import com.gammagamma.armada.protocol.defaultCapabilitiesFor
+import com.gammagamma.armada.protocol.encodeMdnsCaps
+import com.gammagamma.armada.protocol.normalizeCapabilities
+import com.gammagamma.armada.protocol.parseMdnsCaps
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 import kotlinx.coroutines.suspendCancellableCoroutine
 
@@ -35,9 +43,18 @@ class NsdMdnsProvider(private val context: Context) : MdnsDiscoveryProvider {
 
     private var scope: CoroutineScope? = null
     private var localDeviceId: String = ""
+    private var localDeviceName: String = ""
+    private var localDeviceType: DeviceType = DeviceType.ANDROID
+    private var localTcpPort: Int = 0
+    private var localFpPrefix: String = ""
+    private var localCapabilities: List<String> = emptyList()
+    private var localFormFactor: FormFactor? = null
     private var onEventCallback: ((DiscoveryEvent) -> Unit)? = null
 
+    private val regLock = Any()
+    private val regGeneration = AtomicLong(0L)
     private var regListener: NsdManager.RegistrationListener? = null
+    private var regUnregisterDone: CompletableDeferred<Unit>? = null
     private var discListener: NsdManager.DiscoveryListener? = null
     private val knownServiceIds = ConcurrentHashMap<String, String>()
     private val activeCallbacks = ConcurrentHashMap<String, Any>()
@@ -52,10 +69,41 @@ class NsdMdnsProvider(private val context: Context) : MdnsDiscoveryProvider {
         fpPrefix: String,
         onEvent: (DiscoveryEvent) -> Unit,
     ) {
+        start(
+            deviceId = deviceId,
+            deviceName = deviceName,
+            deviceType = deviceType,
+            tcpPort = tcpPort,
+            fpPrefix = fpPrefix,
+            capabilities = defaultCapabilitiesFor(deviceType),
+            formFactor = null,
+            onEvent = onEvent,
+        )
+    }
+
+    override fun start(
+        deviceId: String,
+        deviceName: String,
+        deviceType: DeviceType,
+        tcpPort: Int,
+        fpPrefix: String,
+        capabilities: List<String>,
+        formFactor: FormFactor?,
+        onEvent: (DiscoveryEvent) -> Unit,
+    ) {
         stop()
-        localDeviceId = deviceId
-        onEventCallback = onEvent
-        scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val gen = synchronized(regLock) {
+            localDeviceId = deviceId
+            localDeviceName = deviceName
+            localDeviceType = deviceType
+            localTcpPort = tcpPort
+            localFpPrefix = fpPrefix
+            localCapabilities = normalizeCapabilities(capabilities)
+            localFormFactor = formFactor?.normalizedOrNull()
+            onEventCallback = onEvent
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            regGeneration.incrementAndGet()
+        }
 
         runCatching {
             multicastLock = wifiManager?.createMulticastLock("armada_mdns")?.apply {
@@ -64,7 +112,16 @@ class NsdMdnsProvider(private val context: Context) : MdnsDiscoveryProvider {
             }
         }
 
-        registerService(deviceId, deviceName, deviceType, tcpPort, fpPrefix)
+        registerService(
+            gen = gen,
+            deviceId = deviceId,
+            deviceName = deviceName,
+            deviceType = deviceType,
+            tcpPort = tcpPort,
+            fpPrefix = fpPrefix,
+            capabilities = localCapabilities,
+            formFactor = localFormFactor,
+        )
         startDiscovery()
 
         if (Build.VERSION.SDK_INT < 34) {
@@ -73,6 +130,73 @@ class NsdMdnsProvider(private val context: Context) : MdnsDiscoveryProvider {
                     resolveLegacy(info)
                 }
             }
+        }
+    }
+
+    override fun updateAdvertisement(
+        deviceName: String,
+        capabilities: List<String>,
+        formFactor: FormFactor?,
+    ) {
+        val activeScope: CoroutineScope?
+        val oldListener: NsdManager.RegistrationListener?
+        val oldDone: CompletableDeferred<Unit>?
+        val gen: Long
+        val devId: String
+        val devType: DeviceType
+        val tcpPort: Int
+        val fpPrefix: String
+        val normCaps = normalizeCapabilities(capabilities)
+        val normForm = formFactor?.normalizedOrNull()
+
+        synchronized(regLock) {
+            localDeviceName = deviceName
+            localCapabilities = normCaps
+            localFormFactor = normForm
+            activeScope = scope
+            if (activeScope == null || localDeviceId.isBlank() || localTcpPort !in 1..65535) {
+                return
+            }
+            gen = regGeneration.incrementAndGet()
+            devId = localDeviceId
+            devType = localDeviceType
+            tcpPort = localTcpPort
+            fpPrefix = localFpPrefix
+            oldListener = regListener
+            oldDone = regUnregisterDone
+            regListener = null
+            regUnregisterDone = null
+        }
+
+        if (oldListener != null) {
+            val dispatched = runCatching { nsdManager.unregisterService(oldListener) }.isSuccess
+            if (!dispatched) {
+                oldDone?.complete(Unit)
+            }
+        }
+
+        activeScope?.launch(Dispatchers.IO) {
+            if (oldDone != null) {
+                withTimeoutOrNull(1500L) { oldDone.await() }
+            }
+            val latest = synchronized(regLock) {
+                if (regGeneration.get() == gen && scope != null) {
+                    Triple(localDeviceName, localCapabilities, localFormFactor)
+                } else {
+                    null
+                }
+            } ?: return@launch
+
+            registerService(
+                gen = gen,
+                deviceId = devId,
+                deviceName = latest.first,
+                deviceType = devType,
+                tcpPort = tcpPort,
+                fpPrefix = fpPrefix,
+                capabilities = latest.second,
+                formFactor = latest.third,
+            )
         }
     }
 
@@ -88,18 +212,25 @@ class NsdMdnsProvider(private val context: Context) : MdnsDiscoveryProvider {
 
     override fun stop() {
         stopDiscoveryOnly()
-        regListener?.let { listener ->
+        val oldListener: NsdManager.RegistrationListener?
+        synchronized(regLock) {
+            regGeneration.incrementAndGet()
+            oldListener = regListener
+            regListener = null
+            regUnregisterDone?.complete(Unit)
+            regUnregisterDone = null
+            scope?.cancel()
+            scope = null
+        }
+        oldListener?.let { listener ->
             runCatching { nsdManager.unregisterService(listener) }
         }
-        regListener = null
         runCatching {
             if (multicastLock?.isHeld == true) {
                 multicastLock?.release()
             }
         }
         multicastLock = null
-        scope?.cancel()
-        scope = null
     }
 
     private fun stopDiscoveryOnly() {
@@ -118,11 +249,14 @@ class NsdMdnsProvider(private val context: Context) : MdnsDiscoveryProvider {
     }
 
     private fun registerService(
+        gen: Long,
         deviceId: String,
         deviceName: String,
         deviceType: DeviceType,
         tcpPort: Int,
         fpPrefix: String,
+        capabilities: List<String>,
+        formFactor: FormFactor?,
     ) {
         val info = NsdServiceInfo().apply {
             serviceName = "armada-${deviceId.take(8)}"
@@ -133,29 +267,50 @@ class NsdMdnsProvider(private val context: Context) : MdnsDiscoveryProvider {
             setAttribute("name", deviceName)
             setAttribute("type", if (deviceType == DeviceType.ANDROID) "android" else "linux")
             setAttribute("fp", fpPrefix)
+            setAttribute("caps", encodeMdnsCaps(capabilities))
+            formFactor?.normalizedOrNull()?.wireName?.let { formWire ->
+                setAttribute("form", formWire)
+            }
         }
+        val unregisterDone = CompletableDeferred<Unit>()
         val listener = object : NsdManager.RegistrationListener {
             override fun onServiceRegistered(nsdServiceInfo: NsdServiceInfo) {
                 Log.i(tag, "NSD registered ${nsdServiceInfo.serviceName} on port $tcpPort")
+                if (regGeneration.get() != gen) {
+                    runCatching { nsdManager.unregisterService(this) }
+                }
             }
 
             override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
                 Log.w(tag, "NSD registration failed: $errorCode")
+                unregisterDone.complete(Unit)
             }
 
             override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) {
                 Log.d(tag, "NSD unregistered ${serviceInfo.serviceName}")
+                unregisterDone.complete(Unit)
             }
 
             override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
                 Log.w(tag, "NSD unregistration failed: $errorCode")
+                unregisterDone.complete(Unit)
             }
         }
-        regListener = listener
+        val proceed = synchronized(regLock) {
+            if (regGeneration.get() == gen && scope != null) {
+                regListener = listener
+                regUnregisterDone = unregisterDone
+                true
+            } else {
+                false
+            }
+        }
+        if (!proceed) return
         runCatching {
             nsdManager.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener)
         }.onFailure { e ->
             Log.w(tag, "registerService error: ${e.message}")
+            unregisterDone.complete(Unit)
         }
     }
 
@@ -273,6 +428,13 @@ class NsdMdnsProvider(private val context: Context) : MdnsDiscoveryProvider {
         val typeStr = attrs["type"]?.toString(Charsets.UTF_8)
         val deviceType = if (typeStr == "android") DeviceType.ANDROID else DeviceType.LINUX
         val fpPrefix = attrs["fp"]?.toString(Charsets.UTF_8).orEmpty()
+        val capabilities = if (attrs.containsKey("caps")) {
+            val rawCaps = attrs["caps"]?.toString(Charsets.UTF_8).orEmpty()
+            parseMdnsCaps(rawCaps)
+        } else {
+            null
+        }
+        val formFactor = attrs["form"]?.toString(Charsets.UTF_8)?.let { FormFactor.fromWire(it) }
 
         knownServiceIds[info.serviceName] = id
         onEventCallback?.invoke(
@@ -284,6 +446,8 @@ class NsdMdnsProvider(private val context: Context) : MdnsDiscoveryProvider {
                     addr = HostPort.fromInet(picked, port),
                     fpPrefix = fpPrefix,
                     source = DiscoverySource.MDNS,
+                    capabilities = capabilities,
+                    formFactor = formFactor,
                 ),
             ),
         )

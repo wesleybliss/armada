@@ -25,8 +25,10 @@ pub use manager::{
     SharedUrlRecord,
 };
 pub use protocol::{
-    normalize_share_title, validate_share_url, BatteryState, ConnectionState, DeviceType,
-    ShareUrlPayload, MAX_SHARE_TITLE_CHARS, MAX_SHARE_URL_BYTES,
+    default_capabilities_for_device_type, detect_linux_form_factor, normalize_capabilities,
+    normalize_share_title, supports_sms, validate_share_url, BatteryState,
+    CapabilitiesUpdatedPayload, ConnectionState, DeviceType, FormFactor, ShareUrlPayload,
+    CAP_FILES, CAP_MESSAGES, CAP_SHARE_URL, CAP_SMS, MAX_SHARE_TITLE_CHARS, MAX_SHARE_URL_BYTES,
 };
 pub use sms::{
     extract_otp_code, format_sms_pango_markup, validate_sms_reply_text, xml_escape,

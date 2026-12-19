@@ -2,10 +2,13 @@ package com.gammagamma.armada.discovery
 
 import com.gammagamma.armada.protocol.ArmadaJson
 import com.gammagamma.armada.protocol.DeviceType
+import com.gammagamma.armada.protocol.FormFactor
 import com.gammagamma.armada.protocol.HostPort
 import com.gammagamma.armada.protocol.ProtocolConstants
 import com.gammagamma.armada.protocol.UdpDiscoveryPacket
 import com.gammagamma.armada.protocol.UdpPacketKind
+import com.gammagamma.armada.protocol.defaultCapabilitiesFor
+import com.gammagamma.armada.protocol.normalizeCapabilities
 import com.gammagamma.armada.tailscale.isTailscaleIp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -42,6 +45,8 @@ data class DiscoveredDevice(
     val addr: HostPort,
     val fpPrefix: String,
     val source: DiscoverySource,
+    val capabilities: List<String>? = null,
+    val formFactor: FormFactor? = null,
 )
 
 sealed interface DiscoveryEvent {
@@ -58,6 +63,23 @@ interface MdnsDiscoveryProvider {
         fpPrefix: String,
         onEvent: (DiscoveryEvent) -> Unit,
     )
+
+    fun start(
+        deviceId: String,
+        deviceName: String,
+        deviceType: DeviceType,
+        tcpPort: Int,
+        fpPrefix: String,
+        capabilities: List<String>,
+        formFactor: FormFactor?,
+        onEvent: (DiscoveryEvent) -> Unit,
+    ) = start(deviceId, deviceName, deviceType, tcpPort, fpPrefix, onEvent)
+
+    fun updateAdvertisement(
+        deviceName: String,
+        capabilities: List<String>,
+        formFactor: FormFactor?,
+    ) {}
 
     fun refresh() {}
     fun stop()
@@ -87,6 +109,8 @@ class UdpDiscoveryEngine(
     private val unicastTargets: List<HostPort>,
     private val tailscaleProbeIntervalMs: Long = 30_000L,
     private val tailscaleTargetsProvider: () -> List<HostPort> = { emptyList() },
+    private val capabilitiesProvider: () -> List<String> = { defaultCapabilitiesFor(deviceType) },
+    private val formFactor: FormFactor? = null,
     private val onEvent: (DiscoveryEvent) -> Unit,
 ) {
     private var socket: DatagramSocket? = null
@@ -132,6 +156,8 @@ class UdpDiscoveryEngine(
                         t.host == peerHostPort.host && (t.port == packet.port || t.port == pkt.replyPort)
                     }
                     val source = if (isTsSource) DiscoverySource.TAILSCALE else DiscoverySource.UDP
+                    val pktCaps = pkt.capabilities?.let { normalizeCapabilities(it) }
+                    val pktForm = pkt.formFactor?.normalizedOrNull()
                     onEvent(
                         DiscoveryEvent.Found(
                             DiscoveredDevice(
@@ -141,6 +167,8 @@ class UdpDiscoveryEngine(
                                 addr = peerHostPort,
                                 fpPrefix = pkt.fpPrefix,
                                 source = source,
+                                capabilities = pktCaps,
+                                formFactor = pktForm,
                             ),
                         ),
                     )
@@ -159,6 +187,8 @@ class UdpDiscoveryEngine(
                                 tcpPort = tcpPort,
                                 replyPort = localPort,
                                 fpPrefix = fpPrefix,
+                                capabilities = normalizeCapabilities(capabilitiesProvider()),
+                                formFactor = formFactor?.normalizedOrNull(),
                             )
                             val bytes = ArmadaJson.encodeToString(resp).toByteArray(Charsets.UTF_8)
                             runCatching {
@@ -223,6 +253,8 @@ class UdpDiscoveryEngine(
             tcpPort = tcpPort,
             replyPort = localPort,
             fpPrefix = fpPrefix,
+            capabilities = normalizeCapabilities(capabilitiesProvider()),
+            formFactor = formFactor?.normalizedOrNull(),
         )
         return ArmadaJson.encodeToString(pkt).toByteArray(Charsets.UTF_8)
     }

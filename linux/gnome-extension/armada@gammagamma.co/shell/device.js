@@ -10,6 +10,7 @@ import Tooltip from './tooltip.js';
 import {
     batteryIconName,
     batteryTooltipText,
+    deviceSupportsSms,
     formatTransferSummary,
     isDeviceConnected,
     summarizeDeviceTransfers,
@@ -107,7 +108,7 @@ class PairingRequestItem extends PopupMenu.PopupBaseMenuItem {
         container.add_child(header);
 
         this._icon = new St.Icon({
-            icon_name: getDeviceIconName(req.device_type),
+            icon_name: getDeviceIconName(req),
             icon_size: 16,
             y_align: Clutter.ActorAlign.CENTER,
         });
@@ -176,7 +177,7 @@ class PairingRequestItem extends PopupMenu.PopupBaseMenuItem {
 
     update(req) {
         this._deviceId = req.device_id;
-        this._icon.icon_name = getDeviceIconName(req.device_type);
+        this._icon.icon_name = getDeviceIconName(req);
         this._nameLabel.text = req.device_name || req.device_id;
         this._codeLabel.text = req.verification_code || '';
     }
@@ -286,7 +287,7 @@ class DeviceListItem extends PopupMenu.PopupBaseMenuItem {
         this._onSelect = onSelect;
 
         this._icon = new St.Icon({
-            icon_name: getDeviceIconName(device.device_type),
+            icon_name: getDeviceIconName(device),
             style_class: 'popup-menu-icon',
             y_align: Clutter.ActorAlign.CENTER,
         });
@@ -356,18 +357,18 @@ class DeviceListItem extends PopupMenu.PopupBaseMenuItem {
 
     update(device, transfers, unreadCount) {
         this._device = device;
-        this._icon.icon_name = getDeviceIconName(device.device_type);
+        this._icon.icon_name = getDeviceIconName(device);
         this._nameLabel.text = device.device_name || device.device_id;
 
         const connected = isDeviceConnected(device);
-        const isAndroid = device.device_type === 'android';
+        const canSms = deviceSupportsSms(device);
         const showPct = this._settings.get_boolean('show-battery-percentage');
 
         this._statusLabel.visible = !connected;
         this._battery.update(connected ? device.battery : null, showPct);
 
         const count = Number(unreadCount) || 0;
-        this._unreadBadge.visible = isAndroid && count > 0;
+        this._unreadBadge.visible = canSms && count > 0;
         if (this._unreadBadge.visible)
             this._unreadBadge.text = String(count);
 
@@ -454,11 +455,11 @@ export class DeviceDetailSection extends PopupMenu.PopupMenuSection {
         }
 
         const connected = isDeviceConnected(device);
-        const isAndroid = device.device_type === 'android';
+        const canSms = deviceSupportsSms(device);
         const count = Number(unreadCount) || 0;
 
-        this._messagingItem.visible = isAndroid;
-        this._unreadBadge.visible = isAndroid && count > 0;
+        this._messagingItem.visible = canSms;
+        this._unreadBadge.visible = canSms && count > 0;
         if (this._unreadBadge.visible)
             this._unreadBadge.text = String(count);
 
@@ -648,19 +649,19 @@ export class DeviceMenu extends PopupMenu.PopupMenuSection {
         this._title.label.text = device.device_name || device.device_id;
 
         const connected = isDeviceConnected(device);
-        const isAndroid = device.device_type === 'android';
+        const canSms = deviceSupportsSms(device);
         const showPct = this._settings.get_boolean('show-battery-percentage');
 
         this._statusLabel.visible = !connected;
         this._battery.update(connected ? device.battery : null, showPct);
 
         if (this._mode === 'icon') {
-            this._smsBtn.visible = isAndroid;
+            this._smsBtn.visible = canSms;
             this._clipboardBtn.visible = connected;
             this._sendFilesBtn.visible = connected;
         } else {
-            this._messagingItem.visible = isAndroid;
-            this._unreadBadge.visible = isAndroid && unreadCount > 0;
+            this._messagingItem.visible = canSms;
+            this._unreadBadge.visible = canSms && unreadCount > 0;
             if (unreadCount > 0)
                 this._unreadBadge.text = String(unreadCount);
 
@@ -703,7 +704,7 @@ class DeviceIndicator extends PanelMenu.Button {
         });
 
         this._icon = new St.Icon({
-            icon_name: getDeviceIconName(params.device.device_type),
+            icon_name: getDeviceIconName(params.device),
             style_class: 'system-status-icon armada-device-indicator',
         });
         this.add_child(this._icon);
@@ -728,7 +729,7 @@ class DeviceIndicator extends PanelMenu.Button {
     update(device, transfers, unreadCount) {
         if (this._destroyed)
             return;
-        this._icon.icon_name = getDeviceIconName(device.device_type);
+        this._icon.icon_name = getDeviceIconName(device);
         this._deviceMenu.update(device, transfers, unreadCount);
     }
 });

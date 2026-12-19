@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::protocol::DeviceType;
+use crate::protocol::{DeviceType, FormFactor};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -23,6 +23,8 @@ pub struct DiscoveredDevice {
     pub addr: SocketAddr,
     pub fp_prefix: String,
     pub source: DiscoverySource,
+    pub capabilities: Option<Vec<String>>,
+    pub form_factor: Option<FormFactor>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

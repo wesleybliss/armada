@@ -34,7 +34,19 @@ export function getSmsIcon(extensionPath) {
     return new Gio.ThemedIcon({ name: 'chat-message-new-symbolic' });
 }
 
-export function getDeviceIconName(deviceType) {
+export function getDeviceIconName(deviceOrType, formFactor = null) {
+    const form = typeof deviceOrType === 'object' && deviceOrType !== null
+        ? deviceOrType.form_factor
+        : formFactor;
+    const deviceType = typeof deviceOrType === 'object' && deviceOrType !== null
+        ? deviceOrType.device_type
+        : deviceOrType;
+    if (form === 'tablet')
+        return 'tablet-symbolic';
+    if (form === 'phone')
+        return 'phone-symbolic';
+    if (form === 'desktop' || form === 'laptop')
+        return 'computer-symbolic';
     return deviceType === 'android' ? 'phone-symbolic' : 'computer-symbolic';
 }
 

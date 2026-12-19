@@ -27,6 +27,12 @@ object ProtocolConstants {
     const val MAX_TEXT_MESSAGE_BYTES: Int = 16_384
     const val MAX_SHARE_URL_BYTES: Int = 8_192
     const val MAX_SHARE_TITLE_CHARS: Int = 256
+    const val CAP_FILES: String = "files"
+    const val CAP_MESSAGES: String = "messages"
+    const val CAP_SHARE_URL: String = "share_url"
+    const val CAP_SMS: String = "sms"
+    const val MAX_CAPABILITIES_COUNT: Int = 32
+    const val MAX_CAPABILITY_LEN: Int = 32
 }
 
 val ArmadaJson: Json = Json {
@@ -96,6 +102,87 @@ enum class DeviceType {
     ANDROID,
 }
 
+object FormFactorSerializer : kotlinx.serialization.KSerializer<FormFactor> {
+    override val descriptor: kotlinx.serialization.descriptors.SerialDescriptor =
+        kotlinx.serialization.descriptors.PrimitiveSerialDescriptor(
+            "FormFactor",
+            kotlinx.serialization.descriptors.PrimitiveKind.STRING,
+        )
+
+    override fun serialize(encoder: kotlinx.serialization.encoding.Encoder, value: FormFactor) {
+        encoder.encodeString(value.wireName ?: "unknown")
+    }
+
+    override fun deserialize(decoder: kotlinx.serialization.encoding.Decoder): FormFactor {
+        val raw = runCatching { decoder.decodeString() }.getOrNull()
+        return FormFactor.fromWire(raw) ?: FormFactor.UNKNOWN
+    }
+}
+
+@Serializable(with = FormFactorSerializer::class)
+enum class FormFactor(val wireName: String?) {
+    PHONE("phone"),
+    TABLET("tablet"),
+    DESKTOP("desktop"),
+    LAPTOP("laptop"),
+    UNKNOWN(null),
+    ;
+
+    fun normalizedOrNull(): FormFactor? = if (this == UNKNOWN) null else this
+
+    companion object {
+        fun fromWire(raw: String?): FormFactor? = when (raw?.trim()?.lowercase()) {
+            "phone" -> PHONE
+            "tablet" -> TABLET
+            "desktop" -> DESKTOP
+            "laptop" -> LAPTOP
+            else -> null
+        }
+    }
+}
+
+fun normalizeCapabilities(caps: Iterable<String>): List<String> {
+    val set = sortedSetOf<String>()
+    for (raw in caps) {
+        val token = raw.trim().lowercase()
+        if (token.isEmpty() || token.length > ProtocolConstants.MAX_CAPABILITY_LEN) continue
+        val valid = token.all { ch ->
+            ch in 'a'..'z' || ch in '0'..'9' || ch == '_' || ch == '-'
+        }
+        if (!valid) continue
+        set.add(token)
+        if (set.size >= ProtocolConstants.MAX_CAPABILITIES_COUNT) break
+    }
+    return set.toList()
+}
+
+fun defaultCapabilitiesFor(deviceType: DeviceType): List<String> = when (deviceType) {
+    DeviceType.LINUX -> listOf(
+        ProtocolConstants.CAP_FILES,
+        ProtocolConstants.CAP_MESSAGES,
+        ProtocolConstants.CAP_SHARE_URL,
+    )
+    DeviceType.ANDROID -> listOf(
+        ProtocolConstants.CAP_FILES,
+        ProtocolConstants.CAP_MESSAGES,
+        ProtocolConstants.CAP_SHARE_URL,
+        ProtocolConstants.CAP_SMS,
+    )
+}
+
+fun supportsSms(deviceType: DeviceType, capabilities: List<String>?): Boolean =
+    if (capabilities != null) {
+        capabilities.contains(ProtocolConstants.CAP_SMS)
+    } else {
+        deviceType == DeviceType.ANDROID
+    }
+
+fun encodeMdnsCaps(caps: List<String>): String =
+    normalizeCapabilities(caps).joinToString(",")
+
+fun parseMdnsCaps(raw: String): List<String> =
+    if (raw.isBlank()) emptyList() else normalizeCapabilities(raw.split(','))
+
 @Serializable
 enum class ConnectionState {
     @SerialName("disconnected")
@@ -137,6 +224,14 @@ data class HelloPayload(
     @SerialName("tcp_port") val tcpPort: Int,
     @SerialName("cert_fingerprint") val certFingerprint: String,
     @SerialName("tailscale_ip") val tailscaleIp: String? = null,
+    val capabilities: List<String>? = null,
+    @SerialName("form_factor") val formFactor: FormFactor? = null,
+)
+
+@Serializable
+data class CapabilitiesUpdatedPayload(
+    val capabilities: List<String> = emptyList(),
+    @SerialName("form_factor") val formFactor: FormFactor? = null,
 )
 
 @Serializable
@@ -584,6 +679,11 @@ sealed interface ControlMessage {
         override val requiresAuthentication = true
     }
 
+    data class CapabilitiesUpdated(val payload: CapabilitiesUpdatedPayload) : ControlMessage {
+        override val msgType = "capabilities_updated"
+        override val requiresAuthentication = true
+    }
+
     data class SmsNotification(val payload: SmsNotificationPayload) : ControlMessage {
         override val msgType = "sms_notification"
         override val requiresAuthentication = true
@@ -645,6 +745,7 @@ sealed interface ControlMessage {
             is FileComplete -> ArmadaJson.encodeToJsonElement(payload)
             is TextMessage -> ArmadaJson.encodeToJsonElement(payload)
             is ShareUrl -> ArmadaJson.encodeToJsonElement(payload)
+            is CapabilitiesUpdated -> ArmadaJson.encodeToJsonElement(payload)
             is SmsNotification -> ArmadaJson.encodeToJsonElement(payload)
             is SmsNotificationDismissed -> ArmadaJson.encodeToJsonElement(payload)
             is SmsReply -> ArmadaJson.encodeToJsonElement(payload)
@@ -684,6 +785,7 @@ sealed interface ControlMessage {
                 "file_complete" -> FileComplete(ArmadaJson.decodeFromJsonElement(env.payload))
                 "text_message" -> TextMessage(ArmadaJson.decodeFromJsonElement(env.payload))
                 "share_url" -> ShareUrl(ArmadaJson.decodeFromJsonElement(env.payload))
+                "capabilities_updated" -> CapabilitiesUpdated(ArmadaJson.decodeFromJsonElement(env.payload))
                 "sms_notification" -> SmsNotification(ArmadaJson.decodeFromJsonElement(env.payload))
                 "sms_notification_dismissed" -> SmsNotificationDismissed(ArmadaJson.decodeFromJsonElement(env.payload))
                 "sms_reply" -> SmsReply(ArmadaJson.decodeFromJsonElement(env.payload))
@@ -741,6 +843,8 @@ data class UdpDiscoveryPacket(
     @SerialName("tcp_port") val tcpPort: Int,
     @SerialName("reply_port") val replyPort: Int,
     @SerialName("fp_prefix") val fpPrefix: String,
+    val capabilities: List<String>? = null,
+    @SerialName("form_factor") val formFactor: FormFactor? = null,
 )
 
 class ProtocolException(message: String, cause: Throwable? = null) : IOException(message, cause)

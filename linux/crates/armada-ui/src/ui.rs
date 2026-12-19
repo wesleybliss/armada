@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 
 use crate::dbus_client::{DaemonCommand, UiEvent};
 use crate::models::{
-    format_bytes, ConnectionState, ConnectionTransport, DaemonSettings, DeviceType, LocalInfo,
+    format_bytes, ConnectionState, ConnectionTransport, DaemonSettings, LocalInfo,
     MessageDirection, MessageRecord, MessageStorageMode, PeerSnapshot, PendingPairInfo,
     TransferDirection, TransferSnapshot, TransferStatus, MAX_TEXT_MESSAGE_BYTES,
 };
@@ -902,7 +902,7 @@ fn render_incoming_pairs(h: &UiHandles) {
                 req.device_type.label()
             )))
             .build();
-        row.add_prefix(&gtk::Image::from_icon_name(req.device_type.icon_name()));
+        row.add_prefix(&gtk::Image::from_icon_name(req.icon_name()));
 
         let code_label = gtk::Label::builder()
             .valign(gtk::Align::Center)
@@ -1018,7 +1018,7 @@ fn render_paired_devices(h: &UiHandles) {
             .title(glib::markup_escape_text(&peer.device_name))
             .subtitle(glib::markup_escape_text(&subtitle))
             .build();
-        row.add_prefix(&gtk::Image::from_icon_name(peer.device_type.icon_name()));
+        row.add_prefix(&gtk::Image::from_icon_name(peer.icon_name()));
 
         let suffix_box = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
@@ -1087,7 +1087,7 @@ fn render_paired_devices(h: &UiHandles) {
             });
         }
 
-        if peer.device_type == DeviceType::Android {
+        if peer.supports_sms() {
             let sms_btn = gtk::Button::builder()
                 .label("SMS")
                 .valign(gtk::Align::Center)
@@ -1627,7 +1627,7 @@ fn render_nearby_devices(h: &UiHandles) {
             .title(glib::markup_escape_text(&peer.device_name))
             .subtitle(glib::markup_escape_text(&subtitle))
             .build();
-        row.add_prefix(&gtk::Image::from_icon_name(peer.device_type.icon_name()));
+        row.add_prefix(&gtk::Image::from_icon_name(peer.icon_name()));
 
         let pair_btn = gtk::Button::builder()
             .label(if outgoing_pending.is_some() {

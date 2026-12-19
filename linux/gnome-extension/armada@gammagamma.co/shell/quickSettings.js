@@ -455,7 +455,7 @@ class ArmadaQuickMenuToggle extends QuickSettings.QuickMenuToggle {
         let headerKey;
 
         if (selectedDevice) {
-            const devIconName = getDeviceIconName(selectedDevice.device_type);
+            const devIconName = getDeviceIconName(selectedDevice);
             title = selectedDevice.device_name || selectedDevice.device_id;
             subtitle = formatDeviceSubtitle(selectedDevice, showBatteryPct);
             headerKey = `device:${selectedDevice.device_id}:${devIconName}:${title}:${subtitle}`;

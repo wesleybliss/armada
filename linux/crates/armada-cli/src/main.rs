@@ -6,9 +6,10 @@ use std::time::Duration;
 
 use armada_core::protocol::DEFAULT_UDP_PORT;
 use armada_core::{
-    ArmadaConfig, ArmadaEvent, ArmadaNode, BatteryState, DiscoverySource, NoopTailscaleProvider,
-    SmsReplyPayload, StaticBatteryProvider, StaticTailscaleProvider, TailscaleProvider,
-    TailscaleSnapshot, TransferDirection, TransferSnapshot,
+    normalize_capabilities, ArmadaConfig, ArmadaEvent, ArmadaNode, BatteryState, DiscoverySource,
+    FormFactor, NoopTailscaleProvider, SmsReplyPayload, StaticBatteryProvider,
+    StaticTailscaleProvider, TailscaleProvider, TailscaleSnapshot, TransferDirection,
+    TransferSnapshot,
 };
 use clap::Parser;
 use serde_json::{json, Value};
@@ -74,6 +75,14 @@ struct Args {
     /// Emit single-line JSON events on stdout (tracing goes to stderr)
     #[arg(long, default_value_t = false)]
     json: bool,
+
+    /// Comma-separated advertised capabilities (or "none" for empty)
+    #[arg(long)]
+    capabilities: Option<String>,
+
+    /// Advertised device form factor (phone|tablet|desktop|laptop)
+    #[arg(long)]
+    form_factor: Option<String>,
 }
 
 struct StdoutWriter {
@@ -200,6 +209,8 @@ fn event_to_json(event: &ArmadaEvent) -> Value {
             device_type,
             addr,
             source,
+            capabilities,
+            form_factor,
         } => json!({
             "event": "discovered",
             "device_id": device_id,
@@ -207,6 +218,8 @@ fn event_to_json(event: &ArmadaEvent) -> Value {
             "device_type": device_type,
             "addr": addr.to_string(),
             "source": source_str(*source),
+            "capabilities": capabilities,
+            "form_factor": form_factor,
         }),
         ArmadaEvent::DiscoveryLost { device_id, source } => json!({
             "event": "discovery_lost",
@@ -222,6 +235,7 @@ fn event_to_json(event: &ArmadaEvent) -> Value {
             device_id,
             device_name,
             device_type,
+            form_factor,
             verification_code,
             cert_fingerprint,
         } => json!({
@@ -229,6 +243,7 @@ fn event_to_json(event: &ArmadaEvent) -> Value {
             "device_id": device_id,
             "device_name": device_name,
             "device_type": device_type,
+            "form_factor": form_factor,
             "verification_code": verification_code,
             "cert_fingerprint": cert_fingerprint,
         }),
@@ -268,6 +283,16 @@ fn event_to_json(event: &ArmadaEvent) -> Value {
         ArmadaEvent::TailscaleStatusChanged { status } => json!({
             "event": "tailscale_status_changed",
             "status": status,
+        }),
+        ArmadaEvent::CapabilitiesUpdated {
+            device_id,
+            capabilities,
+            form_factor,
+        } => json!({
+            "event": "capabilities_updated",
+            "device_id": device_id,
+            "capabilities": capabilities,
+            "form_factor": form_factor,
         }),
         ArmadaEvent::BatteryUpdated { device_id, battery } => json!({
             "event": "battery_updated",
@@ -400,6 +425,8 @@ async fn handle_command(
                 "device_id": info.device_id,
                 "device_name": info.device_name,
                 "device_type": info.device_type,
+                "capabilities": info.capabilities,
+                "form_factor": info.form_factor,
                 "tcp_port": info.tcp_port,
                 "udp_port": info.udp_port,
                 "cert_fingerprint": info.cert_fingerprint,
@@ -861,6 +888,29 @@ async fn handle_command(
                 }
             }
         }
+        "set-capabilities" => {
+            if rest.len() != 1 {
+                writer
+                    .command_result(
+                        cmd,
+                        false,
+                        Value::Null,
+                        Some("usage: set-capabilities <csv|none>".into()),
+                    )
+                    .await;
+                return false;
+            }
+            let raw = rest[0].trim();
+            let caps = if raw.is_empty() || raw.eq_ignore_ascii_case("none") {
+                Vec::new()
+            } else {
+                normalize_capabilities(raw.split(','))
+            };
+            node.set_capabilities(caps.clone()).await;
+            writer
+                .command_result(cmd, true, json!({ "capabilities": caps }), None)
+                .await;
+        }
         "network-changed" => {
             node.on_network_changed().await;
             writer.command_result(cmd, true, Value::Null, None).await;
@@ -914,6 +964,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut config = ArmadaConfig::with_dirs(args.name, data_dir, download_dir);
     config.device_type = armada_core::DeviceType::Linux;
+    if let Some(raw_caps) = args.capabilities {
+        let trimmed = raw_caps.trim();
+        config.capabilities = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+            Vec::new()
+        } else {
+            normalize_capabilities(trimmed.split(','))
+        };
+    }
+    if let Some(raw_ff) = args.form_factor {
+        let ff = FormFactor::from_wire_str(&raw_ff).ok_or_else(|| {
+            format!("invalid --form-factor '{raw_ff}': expected phone|tablet|desktop|laptop")
+        })?;
+        config.form_factor = Some(ff);
+    }
     config.tcp_port = args.port;
     config.udp_port = args.udp_port;
     config.enable_udp = !args.no_udp;
@@ -971,6 +1035,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "device_id": info.device_id,
             "device_name": info.device_name,
             "device_type": info.device_type,
+            "capabilities": info.capabilities,
+            "form_factor": info.form_factor,
             "tcp_port": info.tcp_port,
             "udp_port": info.udp_port,
             "cert_fingerprint": info.cert_fingerprint,

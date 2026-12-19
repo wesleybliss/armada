@@ -21,6 +21,7 @@ data class ArmadaUiState(
     val transfers: List<TransferSnapshot> = emptyList(),
     val messages: List<MessageRecord> = emptyList(),
     val settings: AndroidSettings = AndroidSettings(),
+    val hasTelephonySms: Boolean = true,
     val lastError: String? = null,
 )
 

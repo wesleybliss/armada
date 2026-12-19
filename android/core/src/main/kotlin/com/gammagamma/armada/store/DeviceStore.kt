@@ -3,7 +3,9 @@ package com.gammagamma.armada.store
 import com.gammagamma.armada.crypto.atomicWrite
 import com.gammagamma.armada.protocol.ArmadaJson
 import com.gammagamma.armada.protocol.DeviceType
+import com.gammagamma.armada.protocol.FormFactor
 import com.gammagamma.armada.protocol.HostPort
+import com.gammagamma.armada.protocol.normalizeCapabilities
 import com.gammagamma.armada.tailscale.isTailscaleHost
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -24,6 +26,8 @@ data class PairedDeviceRecord(
     @SerialName("paired_at_ms") val pairedAtMs: Long,
     @SerialName("last_seen_ms") val lastSeenMs: Long? = null,
     @SerialName("tailscale_address") val tailscaleAddress: HostPort? = null,
+    val capabilities: List<String>? = null,
+    @SerialName("form_factor") val formFactor: FormFactor? = null,
 ) {
     fun withRecordedAddress(addr: HostPort): PairedDeviceRecord {
         val updated = listOf(addr) + knownAddresses.filterNot { it == addr }
@@ -38,6 +42,21 @@ data class PairedDeviceRecord(
         tailscaleAddress = addr,
         lastSeenMs = System.currentTimeMillis(),
     )
+
+    fun withMetadata(
+        deviceName: String? = null,
+        capabilities: List<String>? = null,
+        formFactor: FormFactor? = null,
+    ): PairedDeviceRecord {
+        val nextName = deviceName?.takeIf { it.isNotEmpty() } ?: this.deviceName
+        val nextCaps = capabilities?.let { normalizeCapabilities(it) } ?: this.capabilities
+        val nextForm = formFactor?.normalizedOrNull() ?: this.formFactor?.normalizedOrNull()
+        return copy(
+            deviceName = nextName,
+            capabilities = nextCaps,
+            formFactor = nextForm,
+        )
+    }
 }
 
 interface PairedDeviceStore {
@@ -47,6 +66,12 @@ interface PairedDeviceStore {
     suspend fun upsert(record: PairedDeviceRecord)
     suspend fun recordAddress(deviceId: String, addr: HostPort)
     suspend fun recordTailscaleAddress(deviceId: String, addr: HostPort)
+    suspend fun recordMetadata(
+        deviceId: String,
+        deviceName: String?,
+        capabilities: List<String>?,
+        formFactor: FormFactor?,
+    )
     suspend fun remove(deviceId: String): PairedDeviceRecord?
 }
 
@@ -112,6 +137,23 @@ class AtomicFilePairedDeviceStore(private val dataDir: File) : PairedDeviceStore
             val cur = records[deviceId] ?: return@withLock
             records[deviceId] = cur.withTailscaleAddress(addr)
             persistLocked()
+        }
+    }
+
+    override suspend fun recordMetadata(
+        deviceId: String,
+        deviceName: String?,
+        capabilities: List<String>?,
+        formFactor: FormFactor?,
+    ) {
+        mutex.withLock {
+            ensureLoadedLocked()
+            val cur = records[deviceId] ?: return@withLock
+            val next = cur.withMetadata(deviceName, capabilities, formFactor)
+            if (next != cur) {
+                records[deviceId] = next
+                persistLocked()
+            }
         }
     }
 

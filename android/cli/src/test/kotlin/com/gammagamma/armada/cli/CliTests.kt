@@ -13,6 +13,7 @@ import com.gammagamma.armada.protocol.ArmadaJson
 import com.gammagamma.armada.protocol.BatteryState
 import com.gammagamma.armada.protocol.ConnectionState
 import com.gammagamma.armada.protocol.DeviceType
+import com.gammagamma.armada.protocol.FormFactor
 import com.gammagamma.armada.protocol.HostPort
 import com.gammagamma.armada.protocol.SharedUrlRecord
 import com.gammagamma.armada.store.AtomicFilePairedDeviceStore
@@ -130,6 +131,19 @@ class CliTests {
             tsRes.options.tailscalePeers,
         )
         assertEquals("100.80.34.26", tsRes.options.tailscaleSelfIp)
+
+        val capRes = parseArgs(
+            arrayOf(
+                "--capabilities", "files,messages,share_url",
+                "--form-factor", "tablet",
+            ),
+        ) as ParseResult.Success
+        assertEquals(listOf("files", "messages", "share_url"), capRes.options.capabilities)
+        assertEquals(FormFactor.TABLET, capRes.options.formFactor)
+
+        val noneCapRes = parseArgs(arrayOf("--capabilities", "none")) as ParseResult.Success
+        assertTrue(noneCapRes.options.capabilities.isEmpty())
+        assertTrue(parseArgs(arrayOf("--form-factor", "spaceship")) is ParseResult.Error)
     }
 
     @Test
@@ -261,6 +275,14 @@ class CliTests {
         val tFail = eventToJson(ArmadaEvent.TransferFailed(snap))
         assertEquals("transfer_failed", tFail["event"]?.jsonPrimitive?.content)
         assertEquals("boom", tFail["error"]?.jsonPrimitive?.content)
+
+        val capUp = eventToJson(
+            ArmadaEvent.CapabilitiesUpdated("d2", listOf("files", "sms"), FormFactor.PHONE),
+        )
+        assertEquals("capabilities_updated", capUp["event"]?.jsonPrimitive?.content)
+        assertEquals("d2", capUp["device_id"]?.jsonPrimitive?.content)
+        assertEquals(listOf("files", "sms"), capUp["capabilities"]?.jsonArray?.map { it.jsonPrimitive.content })
+        assertEquals("phone", capUp["form_factor"]?.jsonPrimitive?.content)
     }
 
     @Test
@@ -409,6 +431,8 @@ class CliTests {
             assertTrue(executeCommand("share-url ${infoB.deviceId} file:///etc/passwd", mgrA, emitterA))
 
             assertTrue(executeCommand("peers", mgrA, emitterA))
+            assertTrue(executeCommand("set-capabilities files,messages", mgrA, emitterA))
+            assertTrue(executeCommand("set-capabilities none", mgrA, emitterA))
             assertTrue(executeCommand("battery none false", mgrA, emitterA))
             assertTrue(executeCommand("network-changed", mgrA, emitterA))
             assertTrue(executeCommand("discover", mgrA, emitterA))

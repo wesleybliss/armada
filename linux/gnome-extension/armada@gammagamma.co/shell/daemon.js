@@ -2,6 +2,8 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 
+import { deviceSupportsSms } from './helpers.js';
+
 export const DAEMON_BUS_NAME = 'com.gammagamma.armada.Daemon';
 export const DAEMON_OBJECT_PATH = '/com/gammagamma/armada/Daemon';
 export const DAEMON_INTERFACE = 'com.gammagamma.armada.Daemon';
@@ -268,6 +270,7 @@ export const ArmadaDaemonClient = GObject.registerClass({
         this._devices = devices;
 
         const seenIds = new Set();
+        let unreadCleared = false;
         for (const dev of devices) {
             if (!dev?.device_id)
                 continue;
@@ -275,18 +278,27 @@ export const ArmadaDaemonClient = GObject.registerClass({
             if (!dev.pending_pairing)
                 this._explicitPending.delete(dev.device_id);
 
-            if (dev.paired && dev.device_type === 'android' && !this._seededSmsDevices.has(dev.device_id)) {
+            const canSms = deviceSupportsSms(dev);
+            if (dev.paired && canSms && !this._seededSmsDevices.has(dev.device_id)) {
                 this._seededSmsDevices.add(dev.device_id);
                 this._fetchSmsConversations(dev.device_id);
+            } else if ((!dev.paired || !canSms) && this._seededSmsDevices.has(dev.device_id)) {
+                this._seededSmsDevices.delete(dev.device_id);
+                if (this._unreadByDevice.delete(dev.device_id))
+                    unreadCleared = true;
             }
         }
 
         for (const id of Array.from(this._seededSmsDevices)) {
             if (!seenIds.has(id)) {
                 this._seededSmsDevices.delete(id);
-                this._unreadByDevice.delete(id);
+                if (this._unreadByDevice.delete(id))
+                    unreadCleared = true;
             }
         }
+
+        if (unreadCleared)
+            this.emit('unread-changed');
 
         this._rebuildPendingPairs();
         this.emit('devices-changed');

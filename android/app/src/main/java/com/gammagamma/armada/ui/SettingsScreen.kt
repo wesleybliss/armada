@@ -166,7 +166,15 @@ fun SettingsScreen(
                         Icon(Icons.Default.Sms, contentDescription = null)
                     },
                     headlineContent = { Text("Mirror SMS & RCS Notifications") },
-                    supportingContent = { Text("Forward incoming texts and reply from Linux") },
+                    supportingContent = {
+                        Text(
+                            if (state.hasTelephonySms) {
+                                "Forward incoming texts and reply from Linux"
+                            } else {
+                                "This device has no cellular radio; enable only if forwarding texts from another device"
+                            },
+                        )
+                    },
                     trailingContent = {
                         Switch(
                             checked = state.settings.mirrorSmsNotifications,
@@ -175,41 +183,43 @@ fun SettingsScreen(
                     },
                 )
             }
-            item(key = "sms_notif_access") {
-                ListItem(
-                    leadingContent = {
-                        Icon(Icons.Default.Notifications, contentDescription = null)
-                    },
-                    headlineContent = { Text("Notification Access") },
-                    supportingContent = {
-                        Text(
-                            if (notificationAccessGranted) {
-                                "Granted (captures RCS, group chats & inline reply)"
-                            } else {
-                                "Tap to enable in Android settings (needed for RCS & quick reply). On sideloaded APKs, allow restricted settings in App info first."
-                            },
-                        )
-                    },
-                    modifier = Modifier.clickable(onClick = onOpenNotificationAccessSettings),
-                )
-            }
-            item(key = "sms_perms") {
-                ListItem(
-                    leadingContent = {
-                        Icon(Icons.Default.Sms, contentDescription = null)
-                    },
-                    headlineContent = { Text("SMS & Contacts Access") },
-                    supportingContent = {
-                        Text(
-                            if (smsPermissionsGranted) {
-                                "Granted (full chat history, contact avatars & SMS fallback)"
-                            } else {
-                                "Tap to grant SMS & Contacts permissions for history and fallback send"
-                            },
-                        )
-                    },
-                    modifier = Modifier.clickable(onClick = onRequestSmsPermissions),
-                )
+            if (state.hasTelephonySms || state.settings.mirrorSmsNotifications) {
+                item(key = "sms_notif_access") {
+                    ListItem(
+                        leadingContent = {
+                            Icon(Icons.Default.Notifications, contentDescription = null)
+                        },
+                        headlineContent = { Text("Notification Access") },
+                        supportingContent = {
+                            Text(
+                                if (notificationAccessGranted) {
+                                    "Granted (captures RCS, group chats & inline reply)"
+                                } else {
+                                    "Tap to enable in Android settings (needed for RCS & quick reply). On sideloaded APKs, allow restricted settings in App info first."
+                                },
+                            )
+                        },
+                        modifier = Modifier.clickable(onClick = onOpenNotificationAccessSettings),
+                    )
+                }
+                item(key = "sms_perms") {
+                    ListItem(
+                        leadingContent = {
+                            Icon(Icons.Default.Sms, contentDescription = null)
+                        },
+                        headlineContent = { Text("SMS & Contacts Access") },
+                        supportingContent = {
+                            Text(
+                                if (smsPermissionsGranted) {
+                                    "Granted (full chat history, contact avatars & SMS fallback)"
+                                } else {
+                                    "Tap to grant SMS & Contacts permissions for history and fallback send"
+                                },
+                            )
+                        },
+                        modifier = Modifier.clickable(onClick = onRequestSmsPermissions),
+                    )
+                }
             }
 
             item(key = "div_2") { HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp)) }

@@ -66,6 +66,8 @@ impl DaemonDbus {
             "device_id": info.device_id,
             "device_name": info.device_name,
             "device_type": info.device_type,
+            "capabilities": info.capabilities,
+            "form_factor": info.form_factor,
             "tcp_port": info.tcp_port,
             "udp_port": info.udp_port,
             "cert_fingerprint": info.cert_fingerprint,
@@ -668,7 +670,8 @@ pub fn spawn_dbus_event_bridge(
                 | ArmadaEvent::Paired { .. }
                 | ArmadaEvent::PairingRejected { .. }
                 | ArmadaEvent::Unpaired { .. }
-                | ArmadaEvent::BatteryUpdated { .. } => {
+                | ArmadaEvent::BatteryUpdated { .. }
+                | ArmadaEvent::CapabilitiesUpdated { .. } => {
                     let peers = node.list_peers().await;
                     if let Ok(json_str) = serde_json::to_string(&peers) {
                         if let Err(e) = DaemonDbus::devices_changed(emitter, &json_str).await {
@@ -680,6 +683,7 @@ pub fn spawn_dbus_event_bridge(
                     device_id,
                     device_name,
                     device_type,
+                    form_factor,
                     verification_code,
                     cert_fingerprint,
                 } => {
@@ -687,6 +691,7 @@ pub fn spawn_dbus_event_bridge(
                         "device_id": device_id,
                         "device_name": device_name,
                         "device_type": device_type,
+                        "form_factor": form_factor,
                         "verification_code": verification_code,
                         "cert_fingerprint": cert_fingerprint,
                         "incoming": true,
@@ -947,6 +952,8 @@ pub fn spawn_dbus_event_bridge(
                         "device_id": info.device_id,
                         "device_name": info.device_name,
                         "device_type": info.device_type,
+                        "capabilities": info.capabilities,
+                        "form_factor": info.form_factor,
                         "tcp_port": info.tcp_port,
                         "udp_port": info.udp_port,
                         "cert_fingerprint": info.cert_fingerprint,

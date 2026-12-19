@@ -44,6 +44,9 @@ import com.gammagamma.armada.platform.AndroidBatteryProvider
 import com.gammagamma.armada.platform.AndroidNetworkMonitor
 import com.gammagamma.armada.platform.AndroidTailscaleProvider
 import com.gammagamma.armada.platform.NsdMdnsProvider
+import com.gammagamma.armada.platform.computeAndroidCapabilities
+import com.gammagamma.armada.platform.detectFormFactor
+import com.gammagamma.armada.platform.detectHasTelephonySms
 import com.gammagamma.armada.protocol.ConnectionState
 import com.gammagamma.armada.protocol.DeviceType
 import com.gammagamma.armada.protocol.SmsConversationsResponsePayload
@@ -107,6 +110,9 @@ class ArmadaForegroundService : Service(), ArmadaController {
     @Volatile
     private var latestSettings = AndroidSettings()
 
+    @Volatile
+    private var hasTelephonySms: Boolean = true
+
     @Synchronized
     private fun getOrCreateDb(): ArmadaMessageDatabase =
         messageDb ?: ArmadaMessageDatabase.open(applicationContext).also { messageDb = it }
@@ -130,15 +136,31 @@ class ArmadaForegroundService : Service(), ArmadaController {
         val tailscaleProvider = AndroidTailscaleProvider(applicationContext)
         val outputSink = AndroidDownloadsOutputSink(applicationContext) { latestSettings.downloadLocation }
 
+        val detectedTelephonySms = detectHasTelephonySms(applicationContext)
+        hasTelephonySms = detectedTelephonySms
+        val localFormFactor = detectFormFactor(applicationContext)
         val deviceName = defaultAndroidDeviceName()
-        settingsRepo = SettingsRepository(applicationContext, deviceName)
-        latestSettings = AndroidSettings(deviceName = deviceName)
+        settingsRepo = SettingsRepository(
+            context = applicationContext,
+            defaultName = deviceName,
+            defaultMirrorSms = detectedTelephonySms,
+        )
+        latestSettings = AndroidSettings(
+            deviceName = deviceName,
+            mirrorSmsNotifications = detectedTelephonySms,
+        )
+        _uiState.value = _uiState.value.copy(
+            settings = latestSettings,
+            hasTelephonySms = detectedTelephonySms,
+        )
         smsRepo = SmsContentRepository(applicationContext, SmsAvatarHelper(applicationContext))
         smsDispatcher = SmsReplyDispatcher(applicationContext, smsRepo)
         manager = ArmadaManager(
             config = ArmadaConfig(
                 deviceName = deviceName,
                 deviceType = DeviceType.ANDROID,
+                capabilities = computeAndroidCapabilities(detectedTelephonySms),
+                formFactor = localFormFactor,
             ),
             identityStore = identityStore,
             pairedStore = pairedStore,
@@ -164,6 +186,7 @@ class ArmadaForegroundService : Service(), ArmadaController {
                 if (initial.messageStorage == MessageStorageMode.DATABASE) {
                     manager.setMessageStore(RoomMessageStore(getOrCreateDb().messageDao()))
                 }
+                manager.setCapabilities(computeAndroidCapabilities(initial.mirrorSmsNotifications))
                 manager.setTailscaleEnabled(initial.enableTailscale)
                 manager.start()
                 managerStarted = true
@@ -190,6 +213,7 @@ class ArmadaForegroundService : Service(), ArmadaController {
                     transfers = snap.transfers,
                     messages = snap.messages,
                     settings = settings,
+                    hasTelephonySms = hasTelephonySms,
                     lastError = prevErr,
                 )
             }.collect { updated ->
@@ -435,7 +459,11 @@ class ArmadaForegroundService : Service(), ArmadaController {
     override fun setMirrorSmsNotifications(enabled: Boolean) {
         scope.launch {
             runCatching {
-                settingsRepo.update { it.copy(mirrorSmsNotifications = enabled) }
+                val updated = settingsRepo.setMirrorSmsNotifications(enabled)
+                latestSettings = updated
+                if (managerStarted) {
+                    manager.setCapabilities(computeAndroidCapabilities(enabled))
+                }
             }.onFailure { setError(it.message ?: "Failed to update settings") }
         }
     }

@@ -10,7 +10,7 @@ use libadwaita as adw;
 
 use crate::dbus_client::DaemonCommand;
 use crate::models::{
-    ConnectionState, DeviceType, PeerSnapshot, SmsConversation, SmsDeviceCapabilities, SmsMessage,
+    ConnectionState, PeerSnapshot, SmsConversation, SmsDeviceCapabilities, SmsMessage,
     SmsStyleKind, SmsStyleSpan, SmsTransport, MAX_TEXT_MESSAGE_BYTES,
 };
 use crate::ui::{
@@ -131,10 +131,10 @@ fn apply_avatar(avatar: &adw::Avatar, name: &str, avatar_path: Option<&str>) {
     }
 }
 
-fn android_paired_peers(peers: &[PeerSnapshot]) -> Vec<PeerSnapshot> {
+fn sms_capable_paired_peers(peers: &[PeerSnapshot]) -> Vec<PeerSnapshot> {
     let mut list: Vec<PeerSnapshot> = peers
         .iter()
-        .filter(|p| p.paired && p.device_type == DeviceType::Android)
+        .filter(|p| p.paired && p.supports_sms())
         .cloned()
         .collect();
     list.sort_by(|a, b| {
@@ -148,12 +148,17 @@ fn android_paired_peers(peers: &[PeerSnapshot]) -> Vec<PeerSnapshot> {
 fn resolve_target_device(h: &UiHandles, requested: Option<&str>) -> Option<String> {
     let st = h.state.borrow();
     if let Some(req) = requested {
-        if st.devices.iter().any(|d| d.device_id == req) || st.sms.conversations_by_device.contains_key(req) {
+        if st
+            .devices
+            .iter()
+            .any(|d| d.device_id == req && d.supports_sms())
+            || st.sms.conversations_by_device.contains_key(req)
+        {
             return Some(req.to_string());
         }
     }
-    let androids = android_paired_peers(&st.devices);
-    androids.first().map(|d| d.device_id.clone())
+    let sms_peers = sms_capable_paired_peers(&st.devices);
+    sms_peers.first().map(|d| d.device_id.clone())
 }
 
 pub fn open_sms_window(
@@ -209,7 +214,7 @@ pub fn open_sms_window(
     sidebar_header.pack_start(&refresh_btn);
     sidebar_header.pack_end(&devices_btn);
 
-    let device_dropdown = gtk::DropDown::from_strings(&["No Android phone paired"]);
+    let device_dropdown = gtk::DropDown::from_strings(&["No SMS-capable device paired"]);
     device_dropdown.set_margin_start(10);
     device_dropdown.set_margin_end(10);
     device_dropdown.set_margin_top(6);
@@ -750,14 +755,24 @@ pub fn sync_sms_window(h: &UiHandles) {
         return;
     };
 
-    let (online, androids, selected_dev, selected_tk, convs, caps, msgs) = {
+    let (online, sms_peers, selected_dev, selected_tk, convs, caps, msgs) = {
         let st = h.state.borrow();
-        let androids = android_paired_peers(&st.devices);
+        let sms_peers = sms_capable_paired_peers(&st.devices);
         let mut sel_dev = open.selected_device_id.borrow().clone();
-        if sel_dev.is_none() || (!androids.is_empty() && !androids.iter().any(|p| Some(&p.device_id) == sel_dev.as_ref())) {
-            if let Some(first) = androids.first() {
-                sel_dev = Some(first.device_id.clone());
-                *open.selected_device_id.borrow_mut() = sel_dev.clone();
+        let sel_invalid = match sel_dev.as_deref() {
+            None => true,
+            Some(did) if !sms_peers.is_empty() => !sms_peers.iter().any(|p| p.device_id == did),
+            Some(did) => st
+                .devices
+                .iter()
+                .find(|p| p.device_id == did)
+                .is_some_and(|p| !p.supports_sms()),
+        };
+        if sel_invalid {
+            sel_dev = sms_peers.first().map(|p| p.device_id.clone());
+            *open.selected_device_id.borrow_mut() = sel_dev.clone();
+            if sel_dev.is_none() {
+                *open.selected_thread_key.borrow_mut() = None;
             }
         }
         let convs = sel_dev
@@ -785,19 +800,19 @@ pub fn sync_sms_window(h: &UiHandles) {
                 .unwrap_or_default(),
             _ => Vec::new(),
         };
-        (st.online, androids, sel_dev, sel_tk, convs, caps, msgs)
+        (st.online, sms_peers, sel_dev, sel_tk, convs, caps, msgs)
     };
 
     // Update device dropdown
     open.syncing_dropdown.set(true);
-    let ids: Vec<String> = androids.iter().map(|p| p.device_id.clone()).collect();
-    let labels: Vec<String> = androids
+    let ids: Vec<String> = sms_peers.iter().map(|p| p.device_id.clone()).collect();
+    let labels: Vec<String> = sms_peers
         .iter()
         .map(|p| format!("{} ({})", p.device_name, p.state.label()))
         .collect();
     if labels.is_empty() {
         open.device_dropdown
-            .set_model(Some(&gtk::StringList::new(&["No Android phone paired"])));
+            .set_model(Some(&gtk::StringList::new(&["No SMS-capable device paired"])));
         open.device_dropdown.set_visible(false);
     } else {
         let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
@@ -831,7 +846,7 @@ pub fn sync_sms_window(h: &UiHandles) {
         }
     } else {
         open.banner
-            .set_title("Pair an Android phone in Armada to mirror SMS & RCS.");
+            .set_title("Pair an SMS-capable device in Armada to mirror SMS & RCS.");
         open.banner.set_revealed(true);
     }
 

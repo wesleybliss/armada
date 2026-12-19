@@ -25,6 +25,35 @@ impl DeviceType {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum FormFactor {
+    Phone,
+    Tablet,
+    Desktop,
+    Laptop,
+    #[serde(other)]
+    Unknown,
+}
+
+impl FormFactor {
+    pub fn normalize(self) -> Option<Self> {
+        match self {
+            Self::Unknown => None,
+            other => Some(other),
+        }
+    }
+}
+
+pub fn device_icon_name(device_type: DeviceType, form_factor: Option<FormFactor>) -> &'static str {
+    match form_factor.and_then(FormFactor::normalize) {
+        Some(FormFactor::Tablet) => "tablet-symbolic",
+        Some(FormFactor::Phone) => "phone-symbolic",
+        Some(FormFactor::Desktop | FormFactor::Laptop) => "computer-symbolic",
+        None | Some(FormFactor::Unknown) => device_type.icon_name(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ConnectionState {
     Disconnected,
     Connecting,
@@ -89,9 +118,17 @@ pub struct PendingPairInfo {
     pub device_id: String,
     pub device_name: String,
     pub device_type: DeviceType,
+    #[serde(default)]
+    pub form_factor: Option<FormFactor>,
     pub verification_code: String,
     pub cert_fingerprint: String,
     pub incoming: bool,
+}
+
+impl PendingPairInfo {
+    pub fn icon_name(&self) -> &'static str {
+        device_icon_name(self.device_type, self.form_factor)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -135,6 +172,10 @@ pub struct PeerSnapshot {
     pub device_id: String,
     pub device_name: String,
     pub device_type: DeviceType,
+    #[serde(default)]
+    pub capabilities: Option<Vec<String>>,
+    #[serde(default)]
+    pub form_factor: Option<FormFactor>,
     pub paired: bool,
     pub state: ConnectionState,
     #[serde(default)]
@@ -152,11 +193,28 @@ pub struct PeerSnapshot {
     pub pending_pairing: Option<PendingPairInfo>,
 }
 
+impl PeerSnapshot {
+    pub fn supports_sms(&self) -> bool {
+        match &self.capabilities {
+            Some(caps) => caps.iter().any(|c| c == "sms"),
+            None => self.device_type == DeviceType::Android,
+        }
+    }
+
+    pub fn icon_name(&self) -> &'static str {
+        device_icon_name(self.device_type, self.form_factor)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct LocalInfo {
     pub device_id: String,
     pub device_name: String,
     pub device_type: DeviceType,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub form_factor: Option<FormFactor>,
     pub tcp_port: u16,
     pub udp_port: Option<u16>,
     pub cert_fingerprint: String,

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
 use crate::identity::atomic_write;
-use crate::protocol::{now_ms, DeviceType};
+use crate::protocol::{normalize_capabilities, now_ms, DeviceType, FormFactor};
 use crate::tailscale::is_tailscale_ip;
 
 pub const MAX_KNOWN_ADDRESSES: usize = 5;
@@ -28,6 +28,10 @@ pub struct PairedDeviceRecord {
     pub paired_at_ms: i64,
     #[serde(default)]
     pub last_seen_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form_factor: Option<FormFactor>,
 }
 
 impl PairedDeviceRecord {
@@ -45,6 +49,35 @@ impl PairedDeviceRecord {
         self.tailscale_address = Some(addr);
         self.last_seen_ms = Some(now_ms());
     }
+
+    pub fn record_metadata(
+        &mut self,
+        device_name: Option<&str>,
+        capabilities: Option<Vec<String>>,
+        form_factor: Option<FormFactor>,
+    ) -> bool {
+        let mut changed = false;
+        if let Some(name) = device_name {
+            if !name.is_empty() && self.device_name != name {
+                self.device_name = name.to_string();
+                changed = true;
+            }
+        }
+        if let Some(caps) = capabilities {
+            let norm = normalize_capabilities(caps);
+            if self.capabilities.as_ref() != Some(&norm) {
+                self.capabilities = Some(norm);
+                changed = true;
+            }
+        }
+        if let Some(ff) = form_factor.and_then(FormFactor::normalize) {
+            if self.form_factor != Some(ff) {
+                self.form_factor = Some(ff);
+                changed = true;
+            }
+        }
+        changed
+    }
 }
 
 pub trait PairedDeviceStore: Send + Sync {
@@ -56,6 +89,13 @@ pub trait PairedDeviceStore: Send + Sync {
     fn upsert(&self, record: PairedDeviceRecord) -> Result<()>;
     fn record_address(&self, device_id: &str, addr: SocketAddr) -> Result<()>;
     fn record_tailscale_address(&self, device_id: &str, addr: SocketAddr) -> Result<()>;
+    fn record_metadata(
+        &self,
+        device_id: &str,
+        device_name: Option<&str>,
+        capabilities: Option<Vec<String>>,
+        form_factor: Option<FormFactor>,
+    ) -> Result<()>;
     fn remove(&self, device_id: &str) -> Result<Option<PairedDeviceRecord>>;
 }
 
@@ -137,6 +177,22 @@ impl PairedDeviceStore for FilePairedDeviceStore {
         if let Some(rec) = map.get_mut(device_id) {
             rec.record_tailscale_address(addr);
             self.persist_locked(&map)?;
+        }
+        Ok(())
+    }
+
+    fn record_metadata(
+        &self,
+        device_id: &str,
+        device_name: Option<&str>,
+        capabilities: Option<Vec<String>>,
+        form_factor: Option<FormFactor>,
+    ) -> Result<()> {
+        let mut map = self.records.write().expect("store lock poisoned");
+        if let Some(rec) = map.get_mut(device_id) {
+            if rec.record_metadata(device_name, capabilities, form_factor) {
+                self.persist_locked(&map)?;
+            }
         }
         Ok(())
     }

@@ -827,6 +827,115 @@ class ArmadaInteropTests(unittest.TestCase):
         )
         self.assertEqual(peer_r_on_k["active_transport"], "lan")
 
+    def test_15_capabilities_and_form_factor_discovery_persistence_and_live_update(self) -> None:
+        r_data = self.tmp / "r_data"
+        r_dl = self.tmp / "r_dl"
+        k_data = self.tmp / "k_data"
+        k_dl = self.tmp / "k_dl"
+
+        rust, r_info = self.spawn_rust(
+            "fedora-laptop",
+            r_data,
+            r_dl,
+            ["--port", "0", "--udp-port", "0", "--form-factor", "laptop"],
+        )
+        self.assertEqual(r_info["form_factor"], "laptop")
+        self.assertEqual(r_info["capabilities"], ["files", "messages", "share_url"])
+        r_udp = r_info["udp_port"]
+
+        kotlin, k_info = self.spawn_kotlin(
+            "galaxy-tab",
+            k_data,
+            k_dl,
+            [
+                "--port", "0",
+                "--udp-port", "0",
+                "--udp-target", f"127.0.0.1:{r_udp}",
+                "--capabilities", "files,messages,share_url",
+                "--form-factor", "tablet",
+            ],
+        )
+        self.assertEqual(k_info["form_factor"], "tablet")
+        self.assertEqual(k_info["capabilities"], ["files", "messages", "share_url"])
+
+        disc_r, _ = rust.wait_for(
+            lambda e: e.get("event") == "discovered" and e.get("device_id") == k_info["device_id"],
+            timeout=10.0,
+        )
+        self.assertEqual(disc_r["form_factor"], "tablet")
+        self.assertEqual(disc_r["capabilities"], ["files", "messages", "share_url"])
+
+        disc_k, _ = kotlin.wait_for(
+            lambda e: e.get("event") == "discovered" and e.get("device_id") == r_info["device_id"],
+            timeout=10.0,
+        )
+        self.assertEqual(disc_k["form_factor"], "laptop")
+        self.assertEqual(disc_k["capabilities"], ["files", "messages", "share_url"])
+
+        self.pair_nodes(rust, r_info, kotlin, k_info)
+
+        peers_r = rust.cmd("peers")
+        tab_on_r = next(p for p in peers_r["data"] if p["device_id"] == k_info["device_id"])
+        self.assertEqual(tab_on_r["form_factor"], "tablet")
+        self.assertEqual(tab_on_r["capabilities"], ["files", "messages", "share_url"])
+
+        peers_k = kotlin.cmd("peers")
+        lap_on_k = next(p for p in peers_k["data"] if p["device_id"] == r_info["device_id"])
+        self.assertEqual(lap_on_k["form_factor"], "laptop")
+        self.assertEqual(lap_on_k["capabilities"], ["files", "messages", "share_url"])
+
+        # Stop both; restart Rust alone and verify persisted metadata while tablet is offline
+        kotlin.stop()
+        rust.stop()
+
+        rust2, _ = self.spawn_rust(
+            "fedora-laptop",
+            r_data,
+            r_dl,
+            ["--port", "0", "--no-udp", "--form-factor", "laptop"],
+        )
+        peers_r2 = rust2.cmd("peers")
+        tab_offline = next(p for p in peers_r2["data"] if p["device_id"] == k_info["device_id"])
+        self.assertEqual(tab_offline["form_factor"], "tablet")
+        self.assertEqual(tab_offline["capabilities"], ["files", "messages", "share_url"])
+
+        # Restart Kotlin (connects to Rust via remembered/explicit target) and live-update capabilities
+        r2_info = rust2.cmd("info")["data"]
+        r2_mark = rust2.mark()
+        kotlin2, _ = self.spawn_kotlin(
+            "galaxy-tab",
+            k_data,
+            k_dl,
+            [
+                "--port", "0",
+                "--no-udp",
+                "--capabilities", "files,messages,share_url",
+                "--form-factor", "tablet",
+            ],
+        )
+        conn_res = kotlin2.cmd(f"connect 127.0.0.1:{r2_info['tcp_port']}")
+        self.assertTrue(conn_res["ok"], conn_res)
+        rust2.wait_for(
+            lambda e: e.get("event") == "state_changed"
+            and e.get("device_id") == k_info["device_id"]
+            and e.get("state") == "connected_authenticated",
+            start_idx=r2_mark,
+        )
+
+        r2_cap_mark = rust2.mark()
+        set_res = kotlin2.cmd("set-capabilities files,messages,share_url,sms", cmd_name="set-capabilities")
+        self.assertTrue(set_res["ok"], set_res)
+        cap_ev, _ = rust2.wait_for(
+            lambda e: e.get("event") == "capabilities_updated" and e.get("device_id") == k_info["device_id"],
+            start_idx=r2_cap_mark,
+        )
+        self.assertEqual(cap_ev["capabilities"], ["files", "messages", "share_url", "sms"])
+        self.assertEqual(cap_ev["form_factor"], "tablet")
+
+        peers_r2_after = rust2.cmd("peers")
+        tab_updated = next(p for p in peers_r2_after["data"] if p["device_id"] == k_info["device_id"])
+        self.assertEqual(tab_updated["capabilities"], ["files", "messages", "share_url", "sms"])
+
 
 if __name__ == "__main__":
     unittest.main()

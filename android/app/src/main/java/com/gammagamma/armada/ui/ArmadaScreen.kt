@@ -40,12 +40,14 @@ import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Laptop
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material.icons.filled.Sms
+import androidx.compose.material.icons.filled.TabletAndroid
 import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
@@ -101,6 +103,7 @@ import com.gammagamma.armada.manager.PendingPairInfo
 import com.gammagamma.armada.protocol.BatteryState
 import com.gammagamma.armada.protocol.ConnectionState
 import com.gammagamma.armada.protocol.DeviceType
+import com.gammagamma.armada.protocol.FormFactor
 import com.gammagamma.armada.protocol.ProtocolConstants
 import com.gammagamma.armada.service.ArmadaUiState
 import com.gammagamma.armada.store.MessageStorageMode
@@ -531,6 +534,7 @@ fun ArmadaScreen(
         MessagesSheet(
             peerName = peer?.deviceName ?: devId,
             peerType = peer?.deviceType ?: DeviceType.LINUX,
+            peerFormFactor = peer?.formFactor,
             peerState = peer?.state ?: ConnectionState.DISCONNECTED,
             messages = peerMessages,
             onSend = { text -> onSendMessage(devId, text) },
@@ -639,7 +643,7 @@ private fun PendingPairCard(
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                DeviceTypeIcon(pending.deviceType)
+                DeviceTypeIcon(pending.deviceType, pending.formFactor)
                 Spacer(Modifier.width(8.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
@@ -703,7 +707,7 @@ private fun PairedDeviceCard(
                     .padding(bottom = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                DeviceTypeIcon(peer.deviceType)
+                DeviceTypeIcon(peer.deviceType, peer.formFactor)
                 Spacer(Modifier.width(8.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
@@ -831,7 +835,7 @@ private fun NearbyDeviceCard(
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                DeviceTypeIcon(peer.deviceType)
+                DeviceTypeIcon(peer.deviceType, peer.formFactor)
                 Spacer(Modifier.width(8.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
@@ -1013,18 +1017,25 @@ private fun BatteryRow(battery: BatteryState) {
 }
 
 @Composable
-private fun DeviceTypeIcon(type: DeviceType) {
+private fun DeviceTypeIcon(type: DeviceType, formFactor: FormFactor? = null) {
     Icon(
-        imageVector = deviceTypeIcon(type),
-        contentDescription = type.name,
+        imageVector = deviceTypeIcon(type, formFactor),
+        contentDescription = formFactor?.wireName ?: type.name,
         modifier = Modifier.size(28.dp),
     )
 }
 
-private fun deviceTypeIcon(type: DeviceType): ImageVector = when (type) {
-    DeviceType.LINUX -> Icons.Default.Computer
-    DeviceType.ANDROID -> Icons.Default.Smartphone
-}
+private fun deviceTypeIcon(type: DeviceType, formFactor: FormFactor? = null): ImageVector =
+    when (formFactor?.normalizedOrNull()) {
+        FormFactor.TABLET -> Icons.Default.TabletAndroid
+        FormFactor.PHONE -> Icons.Default.Smartphone
+        FormFactor.LAPTOP -> Icons.Default.Laptop
+        FormFactor.DESKTOP -> Icons.Default.Computer
+        FormFactor.UNKNOWN, null -> when (type) {
+            DeviceType.LINUX -> Icons.Default.Computer
+            DeviceType.ANDROID -> Icons.Default.Smartphone
+        }
+    }
 
 @Composable
 private fun ConnectByIpDialog(
@@ -1191,6 +1202,7 @@ private fun formatTimestampHhmm(timestampMs: Long): String {
 private fun MessagesSheet(
     peerName: String,
     peerType: DeviceType,
+    peerFormFactor: FormFactor?,
     peerState: ConnectionState,
     messages: List<MessageRecord>,
     onSend: (String) -> Unit,
@@ -1227,7 +1239,7 @@ private fun MessagesSheet(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                DeviceTypeIcon(peerType)
+                DeviceTypeIcon(peerType, peerFormFactor)
                 Spacer(Modifier.width(8.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(

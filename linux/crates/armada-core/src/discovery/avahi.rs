@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -11,7 +11,10 @@ use zbus::zvariant::OwnedObjectPath;
 use zbus::{Connection, Proxy};
 
 use crate::discovery::{DiscoveredDevice, DiscoveryEvent, DiscoverySource};
-use crate::protocol::{DeviceType, MDNS_SERVICE_TYPE};
+use crate::protocol::{
+    encode_mdns_caps, normalize_capabilities, parse_mdns_caps, DeviceType, FormFactor,
+    MDNS_SERVICE_TYPE,
+};
 
 #[derive(Debug, Clone)]
 pub struct AvahiConfig {
@@ -20,10 +23,14 @@ pub struct AvahiConfig {
     pub device_type: DeviceType,
     pub tcp_port: u16,
     pub fp_prefix: String,
+    pub capabilities: Vec<String>,
+    pub form_factor: Option<FormFactor>,
 }
 
 pub struct AvahiDiscoveryHandle {
     refresh_notify: Arc<Notify>,
+    txt_update_notify: Arc<Notify>,
+    capabilities: Arc<RwLock<Vec<String>>>,
     cancel: CancellationToken,
 }
 
@@ -36,6 +43,14 @@ impl AvahiDiscoveryHandle {
         self.refresh_notify.clone()
     }
 
+    pub fn set_capabilities(&self, caps: Vec<String>) {
+        *self
+            .capabilities
+            .write()
+            .expect("avahi capabilities lock poisoned") = normalize_capabilities(caps);
+        self.txt_update_notify.notify_one();
+    }
+
     pub fn stop(&self) {
         self.cancel.cancel();
     }
@@ -46,17 +61,30 @@ pub fn start_avahi_discovery(
     events_tx: mpsc::Sender<DiscoveryEvent>,
 ) -> AvahiDiscoveryHandle {
     let refresh_notify = Arc::new(Notify::new());
+    let txt_update_notify = Arc::new(Notify::new());
+    let capabilities = Arc::new(RwLock::new(normalize_capabilities(&config.capabilities)));
     let cancel = CancellationToken::new();
 
     let task_cancel = cancel.clone();
     let task_refresh = refresh_notify.clone();
+    let task_txt_update = txt_update_notify.clone();
+    let task_caps = capabilities.clone();
 
     tokio::spawn(async move {
         loop {
             if task_cancel.is_cancelled() {
                 break;
             }
-            if let Err(e) = run_avahi_session(&config, &events_tx, &task_refresh, &task_cancel).await {
+            if let Err(e) = run_avahi_session(
+                &config,
+                &events_tx,
+                &task_refresh,
+                &task_txt_update,
+                &task_caps,
+                &task_cancel,
+            )
+            .await
+            {
                 warn!("avahi mDNS session unavailable/stopped: {e}");
             }
             tokio::select! {
@@ -68,14 +96,40 @@ pub fn start_avahi_discovery(
 
     AvahiDiscoveryHandle {
         refresh_notify,
+        txt_update_notify,
+        capabilities,
         cancel,
     }
+}
+
+fn build_txt_records(config: &AvahiConfig, capabilities: &[String]) -> Vec<Vec<u8>> {
+    let mut txt_records: Vec<Vec<u8>> = vec![
+        b"v=1".to_vec(),
+        format!("id={}", config.device_id).into_bytes(),
+        format!("name={}", config.device_name).into_bytes(),
+        format!(
+            "type={}",
+            match config.device_type {
+                DeviceType::Linux => "linux",
+                DeviceType::Android => "android",
+            }
+        )
+        .into_bytes(),
+        format!("fp={}", config.fp_prefix).into_bytes(),
+        format!("caps={}", encode_mdns_caps(capabilities)).into_bytes(),
+    ];
+    if let Some(form_str) = config.form_factor.and_then(FormFactor::as_wire_str) {
+        txt_records.push(format!("form={form_str}").into_bytes());
+    }
+    txt_records
 }
 
 async fn run_avahi_session(
     config: &AvahiConfig,
     events_tx: &mpsc::Sender<DiscoveryEvent>,
     refresh_notify: &Arc<Notify>,
+    txt_update_notify: &Arc<Notify>,
+    capabilities: &Arc<RwLock<Vec<String>>>,
     cancel: &CancellationToken,
 ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let conn = Connection::system().await?;
@@ -92,20 +146,11 @@ async fn run_avahi_session(
 
     let short_id: String = config.device_id.chars().take(8).collect();
     let service_name = format!("armada-{short_id}");
-    let txt_records: Vec<Vec<u8>> = vec![
-        b"v=1".to_vec(),
-        format!("id={}", config.device_id).into_bytes(),
-        format!("name={}", config.device_name).into_bytes(),
-        format!(
-            "type={}",
-            match config.device_type {
-                DeviceType::Linux => "linux",
-                DeviceType::Android => "android",
-            }
-        )
-        .into_bytes(),
-        format!("fp={}", config.fp_prefix).into_bytes(),
-    ];
+    let cur_caps = capabilities
+        .read()
+        .expect("avahi capabilities lock poisoned")
+        .clone();
+    let txt_records = build_txt_records(config, &cur_caps);
 
     entry_group
         .call::<_, _, ()>(
@@ -144,6 +189,30 @@ async fn run_avahi_session(
                 debug!("refreshing avahi service browser");
                 let _ = browser.call::<_, _, ()>("Free", &()).await;
                 browser = spawn_browser(&conn, &server2, config, events_tx, &known_names).await?;
+            }
+            _ = txt_update_notify.notified() => {
+                let next_caps = capabilities
+                    .read()
+                    .expect("avahi capabilities lock poisoned")
+                    .clone();
+                let next_txt = build_txt_records(config, &next_caps);
+                if let Err(e) = entry_group
+                    .call::<_, _, ()>(
+                        "UpdateServiceTxt",
+                        &(
+                            -1i32,
+                            -1i32,
+                            0u32,
+                            service_name.as_str(),
+                            MDNS_SERVICE_TYPE,
+                            "",
+                            next_txt,
+                        ),
+                    )
+                    .await
+                {
+                    debug!("avahi UpdateServiceTxt failed: {e}");
+                }
             }
         }
     }
@@ -326,6 +395,10 @@ async fn resolve_avahi_service(
                 _ => DeviceType::Linux,
             };
             let fp_prefix = meta.get("fp").cloned().unwrap_or_default();
+            let capabilities = meta.get("caps").map(|raw| parse_mdns_caps(raw));
+            let form_factor = meta
+                .get("form")
+                .and_then(|raw| FormFactor::from_wire_str(raw));
             known_names.lock().await.insert(svc_name, device_id.clone());
             let _ = events_tx
                 .send(DiscoveryEvent::Found(DiscoveredDevice {
@@ -335,6 +408,8 @@ async fn resolve_avahi_service(
                     addr: SocketAddr::new(ip, port),
                     fp_prefix,
                     source: DiscoverySource::Mdns,
+                    capabilities,
+                    form_factor,
                 }))
                 .await;
         }

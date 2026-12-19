@@ -28,12 +28,14 @@ use crate::messages::{
 };
 use crate::network::{start_network_monitor, NetworkMonitorHandle};
 use crate::protocol::{
-    normalize_share_title, now_ms, read_control_message, validate_share_url, write_control_message,
-    BatteryState, BatteryStatusPayload, ConnectionState, ControlMessage, DeviceType, ErrorPayload,
-    FileAcceptPayload, FileCancelPayload, FileCompletePayload, FileOfferItem, FileOfferPayload,
-    FileProgressPayload, HelloPayload, PairRequestPayload, PairResponsePayload, PingPayload,
-    PongPayload, ShareUrlPayload, TextMessagePayload, UnpairPayload, DEFAULT_TCP_PORT,
-    DEFAULT_UDP_PORT, PROTOCOL_VERSION, STREAM_CONTROL, STREAM_DATA,
+    default_capabilities_for_device_type, detect_linux_form_factor, normalize_capabilities,
+    normalize_share_title, now_ms, read_control_message, supports_sms, validate_share_url,
+    write_control_message, BatteryState, BatteryStatusPayload, CapabilitiesUpdatedPayload,
+    ConnectionState, ControlMessage, DeviceType, ErrorPayload, FileAcceptPayload,
+    FileCancelPayload, FileCompletePayload, FileOfferItem, FileOfferPayload, FileProgressPayload,
+    FormFactor, HelloPayload, PairRequestPayload, PairResponsePayload, PingPayload, PongPayload,
+    ShareUrlPayload, TextMessagePayload, UnpairPayload, DEFAULT_TCP_PORT, DEFAULT_UDP_PORT,
+    PROTOCOL_VERSION, STREAM_CONTROL, STREAM_DATA,
 };
 use crate::sms::{
     validate_sms_reply_text, SmsConversationsRequestPayload, SmsConversationsResponsePayload,
@@ -68,6 +70,8 @@ fn configure_tcp_socket(tcp: &TcpStream, send_buf_limit: Option<usize>) {
 pub struct ArmadaConfig {
     pub device_name: String,
     pub device_type: DeviceType,
+    pub capabilities: Vec<String>,
+    pub form_factor: Option<FormFactor>,
     pub data_dir: PathBuf,
     pub download_dir: PathBuf,
     pub tcp_port: u16,
@@ -97,6 +101,8 @@ impl ArmadaConfig {
         Self {
             device_name: device_name.into(),
             device_type: DeviceType::Linux,
+            capabilities: default_capabilities_for_device_type(DeviceType::Linux),
+            form_factor: Some(detect_linux_form_factor()),
             data_dir,
             download_dir,
             tcp_port: DEFAULT_TCP_PORT,
@@ -127,6 +133,10 @@ pub struct LocalInfo {
     pub device_id: String,
     pub device_name: String,
     pub device_type: DeviceType,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form_factor: Option<FormFactor>,
     pub tcp_port: u16,
     pub udp_port: Option<u16>,
     pub cert_fingerprint: String,
@@ -141,6 +151,8 @@ pub struct PendingPairInfo {
     pub device_id: String,
     pub device_name: String,
     pub device_type: DeviceType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form_factor: Option<FormFactor>,
     pub verification_code: String,
     pub cert_fingerprint: String,
     pub incoming: bool,
@@ -151,6 +163,10 @@ pub struct PeerSnapshot {
     pub device_id: String,
     pub device_name: String,
     pub device_type: DeviceType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form_factor: Option<FormFactor>,
     pub paired: bool,
     pub state: ConnectionState,
     pub known_addresses: Vec<SocketAddr>,
@@ -164,6 +180,12 @@ pub struct PeerSnapshot {
     pub cert_fingerprint: Option<String>,
     pub battery: Option<BatteryState>,
     pub pending_pairing: Option<PendingPairInfo>,
+}
+
+impl PeerSnapshot {
+    pub fn supports_sms(&self) -> bool {
+        supports_sms(self.device_type, self.capabilities.as_deref())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,6 +207,10 @@ pub enum ArmadaEvent {
         device_type: DeviceType,
         addr: SocketAddr,
         source: DiscoverySource,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capabilities: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        form_factor: Option<FormFactor>,
     },
     DiscoveryLost {
         device_id: String,
@@ -198,6 +224,8 @@ pub enum ArmadaEvent {
         device_id: String,
         device_name: String,
         device_type: DeviceType,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        form_factor: Option<FormFactor>,
         verification_code: String,
         cert_fingerprint: String,
     },
@@ -288,6 +316,12 @@ pub enum ArmadaEvent {
     TailscaleStatusChanged {
         status: TailscaleStatus,
     },
+    CapabilitiesUpdated {
+        device_id: String,
+        capabilities: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        form_factor: Option<FormFactor>,
+    },
 }
 
 struct ActiveConnHandle {
@@ -296,6 +330,7 @@ struct ActiveConnHandle {
     remote_listen_addr: SocketAddr,
     transport: ConnectionTransport,
     tls_peer_fp: String,
+    supports_capabilities_update: bool,
     outbound_tx: mpsc::Sender<ControlMessage>,
     cancel: CancellationToken,
     probe_deadline_ms: Arc<AtomicI64>,
@@ -306,6 +341,8 @@ struct PeerRuntime {
     device_id: String,
     device_name: String,
     device_type: DeviceType,
+    capabilities: Option<Vec<String>>,
+    form_factor: Option<FormFactor>,
     state: ConnectionState,
     discovered_addrs: Vec<SocketAddr>,
     tailscale_address: Option<SocketAddr>,
@@ -330,6 +367,8 @@ impl PeerRuntime {
             device_id,
             device_name,
             device_type,
+            capabilities: None,
+            form_factor: None,
             state: ConnectionState::Disconnected,
             discovered_addrs: Vec::new(),
             tailscale_address: None,
@@ -498,10 +537,12 @@ impl ArmadaNode {
     }
 
     pub async fn start_with_providers(
-        config: ArmadaConfig,
+        mut config: ArmadaConfig,
         battery_provider: Option<Arc<dyn BatteryProvider>>,
         tailscale_provider: Option<Arc<dyn TailscaleProvider>>,
     ) -> Result<Self> {
+        config.capabilities = normalize_capabilities(&config.capabilities);
+        config.form_factor = config.form_factor.and_then(FormFactor::normalize);
         let identity = DeviceIdentity::load_or_create(&config.data_dir)?;
         let tls_ctx = ArmadaTlsContext::new(&identity)?;
         let store: Arc<dyn PairedDeviceStore> = Arc::new(FilePairedDeviceStore::open(&config.data_dir)?);
@@ -534,6 +575,8 @@ impl ArmadaNode {
                 rec.device_name.clone(),
                 rec.device_type,
             );
+            rt.capabilities = rec.capabilities.clone().map(normalize_capabilities);
+            rt.form_factor = rec.form_factor.and_then(FormFactor::normalize);
             rt.cert_fingerprint = Some(rec.cert_fingerprint.clone());
             rt.tailscale_address = rec.tailscale_address;
             rt.state = ConnectionState::Reconnecting;
@@ -562,6 +605,8 @@ impl ArmadaNode {
                 tcp_port,
                 udp_port: config.udp_port,
                 fp_prefix: identity.fp_prefix(),
+                capabilities: config.capabilities.clone(),
+                form_factor: config.form_factor,
                 broadcast_interval: config.udp_broadcast_interval,
                 unicast_targets: config.udp_unicast_targets.clone(),
                 tailscale_probe_interval: config.tailscale_poll_interval.min(config.tailscale_probe_interval),
@@ -585,6 +630,8 @@ impl ArmadaNode {
                 device_type: config.device_type,
                 tcp_port,
                 fp_prefix: identity.fp_prefix(),
+                capabilities: config.capabilities.clone(),
+                form_factor: config.form_factor,
             };
             Some(start_avahi_discovery(avahi_cfg, disc_tx))
         } else {
@@ -774,6 +821,8 @@ impl ArmadaNode {
             device_id: self.inner.identity.device_id.clone(),
             device_name: cfg.device_name.clone(),
             device_type: cfg.device_type,
+            capabilities: cfg.capabilities.clone(),
+            form_factor: cfg.form_factor,
             tcp_port: self.inner.tcp_port,
             udp_port: self.inner.udp_port,
             cert_fingerprint: self.inner.identity.cert_fingerprint.clone(),
@@ -828,6 +877,43 @@ impl ArmadaNode {
         }
         self.inner.config.write().await.device_name = trimmed;
         Ok(())
+    }
+
+    pub async fn set_capabilities(&self, capabilities: Vec<String>) {
+        let normalized = normalize_capabilities(capabilities);
+        let form_factor = {
+            let mut cfg = self.inner.config.write().await;
+            cfg.capabilities = normalized.clone();
+            cfg.form_factor.and_then(FormFactor::normalize)
+        };
+        if let Some(udp) = &self.udp_handle {
+            udp.set_capabilities(normalized.clone());
+        }
+        if let Some(avahi) = &self.avahi_handle {
+            avahi.set_capabilities(normalized.clone());
+        }
+        let targets: Vec<mpsc::Sender<ControlMessage>> = {
+            let peers = self.inner.peers.read().await;
+            peers
+                .values()
+                .filter(|p| p.state == ConnectionState::ConnectedAuthenticated)
+                .filter_map(|p| {
+                    p.active_conn
+                        .as_ref()
+                        .filter(|c| !c.cancel.is_cancelled() && c.supports_capabilities_update)
+                        .map(|c| c.outbound_tx.clone())
+                })
+                .collect()
+        };
+        if !targets.is_empty() {
+            let msg = ControlMessage::CapabilitiesUpdated(CapabilitiesUpdatedPayload {
+                capabilities: normalized,
+                form_factor,
+            });
+            for tx in targets {
+                let _ = tx.send(msg.clone()).await;
+            }
+        }
     }
 
     pub async fn set_message_storage(
@@ -1117,6 +1203,14 @@ impl NodeInner {
                     device_id: p.device_id.clone(),
                     device_name: p.device_name.clone(),
                     device_type: p.device_type,
+                    capabilities: p
+                        .capabilities
+                        .clone()
+                        .or_else(|| rec.as_ref().and_then(|r| r.capabilities.clone())),
+                    form_factor: p.form_factor.or_else(|| {
+                        rec.as_ref()
+                            .and_then(|r| r.form_factor.and_then(FormFactor::normalize))
+                    }),
                     paired: rec.is_some(),
                     state: p.state,
                     known_addresses: rec.map(|r| r.known_addresses).unwrap_or_default(),
@@ -1389,6 +1483,14 @@ impl NodeInner {
                     });
                     entry.device_name = dev.device_name.clone();
                     entry.device_type = dev.device_type;
+                    if entry.state != ConnectionState::ConnectedAuthenticated {
+                        if let Some(caps) = dev.capabilities.clone() {
+                            entry.capabilities = Some(normalize_capabilities(caps));
+                        }
+                        if let Some(ff) = dev.form_factor.and_then(FormFactor::normalize) {
+                            entry.form_factor = Some(ff);
+                        }
+                    }
                     entry.push_discovered_addr(dev.addr);
                     entry.record_discovery(dev.source, now);
                     blocked = entry.key_mismatch_blocked;
@@ -1419,6 +1521,8 @@ impl NodeInner {
                     device_type: dev.device_type,
                     addr: dev.addr,
                     source: dev.source,
+                    capabilities: dev.capabilities,
+                    form_factor: dev.form_factor,
                 });
                 for (device_id, source) in evicted {
                     self.emit(ArmadaEvent::DiscoveryLost { device_id, source });
@@ -1637,6 +1741,8 @@ impl NodeInner {
             tcp_port: self.tcp_port,
             cert_fingerprint: self.identity.cert_fingerprint.clone(),
             tailscale_ip: local_ts_ip,
+            capabilities: Some(normalize_capabilities(&local_cfg.capabilities)),
+            form_factor: local_cfg.form_factor.and_then(FormFactor::normalize),
         });
         write_control_message(&mut writer, &hello).await?;
 
@@ -1717,6 +1823,12 @@ impl NodeInner {
         }
 
         let peer_id = remote_hello.device_id.clone();
+        let remote_caps = remote_hello
+            .capabilities
+            .clone()
+            .map(normalize_capabilities);
+        let remote_form = remote_hello.form_factor.and_then(FormFactor::normalize);
+        let supports_capabilities_update = remote_caps.is_some();
         let remote_listen_addr = SocketAddr::new(peer_socket_addr.ip(), remote_hello.tcp_port);
         let conn_transport = ConnectionTransport::from_ip(peer_socket_addr.ip());
         let hello_ts_addr = remote_hello
@@ -1812,6 +1924,12 @@ impl NodeInner {
                 });
                 entry.device_name = remote_hello.device_name.clone();
                 entry.device_type = remote_hello.device_type;
+                if let Some(caps) = &remote_caps {
+                    entry.capabilities = Some(caps.clone());
+                }
+                if let Some(ff) = remote_form {
+                    entry.form_factor = Some(ff);
+                }
                 entry.cert_fingerprint = Some(tls_peer_fp.clone());
                 entry.key_mismatch_blocked = false;
                 entry.push_discovered_addr(remote_listen_addr);
@@ -1873,6 +1991,7 @@ impl NodeInner {
                         remote_listen_addr,
                         transport: conn_transport,
                         tls_peer_fp: tls_peer_fp.clone(),
+                        supports_capabilities_update,
                         outbound_tx: outbound_tx.clone(),
                         cancel: conn_cancel.clone(),
                         probe_deadline_ms: probe_deadline_ms.clone(),
@@ -1909,6 +2028,12 @@ impl NodeInner {
 
         if is_paired {
             let _ = self.store.record_address(&peer_id, remote_listen_addr);
+            let _ = self.store.record_metadata(
+                &peer_id,
+                Some(&remote_hello.device_name),
+                remote_caps,
+                remote_form,
+            );
         }
 
         self.emit(ArmadaEvent::PeerStateChanged {
@@ -2139,28 +2264,34 @@ impl NodeInner {
                         .await;
                     return true;
                 }
-                let info = PendingPairInfo {
-                    device_id: peer_id.to_string(),
-                    device_name: req.device_name.clone(),
-                    device_type: req.device_type,
-                    verification_code: expected_sas.clone(),
-                    cert_fingerprint: tls_peer_fp.to_string(),
-                    incoming: true,
+                let p_form = {
+                    let mut peers = self.peers.write().await;
+                    peers.get_mut(peer_id).and_then(|entry| {
+                        let ff = entry.form_factor;
+                        entry.pending_pairing = Some(PendingPairInfo {
+                            device_id: peer_id.to_string(),
+                            device_name: req.device_name.clone(),
+                            device_type: req.device_type,
+                            form_factor: ff,
+                            verification_code: expected_sas.clone(),
+                            cert_fingerprint: tls_peer_fp.to_string(),
+                            incoming: true,
+                        });
+                        ff
+                    })
                 };
-                if let Some(entry) = self.peers.write().await.get_mut(peer_id) {
-                    entry.pending_pairing = Some(info);
-                }
                 self.emit(ArmadaEvent::PairingRequested {
                     device_id: peer_id.to_string(),
                     device_name: req.device_name,
                     device_type: req.device_type,
+                    form_factor: p_form,
                     verification_code: expected_sas,
                     cert_fingerprint: tls_peer_fp.to_string(),
                 });
             }
             ControlMessage::PairResponse(resp) => {
                 if resp.accepted {
-                    let (dev_name, dev_type, ts_addr) = {
+                    let (dev_name, dev_type, ts_addr, dev_caps, dev_form) = {
                         let mut peers = self.peers.write().await;
                         let Some(entry) = peers.get_mut(peer_id) else {
                             return true;
@@ -2171,6 +2302,8 @@ impl NodeInner {
                             entry.device_name.clone(),
                             entry.device_type,
                             entry.tailscale_address,
+                            entry.capabilities.clone(),
+                            entry.form_factor,
                         )
                     };
                     let mut rec = PairedDeviceRecord {
@@ -2183,6 +2316,8 @@ impl NodeInner {
                         tailscale_address: ts_addr,
                         paired_at_ms: now_ms(),
                         last_seen_ms: Some(now_ms()),
+                        capabilities: dev_caps,
+                        form_factor: dev_form,
                     };
                     rec.record_address(remote_listen_addr);
                     if let Err(e) = self.store.upsert(rec) {
@@ -2314,6 +2449,34 @@ impl NodeInner {
                     timestamp_ms: now_ms(),
                 };
                 self.emit(ArmadaEvent::UrlShared { share: record });
+            }
+            ControlMessage::CapabilitiesUpdated(payload) => {
+                let norm_caps = normalize_capabilities(payload.capabilities);
+                let norm_form = payload.form_factor.and_then(FormFactor::normalize);
+                {
+                    let mut peers = self.peers.write().await;
+                    if let Some(entry) = peers.get_mut(peer_id) {
+                        entry.capabilities = Some(norm_caps.clone());
+                        if let Some(ff) = norm_form {
+                            entry.form_factor = Some(ff);
+                        }
+                    }
+                }
+                if self.store.is_paired(peer_id) {
+                    if let Err(e) = self.store.record_metadata(
+                        peer_id,
+                        None,
+                        Some(norm_caps.clone()),
+                        norm_form,
+                    ) {
+                        warn!("failed to persist metadata for {peer_id}: {e}");
+                    }
+                }
+                self.emit(ArmadaEvent::CapabilitiesUpdated {
+                    device_id: peer_id.to_string(),
+                    capabilities: norm_caps,
+                    form_factor: norm_form,
+                });
             }
             ControlMessage::SmsNotification(notification) => {
                 self.emit(ArmadaEvent::SmsNotificationReceived {
@@ -2780,7 +2943,7 @@ impl NodeInner {
         let local_name = self.config.read().await.device_name.clone();
         let local_type = self.config.read().await.device_type;
 
-        let (outbound_tx, sas, remote_name, remote_type, remote_fp) = {
+        let (outbound_tx, sas, remote_name, remote_type, remote_form, remote_fp) = {
             let peers = self.peers.read().await;
             let p = peers
                 .get(device_id)
@@ -2795,6 +2958,7 @@ impl NodeInner {
                 sas,
                 p.device_name.clone(),
                 p.device_type,
+                p.form_factor,
                 conn.tls_peer_fp.clone(),
             )
         };
@@ -2804,6 +2968,7 @@ impl NodeInner {
                 device_id: device_id.to_string(),
                 device_name: remote_name,
                 device_type: remote_type,
+                form_factor: remote_form,
                 verification_code: sas.clone(),
                 cert_fingerprint: remote_fp,
                 incoming: false,
@@ -2830,7 +2995,7 @@ impl NodeInner {
         accepted: bool,
         reason: Option<String>,
     ) -> Result<()> {
-        let (outbound_tx, remote_listen_addr, remote_fp, dev_name, dev_type, ts_addr) = {
+        let (outbound_tx, remote_listen_addr, remote_fp, dev_name, dev_type, ts_addr, dev_caps, dev_form) = {
             let mut peers = self.peers.write().await;
             let p = peers
                 .get_mut(device_id)
@@ -2853,6 +3018,8 @@ impl NodeInner {
                 p.device_name.clone(),
                 p.device_type,
                 p.tailscale_address,
+                p.capabilities.clone(),
+                p.form_factor,
             )
         };
 
@@ -2867,6 +3034,8 @@ impl NodeInner {
                 tailscale_address: ts_addr,
                 paired_at_ms: now_ms(),
                 last_seen_ms: Some(now_ms()),
+                capabilities: dev_caps,
+                form_factor: dev_form,
             };
             rec.record_address(remote_listen_addr);
             self.store.upsert(rec)?;
@@ -3362,6 +3531,8 @@ mod tests {
                 addr: peer1_addr,
                 fp_prefix: "00000000".into(),
                 source: DiscoverySource::Mdns,
+                capabilities: None,
+                form_factor: None,
             }))
             .await;
         assert_eq!(node.list_peers().await.len(), 1);
@@ -3382,6 +3553,8 @@ mod tests {
                 addr: peer1_addr,
                 fp_prefix: "00000000".into(),
                 source: DiscoverySource::Mdns,
+                capabilities: None,
+                form_factor: None,
             }))
             .await;
         tokio::time::sleep(Duration::from_millis(220)).await;
@@ -3414,6 +3587,8 @@ mod tests {
                 addr: "10.0.0.11:51716".parse().unwrap(),
                 fp_prefix: "00000000".into(),
                 source: DiscoverySource::Mdns,
+                capabilities: None,
+                form_factor: None,
             }))
             .await;
         assert_eq!(node.list_peers().await.len(), 1);
@@ -3467,6 +3642,8 @@ mod tests {
                 addr: b_addr,
                 fp_prefix: "00000000".into(),
                 source: DiscoverySource::Mdns,
+                capabilities: None,
+                form_factor: None,
             }))
             .await;
 

@@ -86,14 +86,16 @@ Constraint: `1 <= len <= 1_048_576` (1 MiB max). Any frame outside this range MU
   "protocol_version": 1,
   "tcp_port": 51716,
   "cert_fingerprint": "<64-hex>",
-  "tailscale_ip": "100.80.34.26" // optional; omitted or null when unavailable/disabled
+  "tailscale_ip": "100.80.34.26", // optional; omitted or null when unavailable/disabled
+  "capabilities": ["files", "messages", "share_url"], // optional; omitted or null on legacy peers
+  "form_factor": "laptop" // optional ("phone" | "tablet" | "desktop" | "laptop"); omitted or null when unknown
 }
 ```
 Upon receiving `hello`:
 - Verify `hello.cert_fingerprint == tls_peer_cert_fingerprint` (if mismatch, send `error(code="KEY_MISMATCH")` and close).
 - Check `PairedDeviceStore`:
   - If `device_id` is paired and stored `cert_fingerprint != tls_peer_cert_fingerprint`: immediately send `error(code="KEY_MISMATCH", message=...)`, emit `SecurityError`, and close connection.
-  - If `device_id` is paired and fingerprint matches: transition peer state to `ConnectedAuthenticated`, update known address (`ip:hello.tcp_port`), record `tailscale_address` when the peer connected over Tailscale (`100.64.0.0/10` excluding `100.100.100.100`, or `fd7a:115c:a1e0::/48` excluding `fd7a:115c:a1e0::53`) or advertised a valid `hello.tailscale_ip`, reset reconnect backoff, send current battery state.
+  - If `device_id` is paired and fingerprint matches: transition peer state to `ConnectedAuthenticated`, update known address (`ip:hello.tcp_port`), record `tailscale_address` when the peer connected over Tailscale (`100.64.0.0/10` excluding `100.100.100.100`, or `fd7a:115c:a1e0::/48` excluding `fd7a:115c:a1e0::53`) or advertised a valid `hello.tailscale_ip`, persist advertised `capabilities` and `form_factor` (authoritative over unauthenticated discovery), reset reconnect backoff, send current battery state.
   - If `device_id` is not paired: transition peer state to `ConnectedUnpaired`.
 
 2. `pair_request`:
@@ -339,9 +341,21 @@ Receivers MUST drop (and MAY log) messages with empty `text` or `text` longer th
 - `title` is optional (`null` or omitted); control characters are replaced with spaces, leading/trailing whitespace is trimmed (empty becomes `null`), and it is truncated to at most `256` characters.
 - Fire-and-forget; senders MUST reject invalid URLs locally, and receivers MUST drop (and MAY log) invalid `share_url` payloads without closing the connection.
 
+23. `capabilities_updated` (authenticated only, bidirectional): announces live changes to a peer's advertised capability set and/or form factor after connection establishment.
+```json
+{
+  "capabilities": ["files", "messages", "share_url", "sms"],
+  "form_factor": "tablet"
+}
+```
+- Standard capability identifiers: `"files"`, `"messages"`, `"share_url"`, `"sms"`. Tokens are normalized to lowercase ASCII (`[a-z0-9_-]`, max 32 chars, max 32 entries, sorted and deduplicated).
+- `form_factor` is optional (`"phone" | "tablet" | "desktop" | "laptop"`); unknown string values are normalized to `null`/omitted for forward compatibility.
+- Senders MUST only emit `capabilities_updated` on active connections where the peer's `hello` included a non-null `capabilities` list, so older peers without `capabilities_updated` support do not drop the connection on an unknown message type.
+- When `capabilities` is absent/null on a peer (legacy peer), UI clients treat `device_type == "android"` as SMS-capable; once explicit `capabilities` are received (even `[]`), `"sms"` membership governs SMS UI visibility.
+
 ### Strict Auth Gate
 On a connection in `ConnectedUnpaired` state, ONLY `hello`, `pair_request`, `pair_response`, `ping`, `pong`, and `error` are permitted.
-Receiving ANY other message (`unpair`, `battery_status`, `file_offer`, `file_accept`, `file_progress`, `file_cancel`, `file_complete`, `text_message`, `share_url`, `sms_*`, etc.) on an unpaired connection MUST reply with `error(code="UNAUTHENTICATED")` and MUST NOT execute the action.
+Receiving ANY other message (`unpair`, `battery_status`, `file_offer`, `file_accept`, `file_progress`, `file_cancel`, `file_complete`, `text_message`, `share_url`, `capabilities_updated`, `sms_*`, etc.) on an unpaired connection MUST reply with `error(code="UNAUTHENTICATED")` and MUST NOT execute the action.
 
 ### Simultaneous-Connect Tie-Breaker
 If Peer A and Peer B open control connections to each other simultaneously:
@@ -406,6 +420,8 @@ If Peer A and Peer B open control connections to each other simultaneously:
   - `name=<device_name>`
   - `type=<linux|android>`
   - `fp=<first-16-hex-of-cert_fingerprint>`
+  - `caps=<csv-capabilities>` (optional; always emitted with key `caps=` by capability-aware peers, even when empty, so key presence distinguishes explicit capabilities from legacy peers)
+  - `form=<phone|tablet|desktop|laptop>` (optional)
 
 ### Secondary: UDP Discovery
 - Socket bound to `0.0.0.0:<udp_port>` (`SO_REUSEADDR` + `SO_BROADCAST`).
@@ -420,7 +436,9 @@ If Peer A and Peer B open control connections to each other simultaneously:
   "device_type": "linux",
   "tcp_port": 51716,
   "reply_port": 51717,
-  "fp_prefix": "<first-16-hex>"
+  "fp_prefix": "<first-16-hex>",
+  "capabilities": ["files", "messages", "share_url"],
+  "form_factor": "laptop"
 }
 ```
 - Sent every `20s` (configurable) to `255.255.255.255:<udp_port>`, every non-loopback IPv4 interface directed broadcast address, plus any configured unicast targets (for loopback/test environments).

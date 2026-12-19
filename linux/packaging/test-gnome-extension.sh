@@ -273,7 +273,8 @@ sleep 0.5
 python3 - <<PYEOF
 import json, sys
 with open("${CALLS_LOG}", "r", encoding="utf-8") as fh:
-    calls = [json.loads(line)["method"] for line in fh if line.strip()]
+    entries = [json.loads(line) for line in fh if line.strip()]
+calls = [entry["method"] for entry in entries]
 required = [
     "com.gammagamma.armada.Daemon.ListDevices",
     "com.gammagamma.armada.Daemon.ListTransfers",
@@ -284,6 +285,18 @@ required = [
 missing = [m for m in required if m not in calls]
 if missing:
     print("Missing initial daemon calls:", missing, "Got:", calls, file=sys.stderr)
+    sys.exit(1)
+sms_devs = [
+    entry["args"][0]
+    for entry in entries
+    if entry["method"] == "com.gammagamma.armada.Daemon.ListSmsConversations"
+    and entry.get("args")
+]
+if "galaxy-s24-demo" not in sms_devs:
+    print("Expected ListSmsConversations for galaxy-s24-demo, got:", sms_devs, file=sys.stderr)
+    sys.exit(1)
+if "galaxy-tab-s9-demo" in sms_devs:
+    print("Unexpected ListSmsConversations for tablet without sms capability:", sms_devs, file=sys.stderr)
     sys.exit(1)
 print("Initial daemon calls verified:", len(calls))
 PYEOF

@@ -10,6 +10,14 @@ export function isDeviceConnected(device) {
     return Boolean(device?.paired && device?.state === 'connected_authenticated');
 }
 
+export function deviceSupportsSms(device) {
+    if (!device)
+        return false;
+    if (Array.isArray(device.capabilities))
+        return device.capabilities.includes('sms');
+    return device.device_type === 'android';
+}
+
 export function sortDevices(devices) {
     if (!Array.isArray(devices))
         return [];

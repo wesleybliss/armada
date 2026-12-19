@@ -25,6 +25,13 @@ pub const MAX_SHARE_URL_BYTES: usize = 8_192;
 /// Maximum number of characters in an optional shared link title.
 pub const MAX_SHARE_TITLE_CHARS: usize = 256;
 
+pub const CAP_FILES: &str = "files";
+pub const CAP_MESSAGES: &str = "messages";
+pub const CAP_SHARE_URL: &str = "share_url";
+pub const CAP_SMS: &str = "sms";
+pub const MAX_CAPABILITIES_COUNT: usize = 32;
+pub const MAX_CAPABILITY_LEN: usize = 32;
+
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
@@ -34,6 +41,134 @@ pub fn now_ms() -> i64 {
 pub enum DeviceType {
     Linux,
     Android,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FormFactor {
+    Phone,
+    Tablet,
+    Desktop,
+    Laptop,
+    #[serde(other)]
+    Unknown,
+}
+
+impl FormFactor {
+    pub fn as_wire_str(self) -> Option<&'static str> {
+        match self {
+            Self::Phone => Some("phone"),
+            Self::Tablet => Some("tablet"),
+            Self::Desktop => Some("desktop"),
+            Self::Laptop => Some("laptop"),
+            Self::Unknown => None,
+        }
+    }
+
+    pub fn from_wire_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "phone" => Some(Self::Phone),
+            "tablet" => Some(Self::Tablet),
+            "desktop" => Some(Self::Desktop),
+            "laptop" => Some(Self::Laptop),
+            _ => None,
+        }
+    }
+
+    pub fn normalize(self) -> Option<Self> {
+        match self {
+            Self::Unknown => None,
+            other => Some(other),
+        }
+    }
+}
+
+fn is_none_or_unknown_form_factor(f: &Option<FormFactor>) -> bool {
+    f.and_then(FormFactor::normalize).is_none()
+}
+
+fn deserialize_opt_form_factor<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<FormFactor>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<FormFactor>::deserialize(deserializer)?;
+    Ok(opt.and_then(FormFactor::normalize))
+}
+
+pub fn form_factor_from_dmi_chassis_type(raw: &str) -> FormFactor {
+    match raw.trim().parse::<u32>() {
+        Ok(8 | 9 | 10 | 11 | 14 | 31 | 32) => FormFactor::Laptop,
+        Ok(30) => FormFactor::Tablet,
+        _ => FormFactor::Desktop,
+    }
+}
+
+pub fn detect_linux_form_factor() -> FormFactor {
+    match std::fs::read_to_string("/sys/class/dmi/id/chassis_type") {
+        Ok(contents) => form_factor_from_dmi_chassis_type(&contents),
+        Err(_) => FormFactor::Desktop,
+    }
+}
+
+pub fn normalize_capabilities<I, S>(caps: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut set = std::collections::BTreeSet::new();
+    for raw in caps {
+        let token = raw.as_ref().trim().to_ascii_lowercase();
+        if token.is_empty() || token.len() > MAX_CAPABILITY_LEN {
+            continue;
+        }
+        if !token
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        {
+            continue;
+        }
+        set.insert(token);
+        if set.len() >= MAX_CAPABILITIES_COUNT {
+            break;
+        }
+    }
+    set.into_iter().collect()
+}
+
+pub fn default_capabilities_for_device_type(device_type: DeviceType) -> Vec<String> {
+    match device_type {
+        DeviceType::Linux => vec![
+            CAP_FILES.to_string(),
+            CAP_MESSAGES.to_string(),
+            CAP_SHARE_URL.to_string(),
+        ],
+        DeviceType::Android => vec![
+            CAP_FILES.to_string(),
+            CAP_MESSAGES.to_string(),
+            CAP_SHARE_URL.to_string(),
+            CAP_SMS.to_string(),
+        ],
+    }
+}
+
+pub fn supports_sms(device_type: DeviceType, capabilities: Option<&[String]>) -> bool {
+    match capabilities {
+        Some(caps) => caps.iter().any(|c| c == CAP_SMS),
+        None => device_type == DeviceType::Android,
+    }
+}
+
+pub fn encode_mdns_caps(caps: &[String]) -> String {
+    normalize_capabilities(caps).join(",")
+}
+
+pub fn parse_mdns_caps(raw: &str) -> Vec<String> {
+    if raw.trim().is_empty() {
+        return Vec::new();
+    }
+    normalize_capabilities(raw.split(','))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -73,6 +208,26 @@ pub struct HelloPayload {
     pub cert_fingerprint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailscale_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "is_none_or_unknown_form_factor",
+        deserialize_with = "deserialize_opt_form_factor"
+    )]
+    pub form_factor: Option<FormFactor>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilitiesUpdatedPayload {
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "is_none_or_unknown_form_factor",
+        deserialize_with = "deserialize_opt_form_factor"
+    )]
+    pub form_factor: Option<FormFactor>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -339,6 +494,7 @@ pub enum ControlMessage {
     FileComplete(FileCompletePayload),
     TextMessage(TextMessagePayload),
     ShareUrl(ShareUrlPayload),
+    CapabilitiesUpdated(CapabilitiesUpdatedPayload),
     SmsNotification(SmsNotificationPayload),
     SmsNotificationDismissed(SmsNotificationDismissedPayload),
     SmsReply(SmsReplyPayload),
@@ -367,6 +523,7 @@ impl ControlMessage {
             Self::FileComplete(_) => "file_complete",
             Self::TextMessage(_) => "text_message",
             Self::ShareUrl(_) => "share_url",
+            Self::CapabilitiesUpdated(_) => "capabilities_updated",
             Self::SmsNotification(_) => "sms_notification",
             Self::SmsNotificationDismissed(_) => "sms_notification_dismissed",
             Self::SmsReply(_) => "sms_reply",
@@ -407,6 +564,7 @@ impl ControlMessage {
             Self::FileComplete(p) => serde_json::to_value(p)?,
             Self::TextMessage(p) => serde_json::to_value(p)?,
             Self::ShareUrl(p) => serde_json::to_value(p)?,
+            Self::CapabilitiesUpdated(p) => serde_json::to_value(p)?,
             Self::SmsNotification(p) => serde_json::to_value(p)?,
             Self::SmsNotificationDismissed(p) => serde_json::to_value(p)?,
             Self::SmsReply(p) => serde_json::to_value(p)?,
@@ -449,6 +607,7 @@ impl ControlMessage {
             "file_complete" => Ok(Self::FileComplete(serde_json::from_value(p)?)),
             "text_message" => Ok(Self::TextMessage(serde_json::from_value(p)?)),
             "share_url" => Ok(Self::ShareUrl(serde_json::from_value(p)?)),
+            "capabilities_updated" => Ok(Self::CapabilitiesUpdated(serde_json::from_value(p)?)),
             "sms_notification" => Ok(Self::SmsNotification(serde_json::from_value(p)?)),
             "sms_notification_dismissed" => {
                 Ok(Self::SmsNotificationDismissed(serde_json::from_value(p)?))
@@ -513,6 +672,14 @@ pub struct UdpDiscoveryPacket {
     pub tcp_port: u16,
     pub reply_port: u16,
     pub fp_prefix: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "is_none_or_unknown_form_factor",
+        deserialize_with = "deserialize_opt_form_factor"
+    )]
+    pub form_factor: Option<FormFactor>,
 }
 
 pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, payload: &[u8]) -> Result<()> {
@@ -571,4 +738,81 @@ pub async fn read_control_message<R: AsyncRead + Unpin>(
 ) -> Result<ControlMessage> {
     let env: Envelope = read_json_frame(reader).await?;
     ControlMessage::from_envelope(env)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_capabilities_cleans_sorts_dedups_and_bounds() {
+        let caps = normalize_capabilities([
+            " SMS ",
+            "files",
+            "share_url",
+            "FILES",
+            "bad token!",
+            "",
+            "messages",
+            &"a".repeat(MAX_CAPABILITY_LEN + 1),
+        ]);
+        assert_eq!(caps, vec!["files", "messages", "share_url", "sms"]);
+
+        let many: Vec<String> = (0..50).map(|i| format!("cap_{i:02}")).collect();
+        let bounded = normalize_capabilities(&many);
+        assert_eq!(bounded.len(), MAX_CAPABILITIES_COUNT);
+    }
+
+    #[test]
+    fn supports_sms_uses_explicit_caps_or_legacy_fallback() {
+        assert!(!supports_sms(
+            DeviceType::Android,
+            Some(&["files".into(), "messages".into(), "share_url".into()])
+        ));
+        assert!(!supports_sms(DeviceType::Android, Some(&[])));
+        assert!(supports_sms(
+            DeviceType::Android,
+            Some(&["files".into(), "sms".into()])
+        ));
+        assert!(supports_sms(DeviceType::Android, None));
+        assert!(!supports_sms(DeviceType::Linux, None));
+        assert!(supports_sms(DeviceType::Linux, Some(&["sms".into()])));
+    }
+
+    #[test]
+    fn form_factor_parses_unknown_safely_and_maps_dmi_chassis() {
+        let parsed: FormFactor = serde_json::from_str("\"watch\"").unwrap();
+        assert_eq!(parsed, FormFactor::Unknown);
+        assert_eq!(parsed.normalize(), None);
+
+        let hello_json = serde_json::json!({
+            "device_id": "d1",
+            "device_name": "FutureWatch",
+            "device_type": "android",
+            "protocol_version": 1,
+            "tcp_port": 51716,
+            "cert_fingerprint": "aa",
+            "form_factor": "watch"
+        });
+        let hello: HelloPayload = serde_json::from_value(hello_json).unwrap();
+        assert_eq!(hello.form_factor, None);
+        let serialized = serde_json::to_value(&hello).unwrap();
+        assert!(serialized.get("form_factor").is_none());
+
+        assert_eq!(FormFactor::from_wire_str(" Tablet "), Some(FormFactor::Tablet));
+        assert_eq!(FormFactor::from_wire_str("unknown_thing"), None);
+
+        assert_eq!(form_factor_from_dmi_chassis_type("9\n"), FormFactor::Laptop);
+        assert_eq!(form_factor_from_dmi_chassis_type("31"), FormFactor::Laptop);
+        assert_eq!(form_factor_from_dmi_chassis_type("30"), FormFactor::Tablet);
+        assert_eq!(form_factor_from_dmi_chassis_type("3"), FormFactor::Desktop);
+        assert_eq!(form_factor_from_dmi_chassis_type("invalid"), FormFactor::Desktop);
+    }
+
+    #[test]
+    fn mdns_caps_round_trip_and_empty() {
+        assert_eq!(encode_mdns_caps(&["sms".into(), "files".into()]), "files,sms");
+        assert_eq!(parse_mdns_caps("sms, files , bad!"), vec!["files", "sms"]);
+        assert!(parse_mdns_caps("").is_empty());
+    }
 }

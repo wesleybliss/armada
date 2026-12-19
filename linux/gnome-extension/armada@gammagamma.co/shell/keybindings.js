@@ -3,7 +3,7 @@ import Shell from 'gi://Shell';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
-import { isDeviceConnected, sortDevices } from './helpers.js';
+import { deviceSupportsSms, isDeviceConnected, sortDevices } from './helpers.js';
 import { getActivationToken, launchArmadaDesktopApp } from './utils.js';
 
 const SHORTCUT_KEYS = [
@@ -41,8 +41,8 @@ export class ArmadaKeybindings {
             () => {
                 const sorted = sortDevices(this._daemon.devices);
                 const target =
-                    sorted.find(d => isDeviceConnected(d) && d.device_type === 'android') ||
-                    sorted.find(d => d.paired && d.device_type === 'android');
+                    sorted.find(d => isDeviceConnected(d) && deviceSupportsSms(d)) ||
+                    sorted.find(d => d.paired && deviceSupportsSms(d));
                 if (this._daemon.online)
                     this._daemon.openSmsChat(target?.device_id || '', '', getActivationToken());
                 else

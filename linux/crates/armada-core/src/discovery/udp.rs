@@ -11,7 +11,10 @@ use tracing::{debug, trace, warn};
 
 use crate::discovery::{DiscoveredDevice, DiscoveryEvent, DiscoverySource};
 use crate::error::Result;
-use crate::protocol::{DeviceType, UdpDiscoveryPacket, UdpPacketKind, PROTOCOL_VERSION, UDP_MAGIC};
+use crate::protocol::{
+    normalize_capabilities, DeviceType, FormFactor, UdpDiscoveryPacket, UdpPacketKind,
+    PROTOCOL_VERSION, UDP_MAGIC,
+};
 use crate::tailscale::{is_tailscale_ip, is_tailscale_ipv4};
 
 #[derive(Debug, Clone)]
@@ -22,6 +25,8 @@ pub struct UdpDiscoveryConfig {
     pub tcp_port: u16,
     pub udp_port: u16,
     pub fp_prefix: String,
+    pub capabilities: Vec<String>,
+    pub form_factor: Option<FormFactor>,
     pub broadcast_interval: Duration,
     pub unicast_targets: Vec<SocketAddr>,
     pub tailscale_probe_interval: Duration,
@@ -32,6 +37,7 @@ pub struct UdpDiscoveryHandle {
     probe_notify: Arc<Notify>,
     ts_probe_notify: Arc<Notify>,
     tailscale_targets: Arc<RwLock<Vec<SocketAddr>>>,
+    capabilities: Arc<RwLock<Vec<String>>>,
     cancel: CancellationToken,
 }
 
@@ -53,6 +59,15 @@ impl UdpDiscoveryHandle {
             .tailscale_targets
             .write()
             .expect("tailscale targets lock poisoned") = targets;
+    }
+
+    pub fn set_capabilities(&self, caps: Vec<String>) {
+        *self
+            .capabilities
+            .write()
+            .expect("capabilities lock poisoned") = normalize_capabilities(caps);
+        self.probe_notify.notify_one();
+        self.ts_probe_notify.notify_one();
     }
 
     pub fn stop(&self) {
@@ -80,6 +95,8 @@ pub fn start_udp_discovery(
     let probe_notify = Arc::new(Notify::new());
     let ts_probe_notify = Arc::new(Notify::new());
     let tailscale_targets = Arc::new(RwLock::new(Vec::<SocketAddr>::new()));
+    let capabilities = Arc::new(RwLock::new(normalize_capabilities(&config.capabilities)));
+    let form_factor = config.form_factor.and_then(FormFactor::normalize);
     let cancel = CancellationToken::new();
 
     // Receiver task
@@ -88,6 +105,7 @@ pub fn start_udp_discovery(
         let config = config.clone();
         let events_tx = events_tx.clone();
         let ts_targets_ref = tailscale_targets.clone();
+        let caps_ref = capabilities.clone();
         let cancel = cancel.clone();
         tokio::spawn(async move {
             let mut buf = vec![0u8; 4096];
@@ -121,6 +139,8 @@ pub fn start_udp_discovery(
                                     DiscoverySource::Udp
                                 };
                                 let peer_addr = SocketAddr::new(src.ip(), pkt.tcp_port);
+                                let pkt_caps = pkt.capabilities.map(normalize_capabilities);
+                                let pkt_form = pkt.form_factor.and_then(FormFactor::normalize);
                                 let _ = events_tx.send(DiscoveryEvent::Found(DiscoveredDevice {
                                     device_id: pkt.device_id.clone(),
                                     device_name: pkt.device_name.clone(),
@@ -128,6 +148,8 @@ pub fn start_udp_discovery(
                                     addr: peer_addr,
                                     fp_prefix: pkt.fp_prefix.clone(),
                                     source,
+                                    capabilities: pkt_caps,
+                                    form_factor: pkt_form,
                                 })).await;
 
                                 if matches!(pkt.kind, UdpPacketKind::Announce | UdpPacketKind::Probe) {
@@ -139,6 +161,10 @@ pub fn start_udp_discovery(
                                         .unwrap_or(true);
                                     if allow && pkt.reply_port != 0 {
                                         rate_limit.insert(key, now);
+                                        let cur_caps = caps_ref
+                                            .read()
+                                            .expect("capabilities lock poisoned")
+                                            .clone();
                                         let resp = UdpDiscoveryPacket {
                                             magic: UDP_MAGIC.to_string(),
                                             v: PROTOCOL_VERSION,
@@ -149,6 +175,8 @@ pub fn start_udp_discovery(
                                             tcp_port: config.tcp_port,
                                             reply_port: local_port,
                                             fp_prefix: config.fp_prefix.clone(),
+                                            capabilities: Some(cur_caps),
+                                            form_factor,
                                         };
                                         if let Ok(bytes) = serde_json::to_vec(&resp) {
                                             let reply_addr = SocketAddr::new(src.ip(), pkt.reply_port);
@@ -174,6 +202,7 @@ pub fn start_udp_discovery(
         let probe_notify = probe_notify.clone();
         let ts_probe_notify = ts_probe_notify.clone();
         let ts_targets_ref = tailscale_targets.clone();
+        let caps_ref = capabilities.clone();
         let cancel = cancel.clone();
         tokio::spawn(async move {
             send_discovery_burst(
@@ -184,6 +213,8 @@ pub fn start_udp_discovery(
                 true,
                 true,
                 &ts_targets_ref,
+                &caps_ref,
+                form_factor,
             )
             .await;
 
@@ -209,6 +240,8 @@ pub fn start_udp_discovery(
                             true,
                             false,
                             &ts_targets_ref,
+                            &caps_ref,
+                            form_factor,
                         ).await;
                     }
                     _ = ts_interval.tick() => {
@@ -220,6 +253,8 @@ pub fn start_udp_discovery(
                             false,
                             true,
                             &ts_targets_ref,
+                            &caps_ref,
+                            form_factor,
                         ).await;
                     }
                     _ = probe_notify.notified() => {
@@ -231,6 +266,8 @@ pub fn start_udp_discovery(
                             true,
                             true,
                             &ts_targets_ref,
+                            &caps_ref,
+                            form_factor,
                         ).await;
                     }
                     _ = ts_probe_notify.notified() => {
@@ -242,6 +279,8 @@ pub fn start_udp_discovery(
                             false,
                             true,
                             &ts_targets_ref,
+                            &caps_ref,
+                            form_factor,
                         ).await;
                     }
                 }
@@ -254,10 +293,12 @@ pub fn start_udp_discovery(
         probe_notify,
         ts_probe_notify,
         tailscale_targets,
+        capabilities,
         cancel,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_discovery_burst(
     socket: &UdpSocket,
     config: &UdpDiscoveryConfig,
@@ -266,6 +307,8 @@ async fn send_discovery_burst(
     include_lan: bool,
     include_tailscale: bool,
     tailscale_targets: &Arc<RwLock<Vec<SocketAddr>>>,
+    capabilities: &Arc<RwLock<Vec<String>>>,
+    form_factor: Option<FormFactor>,
 ) {
     let mut targets: Vec<SocketAddr> = Vec::new();
     let broadcast_port = if config.udp_port != 0 {
@@ -324,6 +367,10 @@ async fn send_discovery_burst(
         return;
     }
 
+    let cur_caps = capabilities
+        .read()
+        .expect("capabilities lock poisoned")
+        .clone();
     let pkt = UdpDiscoveryPacket {
         magic: UDP_MAGIC.to_string(),
         v: PROTOCOL_VERSION,
@@ -334,6 +381,8 @@ async fn send_discovery_burst(
         tcp_port: config.tcp_port,
         reply_port: local_port,
         fp_prefix: config.fp_prefix.clone(),
+        capabilities: Some(cur_caps),
+        form_factor,
     };
     let Ok(bytes) = serde_json::to_vec(&pkt) else {
         return;

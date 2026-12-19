@@ -15,8 +15,10 @@ import com.gammagamma.armada.manager.ArmadaEvent
 import com.gammagamma.armada.manager.ArmadaManager
 import com.gammagamma.armada.manager.MessageDirection
 import com.gammagamma.armada.manager.MessageRecord
+import com.gammagamma.armada.protocol.ArmadaJson
 import com.gammagamma.armada.protocol.BatteryState
 import com.gammagamma.armada.protocol.BatteryStatusPayload
+import com.gammagamma.armada.protocol.CapabilitiesUpdatedPayload
 import com.gammagamma.armada.protocol.ConnectionState
 import com.gammagamma.armada.protocol.ControlMessage
 import com.gammagamma.armada.protocol.DataStreamFooter
@@ -25,11 +27,13 @@ import com.gammagamma.armada.protocol.DeviceType
 import com.gammagamma.armada.protocol.FileAcceptPayload
 import com.gammagamma.armada.protocol.FileOfferItem
 import com.gammagamma.armada.protocol.FileOfferPayload
+import com.gammagamma.armada.protocol.FormFactor
 import com.gammagamma.armada.protocol.FrameCodec
 import com.gammagamma.armada.protocol.HelloPayload
 import com.gammagamma.armada.protocol.HostPort
 import com.gammagamma.armada.protocol.PairRequestPayload
 import com.gammagamma.armada.protocol.PairResponsePayload
+import com.gammagamma.armada.protocol.PingPayload
 import com.gammagamma.armada.protocol.ProtocolConstants
 import com.gammagamma.armada.protocol.ProtocolException
 import com.gammagamma.armada.protocol.ShareUrlPayload
@@ -48,10 +52,14 @@ import com.gammagamma.armada.protocol.SmsStyleKind
 import com.gammagamma.armada.protocol.SmsStyleSpan
 import com.gammagamma.armada.protocol.SmsTransport
 import com.gammagamma.armada.protocol.TextMessagePayload
+import com.gammagamma.armada.protocol.encodeMdnsCaps
 import com.gammagamma.armada.protocol.isValidMessageText
 import com.gammagamma.armada.protocol.isValidShareUrl
 import com.gammagamma.armada.protocol.isValidSmsReplyText
+import com.gammagamma.armada.protocol.normalizeCapabilities
 import com.gammagamma.armada.protocol.normalizeShareTitle
+import com.gammagamma.armada.protocol.parseMdnsCaps
+import com.gammagamma.armada.protocol.supportsSms
 import com.gammagamma.armada.protocol.validateAndNormalizeShareUrl
 import com.gammagamma.armada.store.AtomicFilePairedDeviceStore
 import com.gammagamma.armada.store.InMemoryMessageStore
@@ -349,6 +357,15 @@ class CoreTests {
         )
         val err4 = FrameCodec.readControlMessage(inp) as ControlMessage.Error
         assertEquals("UNAUTHENTICATED", err4.payload.code)
+
+        FrameCodec.writeControlMessage(
+            out,
+            ControlMessage.CapabilitiesUpdated(
+                CapabilitiesUpdatedPayload(listOf("files"), FormFactor.TABLET),
+            ),
+        )
+        val err5 = FrameCodec.readControlMessage(inp) as ControlMessage.Error
+        assertEquals("UNAUTHENTICATED", err5.payload.code)
 
         sock.close()
         mgrA.shutdown()
@@ -1650,6 +1667,190 @@ class CoreTests {
         } finally {
             mgrA.shutdown()
             mgrB.shutdown()
+        }
+    }
+
+    @Test
+    fun capabilitiesNormalizationFormFactorAndLegacyFallback() {
+        val caps = normalizeCapabilities(
+            listOf(" SMS ", "files", "share_url", "FILES", "bad token!", "", "messages", "a".repeat(40)),
+        )
+        assertEquals(listOf("files", "messages", "share_url", "sms"), caps)
+        val capped = normalizeCapabilities((1..50).map { "cap_$it" })
+        assertEquals(ProtocolConstants.MAX_CAPABILITIES_COUNT, capped.size)
+
+        assertFalse(supportsSms(DeviceType.ANDROID, listOf("files", "messages", "share_url")))
+        assertFalse(supportsSms(DeviceType.ANDROID, emptyList()))
+        assertTrue(supportsSms(DeviceType.ANDROID, listOf("files", "sms")))
+        assertTrue(supportsSms(DeviceType.ANDROID, null))
+        assertFalse(supportsSms(DeviceType.LINUX, null))
+        assertTrue(supportsSms(DeviceType.LINUX, listOf("sms")))
+
+        assertEquals("files,sms", encodeMdnsCaps(listOf("sms", "files")))
+        assertEquals(listOf("files", "sms"), parseMdnsCaps("sms, files, bad!"))
+        assertTrue(parseMdnsCaps("").isEmpty())
+
+        val rawHello = """
+            {"device_id":"d1","device_name":"Watch","device_type":"android","protocol_version":1,"tcp_port":51716,"cert_fingerprint":"aa","form_factor":"watch"}
+        """.trimIndent()
+        val decodedHello = ArmadaJson.decodeFromString<HelloPayload>(rawHello)
+        assertEquals(FormFactor.UNKNOWN, decodedHello.formFactor)
+        assertEquals(null, decodedHello.formFactor?.normalizedOrNull())
+        assertEquals(FormFactor.TABLET, FormFactor.fromWire(" Tablet "))
+        assertEquals(null, FormFactor.fromWire("watch"))
+    }
+
+    @Test
+    fun capabilitiesAndFormFactorDiscoveryPersistenceAndLiveUpdate() = runBlocking {
+        val dirA = tmp.newFolder("cap_a")
+        val dirB = tmp.newFolder("cap_b")
+
+        val mgrA = createManager(dirA, "laptop-a") {
+            it.copy(
+                deviceType = DeviceType.LINUX,
+                formFactor = FormFactor.LAPTOP,
+                capabilities = listOf("files", "messages", "share_url"),
+                enableUdp = true,
+                udpBroadcastIntervalMs = 60_000L,
+            )
+        }
+        mgrA.start()
+        val infoA = mgrA.localInfo()
+        val udpA = requireNotNull(infoA.udpPort)
+
+        val mgrB = createManager(dirB, "tab-b") {
+            it.copy(
+                deviceType = DeviceType.ANDROID,
+                formFactor = FormFactor.TABLET,
+                capabilities = listOf("files", "messages", "share_url"),
+                enableUdp = true,
+                udpBroadcastIntervalMs = 60_000L,
+                udpUnicastTargets = listOf(HostPort("127.0.0.1", udpA)),
+            )
+        }
+        val discJob = launch(start = CoroutineStart.UNDISPATCHED) {
+            val evt = waitForEvent<ArmadaEvent.DiscoveryFound>(mgrA) { it.deviceType == DeviceType.ANDROID }
+            assertEquals(listOf("files", "messages", "share_url"), evt.capabilities)
+            assertEquals(FormFactor.TABLET, evt.formFactor)
+        }
+        mgrB.start()
+        val infoB = mgrB.localInfo()
+        try {
+            discJob.join()
+            pairManagers(mgrA, mgrB)
+
+            val bOnA = mgrA.listPeers().first { it.deviceId == infoB.deviceId }
+            assertEquals(FormFactor.TABLET, bOnA.formFactor)
+            assertFalse(bOnA.supportsSms())
+
+            val capJob = launch(start = CoroutineStart.UNDISPATCHED) {
+                waitForEvent<ArmadaEvent.CapabilitiesUpdated>(mgrA) {
+                    it.deviceId == infoB.deviceId && it.capabilities.contains("sms")
+                }
+            }
+            mgrB.setCapabilities(listOf("files", "messages", "share_url", "sms"))
+            capJob.join()
+
+            val bUpdated = mgrA.listPeers().first { it.deviceId == infoB.deviceId }
+            assertTrue(bUpdated.supportsSms())
+        } finally {
+            mgrB.shutdown()
+            mgrA.shutdown()
+        }
+
+        // Restart mgrA while B is offline -> persisted metadata survives
+        val mgrA2 = createManager(dirA, "laptop-a") {
+            it.copy(deviceType = DeviceType.LINUX, formFactor = FormFactor.LAPTOP, enableUdp = false)
+        }
+        mgrA2.start()
+        try {
+            val persistedB = mgrA2.listPeers().first { it.deviceId == infoB.deviceId }
+            assertEquals(FormFactor.TABLET, persistedB.formFactor)
+            assertTrue(persistedB.supportsSms())
+        } finally {
+            mgrA2.shutdown()
+        }
+    }
+
+    @Test
+    fun legacyPeerCompatibilitySkipsCapUpdateAndFallsBackToDeviceType() = runBlocking {
+        val dirA = tmp.newFolder("legacy_a")
+        val dirB = tmp.newFolder("legacy_b")
+        val mgrA = createManager(dirA, "node-a")
+        mgrA.start()
+        val infoA = mgrA.localInfo()
+
+        val idB = FileIdentityStore(dirB).loadOrCreate()
+        val tlsB = ArmadaTlsContext(idB)
+        val sock = tlsB.connect(InetSocketAddress("127.0.0.1", infoA.tcpPort))
+        val out = DataOutputStream(BufferedOutputStream(sock.outputStream))
+        val inp = DataInputStream(BufferedInputStream(sock.inputStream))
+
+        try {
+            out.writeByte(ProtocolConstants.STREAM_CONTROL.toInt())
+            FrameCodec.writeControlMessage(
+                out,
+                ControlMessage.Hello(
+                    HelloPayload(
+                        deviceId = idB.deviceId,
+                        deviceName = "legacy-android",
+                        deviceType = DeviceType.ANDROID,
+                        protocolVersion = ProtocolConstants.PROTOCOL_VERSION,
+                        tcpPort = 55561,
+                        certFingerprint = idB.certFingerprint,
+                        capabilities = null,
+                        formFactor = null,
+                    ),
+                ),
+            )
+            assertTrue(FrameCodec.readControlMessage(inp) is ControlMessage.Hello)
+
+            val sas = computeSas(idB.certFingerprint, infoA.certFingerprint)
+            val reqWait = launch(start = CoroutineStart.UNDISPATCHED) {
+                waitForEvent<ArmadaEvent.PairingRequested>(mgrA) { it.deviceId == idB.deviceId }
+            }
+            FrameCodec.writeControlMessage(
+                out,
+                ControlMessage.PairRequest(
+                    PairRequestPayload(
+                        deviceId = idB.deviceId,
+                        deviceName = "legacy-android",
+                        deviceType = DeviceType.ANDROID,
+                        certFingerprint = idB.certFingerprint,
+                        verificationCode = sas,
+                    ),
+                ),
+            )
+            reqWait.join()
+            mgrA.approvePair(idB.deviceId)
+            withTimeout(5000L) {
+                while (true) {
+                    val m = FrameCodec.readControlMessage(inp)
+                    if (m is ControlMessage.PairResponse && m.payload.accepted) break
+                }
+            }
+
+            val peer = mgrA.listPeers().first { it.deviceId == idB.deviceId }
+            assertEquals(null, peer.capabilities)
+            assertTrue(peer.supportsSms())
+
+            // Must NOT send CapabilitiesUpdated to legacy peer
+            mgrA.setCapabilities(listOf("files"))
+            FrameCodec.writeControlMessage(out, ControlMessage.Ping(PingPayload(42L, 1000L)))
+            var gotPong = false
+            withTimeout(3000L) {
+                while (!gotPong) {
+                    val m = FrameCodec.readControlMessage(inp)
+                    assertFalse("CapabilitiesUpdated sent to legacy peer", m is ControlMessage.CapabilitiesUpdated)
+                    if (m is ControlMessage.Pong && m.payload.seq == 42L) {
+                        gotPong = true
+                    }
+                }
+            }
+            assertTrue(gotPong)
+        } finally {
+            runCatching { sock.close() }
+            mgrA.shutdown()
         }
     }
 }

@@ -12,6 +12,7 @@ import com.gammagamma.armada.discovery.NoopMdnsProvider
 import com.gammagamma.armada.discovery.UdpDiscoveryEngine
 import com.gammagamma.armada.protocol.BatteryState
 import com.gammagamma.armada.protocol.BatteryStatusPayload
+import com.gammagamma.armada.protocol.CapabilitiesUpdatedPayload
 import com.gammagamma.armada.protocol.ConnectionState
 import com.gammagamma.armada.protocol.ControlMessage
 import com.gammagamma.armada.protocol.DeviceType
@@ -22,6 +23,7 @@ import com.gammagamma.armada.protocol.FileCompletePayload
 import com.gammagamma.armada.protocol.FileOfferItem
 import com.gammagamma.armada.protocol.FileOfferPayload
 import com.gammagamma.armada.protocol.FileProgressPayload
+import com.gammagamma.armada.protocol.FormFactor
 import com.gammagamma.armada.protocol.FrameCodec
 import com.gammagamma.armada.protocol.HelloPayload
 import com.gammagamma.armada.protocol.HostPort
@@ -42,9 +44,12 @@ import com.gammagamma.armada.protocol.SmsReplyPayload
 import com.gammagamma.armada.protocol.SmsReplyResultPayload
 import com.gammagamma.armada.protocol.TextMessagePayload
 import com.gammagamma.armada.protocol.UnpairPayload
+import com.gammagamma.armada.protocol.defaultCapabilitiesFor
 import com.gammagamma.armada.protocol.isValidMessageText
 import com.gammagamma.armada.protocol.isValidSmsReplyText
+import com.gammagamma.armada.protocol.normalizeCapabilities
 import com.gammagamma.armada.protocol.normalizeShareTitle
+import com.gammagamma.armada.protocol.supportsSms
 import com.gammagamma.armada.protocol.validateAndNormalizeShareUrl
 import com.gammagamma.armada.store.InMemoryMessageStore
 import com.gammagamma.armada.store.MessageStore
@@ -109,6 +114,8 @@ import kotlin.random.Random
 data class ArmadaConfig(
     val deviceName: String,
     val deviceType: DeviceType = DeviceType.ANDROID,
+    val capabilities: List<String> = defaultCapabilitiesFor(deviceType),
+    val formFactor: FormFactor? = null,
     val tcpPort: Int = ProtocolConstants.DEFAULT_TCP_PORT,
     val udpPort: Int = ProtocolConstants.DEFAULT_UDP_PORT,
     val enableUdp: Boolean = true,
@@ -136,6 +143,8 @@ data class LocalInfo(
     @SerialName("cert_fingerprint") val certFingerprint: String,
     @SerialName("spki_fingerprint") val spkiFingerprint: String,
     @SerialName("tailscale") val tailscale: TailscaleStatus = TailscaleStatus(),
+    val capabilities: List<String> = emptyList(),
+    @SerialName("form_factor") val formFactor: FormFactor? = null,
 )
 
 @Serializable
@@ -146,6 +155,7 @@ data class PendingPairInfo(
     @SerialName("verification_code") val verificationCode: String,
     @SerialName("cert_fingerprint") val certFingerprint: String,
     val incoming: Boolean,
+    @SerialName("form_factor") val formFactor: FormFactor? = null,
 )
 
 @Serializable
@@ -153,6 +163,8 @@ data class PeerSnapshot(
     @SerialName("device_id") val deviceId: String,
     @SerialName("device_name") val deviceName: String,
     @SerialName("device_type") val deviceType: DeviceType,
+    val capabilities: List<String>? = null,
+    @SerialName("form_factor") val formFactor: FormFactor? = null,
     val paired: Boolean,
     val state: ConnectionState,
     @SerialName("known_addresses") val knownAddresses: List<HostPort>,
@@ -163,7 +175,9 @@ data class PeerSnapshot(
     @SerialName("tailscale_address") val tailscaleAddress: HostPort? = null,
     @SerialName("active_address") val activeAddress: HostPort? = null,
     @SerialName("active_transport") val activeTransport: ConnectionTransport? = null,
-)
+) {
+    fun supportsSms(): Boolean = supportsSms(deviceType, capabilities)
+}
 
 @Serializable
 enum class MessageDirection {
@@ -198,6 +212,8 @@ sealed interface ArmadaEvent {
         val deviceType: DeviceType,
         val addr: HostPort,
         val source: DiscoverySource,
+        val capabilities: List<String>? = null,
+        val formFactor: FormFactor? = null,
     ) : ArmadaEvent
 
     data class DiscoveryLost(
@@ -216,6 +232,7 @@ sealed interface ArmadaEvent {
         val deviceType: DeviceType,
         val verificationCode: String,
         val certFingerprint: String,
+        val formFactor: FormFactor? = null,
     ) : ArmadaEvent
 
     data class Paired(
@@ -264,6 +281,11 @@ sealed interface ArmadaEvent {
         val message: String,
     ) : ArmadaEvent
     data class TailscaleStatusChanged(val status: TailscaleStatus) : ArmadaEvent
+    data class CapabilitiesUpdated(
+        val deviceId: String,
+        val capabilities: List<String>,
+        val formFactor: FormFactor? = null,
+    ) : ArmadaEvent
 }
 
 private class ActiveConnHandle(
@@ -272,6 +294,7 @@ private class ActiveConnHandle(
     val remoteListenAddr: HostPort,
     val transport: ConnectionTransport,
     val tlsPeerFp: String,
+    val supportsCapabilitiesUpdate: Boolean,
     val socket: SSLSocket,
     val outboundChannel: Channel<ControlMessage>,
     val closed: AtomicBoolean,
@@ -291,6 +314,8 @@ private class PeerRuntime(
     val deviceId: String,
     var deviceName: String,
     var deviceType: DeviceType,
+    var capabilities: List<String>? = null,
+    var formFactor: FormFactor? = null,
     var state: ConnectionState = ConnectionState.DISCONNECTED,
     val discoveredAddrs: MutableList<HostPort> = mutableListOf(),
     var tailscaleAddress: HostPort? = null,
@@ -399,6 +424,11 @@ class ArmadaManager(
     private var currentDeviceName: String = config.deviceName
 
     @Volatile
+    private var currentCapabilities: List<String> = normalizeCapabilities(config.capabilities)
+
+    private val currentFormFactor: FormFactor? = config.formFactor?.normalizedOrNull()
+
+    @Volatile
     private var enableTailscale: Boolean = config.enableTailscale
 
     @Volatile
@@ -435,6 +465,8 @@ class ArmadaManager(
                     deviceId = rec.deviceId,
                     deviceName = rec.deviceName,
                     deviceType = rec.deviceType,
+                    capabilities = rec.capabilities?.let { normalizeCapabilities(it) },
+                    formFactor = rec.formFactor?.normalizedOrNull(),
                     state = ConnectionState.RECONNECTING,
                     tailscaleAddress = rec.tailscaleAddress,
                     certFingerprint = rec.certFingerprint,
@@ -465,6 +497,8 @@ class ArmadaManager(
                 unicastTargets = config.udpUnicastTargets,
                 tailscaleProbeIntervalMs = minOf(config.tailscaleProbeIntervalMs, config.tailscalePollIntervalMs),
                 tailscaleTargetsProvider = { currentTailscaleTargets },
+                capabilitiesProvider = { currentCapabilities },
+                formFactor = currentFormFactor,
             ) { evt ->
                 scope.launch { handleDiscoveryEvent(evt) }
             }
@@ -479,6 +513,8 @@ class ArmadaManager(
             deviceType = config.deviceType,
             tcpPort = actualTcpPort,
             fpPrefix = identity.fpPrefix(),
+            capabilities = currentCapabilities,
+            formFactor = currentFormFactor,
         ) { evt ->
             scope.launch { handleDiscoveryEvent(evt) }
         }
@@ -546,6 +582,8 @@ class ArmadaManager(
         deviceId = identity.deviceId,
         deviceName = currentDeviceName,
         deviceType = config.deviceType,
+        capabilities = currentCapabilities,
+        formFactor = currentFormFactor,
         tcpPort = actualTcpPort,
         udpPort = actualUdpPort,
         certFingerprint = identity.certFingerprint,
@@ -671,6 +709,35 @@ class ArmadaManager(
         refreshSnapshot()
     }
 
+    suspend fun setCapabilities(capabilities: List<String>) {
+        val normalized = normalizeCapabilities(capabilities)
+        currentCapabilities = normalized
+        if (!started.get()) return
+        udpEngine?.triggerProbe()
+        mdnsProvider.updateAdvertisement(currentDeviceName, normalized, currentFormFactor)
+        val targets = peersMutex.withLock {
+            peers.values
+                .filter { it.state == ConnectionState.CONNECTED_AUTHENTICATED }
+                .mapNotNull {
+                    it.activeConn
+                        ?.takeIf { c -> !c.closed.get() && c.supportsCapabilitiesUpdate }
+                        ?.outboundChannel
+                }
+        }
+        if (targets.isNotEmpty()) {
+            val msg = ControlMessage.CapabilitiesUpdated(
+                CapabilitiesUpdatedPayload(
+                    capabilities = normalized,
+                    formFactor = currentFormFactor,
+                ),
+            )
+            for (ch in targets) {
+                ch.trySend(msg)
+            }
+        }
+        refreshSnapshot()
+    }
+
     suspend fun listPeers(): List<PeerSnapshot> {
         val pairedMap = pairedStore.list().associateBy { it.deviceId }
         return peersMutex.withLock {
@@ -681,6 +748,8 @@ class ArmadaManager(
                     deviceId = p.deviceId,
                     deviceName = p.deviceName,
                     deviceType = p.deviceType,
+                    capabilities = p.capabilities ?: rec?.capabilities,
+                    formFactor = p.formFactor ?: rec?.formFactor?.normalizedOrNull(),
                     paired = rec != null,
                     state = p.state,
                     knownAddresses = rec?.knownAddresses ?: emptyList(),
@@ -800,7 +869,7 @@ class ArmadaManager(
             connectPeer(deviceId)
         }
 
-        val (outbound, sas, remoteName, remoteType, remoteFp) = peersMutex.withLock {
+        val (outbound, sas, remoteName, remoteType, remoteForm, remoteFp) = peersMutex.withLock {
             val p = peers[deviceId] ?: throw IOException("device not found: $deviceId")
             val c = p.activeConn?.takeIf { !it.closed.get() } ?: throw IOException("device not connected: $deviceId")
             val code = computeSas(identity.certFingerprint, c.tlsPeerFp)
@@ -811,8 +880,9 @@ class ArmadaManager(
                 verificationCode = code,
                 certFingerprint = c.tlsPeerFp,
                 incoming = false,
+                formFactor = p.formFactor,
             )
-            Tuple5(c.outboundChannel, code, p.deviceName, p.deviceType, c.tlsPeerFp)
+            Tuple6(c.outboundChannel, code, p.deviceName, p.deviceType, p.formFactor, c.tlsPeerFp)
         }
 
         outbound.send(
@@ -845,7 +915,7 @@ class ArmadaManager(
     }
 
     private suspend fun respondPair(deviceId: String, accepted: Boolean, reason: String?) {
-        val (outbound, listenAddr, remoteFp, devName, devType, tsAddr) = peersMutex.withLock {
+        val info = peersMutex.withLock {
             val p = peers[deviceId] ?: throw IOException("device not found: $deviceId")
             val pending = p.pendingPairing ?: throw IllegalStateException("no pending pair request for $deviceId")
             p.pendingPairing = null
@@ -853,7 +923,16 @@ class ArmadaManager(
             if (accepted) {
                 p.state = ConnectionState.CONNECTED_AUTHENTICATED
             }
-            Tuple6(c.outboundChannel, c.remoteListenAddr, pending.certFingerprint, p.deviceName, p.deviceType, p.tailscaleAddress)
+            PendingAcceptSnapshot(
+                outbound = c.outboundChannel,
+                listenAddr = c.remoteListenAddr,
+                remoteFp = pending.certFingerprint,
+                devName = p.deviceName,
+                devType = p.deviceType,
+                tsAddr = p.tailscaleAddress,
+                capabilities = p.capabilities,
+                formFactor = p.formFactor,
+            )
         }
 
         if (accepted) {
@@ -861,24 +940,26 @@ class ArmadaManager(
             pairedStore.upsert(
                 PairedDeviceRecord(
                     deviceId = deviceId,
-                    deviceName = devName,
-                    deviceType = devType,
-                    certFingerprint = remoteFp,
-                    knownAddresses = listOf(listenAddr),
+                    deviceName = info.devName,
+                    deviceType = info.devType,
+                    certFingerprint = info.remoteFp,
+                    knownAddresses = listOf(info.listenAddr),
                     pairedAtMs = now,
                     lastSeenMs = now,
-                    tailscaleAddress = tsAddr ?: listenAddr.takeIf { isTailscaleHost(it.host) },
+                    tailscaleAddress = info.tsAddr ?: info.listenAddr.takeIf { isTailscaleHost(it.host) },
+                    capabilities = info.capabilities,
+                    formFactor = info.formFactor,
                 ),
             )
         }
 
-        outbound.send(ControlMessage.PairResponse(PairResponsePayload(accepted = accepted, reason = reason)))
+        info.outbound.send(ControlMessage.PairResponse(PairResponsePayload(accepted = accepted, reason = reason)))
 
         if (accepted) {
-            emit(ArmadaEvent.Paired(deviceId, devName, devType, remoteFp))
+            emit(ArmadaEvent.Paired(deviceId, info.devName, info.devType, info.remoteFp))
             emit(ArmadaEvent.PeerStateChanged(deviceId, ConnectionState.CONNECTED_AUTHENTICATED))
             val bat = batteryProvider.current()
-            outbound.trySend(
+            info.outbound.trySend(
                 ControlMessage.BatteryStatus(
                     BatteryStatusPayload(bat.level, bat.isCharging, bat.isPresent),
                 ),
@@ -1258,6 +1339,15 @@ class ArmadaManager(
                     }
                     entry.deviceName = dev.deviceName
                     entry.deviceType = dev.deviceType
+                    if (entry.state != ConnectionState.CONNECTED_AUTHENTICATED) {
+                        if (dev.capabilities != null) {
+                            entry.capabilities = normalizeCapabilities(dev.capabilities)
+                        }
+                        val normForm = dev.formFactor?.normalizedOrNull()
+                        if (normForm != null) {
+                            entry.formFactor = normForm
+                        }
+                    }
                     entry.pushDiscoveredAddr(dev.addr)
                     entry.recordDiscovery(dev.source, now)
                     val evicted = supersedeEndpointLocked(dev.deviceId, dev.addr)
@@ -1283,7 +1373,17 @@ class ArmadaManager(
                 if (isPaired) {
                     pairedStore.recordAddress(dev.deviceId, dev.addr)
                 }
-                emit(ArmadaEvent.DiscoveryFound(dev.deviceId, dev.deviceName, dev.deviceType, dev.addr, dev.source))
+                emit(
+                    ArmadaEvent.DiscoveryFound(
+                        dev.deviceId,
+                        dev.deviceName,
+                        dev.deviceType,
+                        dev.addr,
+                        dev.source,
+                        dev.capabilities,
+                        dev.formFactor,
+                    ),
+                )
                 for ((evId, evSrc) in evicted) {
                     emit(ArmadaEvent.DiscoveryLost(evId, evSrc))
                 }
@@ -1419,6 +1519,8 @@ class ArmadaManager(
                     tcpPort = actualTcpPort,
                     certFingerprint = identity.certFingerprint,
                     tailscaleIp = localTsIp,
+                    capabilities = currentCapabilities,
+                    formFactor = currentFormFactor,
                 ),
             )
             FrameCodec.writeControlMessage(out, hello)
@@ -1454,6 +1556,9 @@ class ArmadaManager(
 
             val rId = remoteHello.deviceId
             peerId = rId
+            val remoteCaps = remoteHello.capabilities?.let { normalizeCapabilities(it) }
+            val remoteForm = remoteHello.formFactor?.normalizedOrNull()
+            val supportsCapsUpdate = remoteCaps != null
             val remoteListenAddr = HostPort(peerSocketAddr.host, remoteHello.tcpPort)
             val connTransport = ConnectionTransport.fromHost(peerSocketAddr.host)
             val helloTsAddr = remoteHello.tailscaleIp
@@ -1503,6 +1608,7 @@ class ArmadaManager(
                 remoteListenAddr = remoteListenAddr,
                 transport = connTransport,
                 tlsPeerFp = tlsPeerFp,
+                supportsCapabilitiesUpdate = supportsCapsUpdate,
                 socket = socket,
                 outboundChannel = outboundChan,
                 closed = closed,
@@ -1519,6 +1625,12 @@ class ArmadaManager(
                 }
                 entry.deviceName = remoteHello.deviceName
                 entry.deviceType = remoteHello.deviceType
+                if (remoteCaps != null) {
+                    entry.capabilities = remoteCaps
+                }
+                if (remoteForm != null) {
+                    entry.formFactor = remoteForm
+                }
                 entry.certFingerprint = tlsPeerFp
                 entry.keyMismatchBlocked = false
                 entry.pushDiscoveredAddr(remoteListenAddr)
@@ -1590,6 +1702,12 @@ class ArmadaManager(
             connHandle = handle
             if (isPaired) {
                 pairedStore.recordAddress(rId, remoteListenAddr)
+                pairedStore.recordMetadata(
+                    deviceId = rId,
+                    deviceName = remoteHello.deviceName,
+                    capabilities = remoteCaps,
+                    formFactor = remoteForm,
+                )
             }
             emit(ArmadaEvent.PeerStateChanged(rId, newState))
             refreshSnapshot()
@@ -1760,29 +1878,38 @@ class ArmadaManager(
                     outbound.trySend(ControlMessage.PairResponse(PairResponsePayload(accepted = true, reason = null)))
                     return true
                 }
-                val pending = PendingPairInfo(
-                    deviceId = peerId,
-                    deviceName = req.deviceName,
-                    deviceType = req.deviceType,
-                    verificationCode = expectedSas,
-                    certFingerprint = tlsPeerFp,
-                    incoming = true,
-                )
-                peersMutex.withLock {
-                    peers[peerId]?.pendingPairing = pending
+                val pForm = peersMutex.withLock {
+                    val entry = peers[peerId]
+                    val ff = entry?.formFactor
+                    entry?.pendingPairing = PendingPairInfo(
+                        deviceId = peerId,
+                        deviceName = req.deviceName,
+                        deviceType = req.deviceType,
+                        verificationCode = expectedSas,
+                        certFingerprint = tlsPeerFp,
+                        incoming = true,
+                        formFactor = ff,
+                    )
+                    ff
                 }
-                emit(ArmadaEvent.PairingRequested(peerId, req.deviceName, req.deviceType, expectedSas, tlsPeerFp))
+                emit(ArmadaEvent.PairingRequested(peerId, req.deviceName, req.deviceType, expectedSas, tlsPeerFp, pForm))
                 refreshSnapshot()
             }
             is ControlMessage.PairResponse -> {
                 val resp = msg.payload
                 if (resp.accepted) {
-                    val (devName, devType, tsAddr) = peersMutex.withLock {
+                    val acceptedInfo = peersMutex.withLock {
                         val entry = peers[peerId] ?: return true
                         entry.pendingPairing = null
                         entry.state = ConnectionState.CONNECTED_AUTHENTICATED
-                        Triple(entry.deviceName, entry.deviceType, entry.tailscaleAddress)
+                        Triple(
+                            Triple(entry.deviceName, entry.deviceType, entry.tailscaleAddress),
+                            entry.capabilities,
+                            entry.formFactor,
+                        )
                     }
+                    val (base, devCaps, devForm) = acceptedInfo
+                    val (devName, devType, tsAddr) = base
                     val now = System.currentTimeMillis()
                     pairedStore.upsert(
                         PairedDeviceRecord(
@@ -1794,6 +1921,8 @@ class ArmadaManager(
                             pairedAtMs = now,
                             lastSeenMs = now,
                             tailscaleAddress = tsAddr ?: remoteListenAddr.takeIf { isTailscaleHost(it.host) },
+                            capabilities = devCaps,
+                            formFactor = devForm,
                         ),
                     )
                     emit(ArmadaEvent.Paired(peerId, devName, devType, tlsPeerFp))
@@ -1872,6 +2001,29 @@ class ArmadaManager(
                     timestampMs = System.currentTimeMillis(),
                 )
                 emit(ArmadaEvent.UrlShared(rec))
+            }
+            is ControlMessage.CapabilitiesUpdated -> {
+                val normCaps = normalizeCapabilities(msg.payload.capabilities)
+                val normForm = msg.payload.formFactor?.normalizedOrNull()
+                peersMutex.withLock {
+                    val entry = peers[peerId]
+                    if (entry != null) {
+                        entry.capabilities = normCaps
+                        if (normForm != null) {
+                            entry.formFactor = normForm
+                        }
+                    }
+                }
+                if (pairedStore.isPaired(peerId)) {
+                    pairedStore.recordMetadata(
+                        deviceId = peerId,
+                        deviceName = null,
+                        capabilities = normCaps,
+                        formFactor = normForm,
+                    )
+                }
+                emit(ArmadaEvent.CapabilitiesUpdated(peerId, normCaps, normForm))
+                refreshSnapshot()
             }
             is ControlMessage.SmsNotification -> {
                 emit(ArmadaEvent.SmsNotificationReceived(peerId, msg.payload))
@@ -2175,7 +2327,6 @@ class ArmadaManager(
 }
 
 private data class Tuple4<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
-private data class Tuple5<A, B, C, D, E>(val first: A, val second: B, val third: C, val fourth: D, val fifth: E)
 private data class Tuple6<A, B, C, D, E, F>(
     val first: A,
     val second: B,
@@ -2183,4 +2334,14 @@ private data class Tuple6<A, B, C, D, E, F>(
     val fourth: D,
     val fifth: E,
     val sixth: F,
+)
+private class PendingAcceptSnapshot(
+    val outbound: Channel<ControlMessage>,
+    val listenAddr: HostPort,
+    val remoteFp: String,
+    val devName: String,
+    val devType: DeviceType,
+    val tsAddr: HostPort?,
+    val capabilities: List<String>?,
+    val formFactor: FormFactor?,
 )

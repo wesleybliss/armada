@@ -14,11 +14,11 @@ use armada_core::messages::MAX_MESSAGE_HISTORY;
 use armada_core::protocol::{
     normalize_share_title, read_control_message, read_frame, read_json_frame, validate_share_url,
     write_control_message, write_frame, write_json_frame, BatteryState, BatteryStatusPayload,
-    ConnectionState, ControlMessage, DataStreamFooter, DataStreamHeader, DeviceType,
-    FileAcceptPayload, FileOfferItem, FileOfferPayload, HelloPayload, PairRequestPayload,
-    PairResponsePayload, ShareUrlPayload, TextMessagePayload, MAX_FRAME_LEN,
-    MAX_SHARE_TITLE_CHARS, MAX_SHARE_URL_BYTES, MAX_TEXT_MESSAGE_BYTES, PROTOCOL_VERSION,
-    STREAM_CONTROL, STREAM_DATA,
+    CapabilitiesUpdatedPayload, ConnectionState, ControlMessage, DataStreamFooter, DataStreamHeader,
+    DeviceType, FileAcceptPayload, FileOfferItem, FileOfferPayload, FormFactor, HelloPayload,
+    PairRequestPayload, PairResponsePayload, PingPayload, ShareUrlPayload, TextMessagePayload,
+    MAX_FRAME_LEN, MAX_SHARE_TITLE_CHARS, MAX_SHARE_URL_BYTES, MAX_TEXT_MESSAGE_BYTES,
+    PROTOCOL_VERSION, STREAM_CONTROL, STREAM_DATA,
 };
 use armada_core::sms::{
     SmsAttachmentInfo, SmsConversationSummary, SmsConversationsRequestPayload,
@@ -92,6 +92,8 @@ async fn protocol_framing_and_sas_determinism() {
         tcp_port: 51716,
         cert_fingerprint: fp_a.into(),
         tailscale_ip: None,
+        capabilities: Some(vec!["files".into(), "messages".into()]),
+        form_factor: Some(armada_core::FormFactor::Laptop),
     });
     let mut buf = Vec::new();
     write_control_message(&mut buf, &msg).await.unwrap();
@@ -217,6 +219,8 @@ async fn unpaired_auth_gate_rejects_privileged_messages() {
         tcp_port: 55555,
         cert_fingerprint: id_b.cert_fingerprint.clone(),
         tailscale_ip: None,
+        capabilities: None,
+        form_factor: None,
     });
     write_control_message(&mut stream, &hello_b).await.unwrap();
     let first = read_control_message(&mut stream).await.unwrap();
@@ -290,6 +294,22 @@ async fn unpaired_auth_gate_rejects_privileged_messages() {
     .unwrap();
     let err4 = read_control_message(&mut stream).await.unwrap();
     match err4 {
+        ControlMessage::Error(e) => assert_eq!(e.code, "UNAUTHENTICATED"),
+        other => panic!("expected UNAUTHENTICATED error, got {other:?}"),
+    }
+
+    // Try CapabilitiesUpdated while unpaired
+    write_control_message(
+        &mut stream,
+        &ControlMessage::CapabilitiesUpdated(CapabilitiesUpdatedPayload {
+            capabilities: vec!["files".into()],
+            form_factor: Some(FormFactor::Tablet),
+        }),
+    )
+    .await
+    .unwrap();
+    let err5 = read_control_message(&mut stream).await.unwrap();
+    match err5 {
         ControlMessage::Error(e) => assert_eq!(e.code, "UNAUTHENTICATED"),
         other => panic!("expected UNAUTHENTICATED error, got {other:?}"),
     }
@@ -679,6 +699,8 @@ async fn incoming_transfer_abrupt_eof_and_stall_timeout_fail_cleanly() {
             tcp_port: 55556,
             cert_fingerprint: id_b.cert_fingerprint.clone(),
             tailscale_ip: None,
+            capabilities: None,
+            form_factor: None,
         }),
     )
     .await
@@ -899,6 +921,8 @@ async fn outgoing_transfer_stalled_ack_times_out_and_fails() {
                         tcp_port: mock_port,
                         cert_fingerprint: mock_fp.clone(),
                         tailscale_ip: None,
+                        capabilities: None,
+                        form_factor: None,
                     }),
                 )
                 .await
@@ -1160,6 +1184,8 @@ async fn invalid_incoming_text_message_is_dropped_without_closing_connection() {
             tcp_port: 55557,
             cert_fingerprint: id_b.cert_fingerprint.clone(),
             tailscale_ip: None,
+            capabilities: None,
+            form_factor: None,
         }),
     )
     .await
@@ -1466,6 +1492,8 @@ async fn sms_protocol_round_trip_and_auth_gate() {
             tcp_port: 55556,
             cert_fingerprint: id_b.cert_fingerprint.clone(),
             tailscale_ip: None,
+            capabilities: None,
+            form_factor: None,
         }),
     )
     .await
@@ -1821,6 +1849,8 @@ async fn share_url_roundtrip_and_invalid_wire_drop() {
             tcp_port: 55556,
             cert_fingerprint: id_cli.cert_fingerprint.clone(),
             tailscale_ip: None,
+            capabilities: None,
+            form_factor: None,
         }),
     )
     .await
@@ -2137,4 +2167,222 @@ async fn tailscale_reconnect_prefers_lan_over_unreachable_tailscale() {
 
     node_a2.shutdown().await;
     node_b2.shutdown().await;
+}
+
+#[tokio::test]
+async fn capabilities_and_form_factor_discovery_persistence_and_live_update() {
+    let dir_a = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+
+    let mut cfg_a = test_config("laptop-a", dir_a.path());
+    cfg_a.enable_udp = true;
+    cfg_a.udp_broadcast_interval = Duration::from_secs(60);
+    cfg_a.form_factor = Some(FormFactor::Laptop);
+    cfg_a.capabilities = vec!["files".into(), "messages".into(), "share_url".into()];
+    let node_a = ArmadaNode::start(cfg_a.clone(), None).await.unwrap();
+    let mut rx_a = node_a.subscribe();
+    let info_a = node_a.local_info().await;
+    let udp_a = info_a.udp_port.unwrap();
+
+    let mut cfg_b = test_config("tab-b", dir_b.path());
+    cfg_b.device_type = DeviceType::Android;
+    cfg_b.form_factor = Some(FormFactor::Tablet);
+    cfg_b.capabilities = vec!["files".into(), "messages".into(), "share_url".into()];
+    cfg_b.enable_udp = true;
+    cfg_b.udp_broadcast_interval = Duration::from_secs(60);
+    cfg_b.udp_unicast_targets = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), udp_a)];
+    let node_b = ArmadaNode::start(cfg_b, None).await.unwrap();
+    let info_b = node_b.local_info().await;
+
+    let disc_evt = wait_for_event(&mut rx_a, Duration::from_secs(5), |e| {
+        matches!(e, ArmadaEvent::DiscoveryFound { device_id, .. } if device_id == &info_b.device_id)
+    })
+    .await;
+    match disc_evt {
+        ArmadaEvent::DiscoveryFound {
+            capabilities,
+            form_factor,
+            ..
+        } => {
+            assert_eq!(
+                capabilities,
+                Some(vec!["files".into(), "messages".into(), "share_url".into()])
+            );
+            assert_eq!(form_factor, Some(FormFactor::Tablet));
+        }
+        _ => unreachable!(),
+    }
+
+    pair_nodes(&node_a, &node_b).await;
+
+    let b_on_a = node_a
+        .list_peers()
+        .await
+        .into_iter()
+        .find(|p| p.device_id == info_b.device_id)
+        .unwrap();
+    assert_eq!(b_on_a.form_factor, Some(FormFactor::Tablet));
+    assert!(!b_on_a.supports_sms());
+
+    // Live-update capabilities on B -> A updates runtime + store
+    node_b
+        .set_capabilities(vec![
+            "files".into(),
+            "messages".into(),
+            "share_url".into(),
+            "sms".into(),
+        ])
+        .await;
+    wait_for_event(&mut rx_a, Duration::from_secs(5), |e| {
+        matches!(
+            e,
+            ArmadaEvent::CapabilitiesUpdated { device_id, capabilities, .. }
+            if device_id == &info_b.device_id && capabilities.iter().any(|c| c == "sms")
+        )
+    })
+    .await;
+    let b_on_a_updated = node_a
+        .list_peers()
+        .await
+        .into_iter()
+        .find(|p| p.device_id == info_b.device_id)
+        .unwrap();
+    assert!(b_on_a_updated.supports_sms());
+
+    // Restart node_a with node_b offline -> persisted capabilities & form_factor survive
+    node_b.shutdown().await;
+    node_a.shutdown().await;
+    drop(node_b);
+    drop(node_a);
+
+    let mut cfg_a2 = test_config("laptop-a", dir_a.path());
+    cfg_a2.enable_udp = false;
+    let node_a2 = ArmadaNode::start(cfg_a2, None).await.unwrap();
+    let b_persisted = node_a2
+        .list_peers()
+        .await
+        .into_iter()
+        .find(|p| p.device_id == info_b.device_id)
+        .unwrap();
+    assert_eq!(b_persisted.form_factor, Some(FormFactor::Tablet));
+    assert!(b_persisted.supports_sms());
+    node_a2.shutdown().await;
+}
+
+#[tokio::test]
+async fn legacy_peer_without_capabilities_uses_fallback_and_receives_no_cap_updates() {
+    let dir_a = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+
+    let node_a = ArmadaNode::start(test_config("node-a", dir_a.path()), None)
+        .await
+        .unwrap();
+    let mut rx_a = node_a.subscribe();
+    let info_a = node_a.local_info().await;
+
+    let id_b = DeviceIdentity::load_or_create(&dir_b.path().join("data")).unwrap();
+    let tls_b = ArmadaTlsContext::new(&id_b).unwrap();
+    let tcp = TcpStream::connect(SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        info_a.tcp_port,
+    ))
+    .await
+    .unwrap();
+    let mut ctrl = tls_b
+        .connector
+        .connect(ArmadaTlsContext::dummy_server_name(), tcp)
+        .await
+        .unwrap();
+    ctrl.write_all(&[STREAM_CONTROL]).await.unwrap();
+    write_control_message(
+        &mut ctrl,
+        &ControlMessage::Hello(HelloPayload {
+            device_id: id_b.device_id.clone(),
+            device_name: "legacy-phone".into(),
+            device_type: DeviceType::Android,
+            protocol_version: PROTOCOL_VERSION,
+            tcp_port: 55560,
+            cert_fingerprint: id_b.cert_fingerprint.clone(),
+            tailscale_ip: None,
+            capabilities: None,
+            form_factor: None,
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        read_control_message(&mut ctrl).await.unwrap(),
+        ControlMessage::Hello(_)
+    ));
+
+    let sas = compute_sas(&id_b.cert_fingerprint, &info_a.cert_fingerprint);
+    write_control_message(
+        &mut ctrl,
+        &ControlMessage::PairRequest(PairRequestPayload {
+            device_id: id_b.device_id.clone(),
+            device_name: "legacy-phone".into(),
+            device_type: DeviceType::Android,
+            cert_fingerprint: id_b.cert_fingerprint.clone(),
+            verification_code: sas,
+        }),
+    )
+    .await
+    .unwrap();
+    wait_for_event(&mut rx_a, Duration::from_secs(5), |e| {
+        matches!(e, ArmadaEvent::PairingRequested { device_id, .. } if device_id == &id_b.device_id)
+    })
+    .await;
+    node_a.approve_pair(&id_b.device_id).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(
+                read_control_message(&mut ctrl).await.unwrap(),
+                ControlMessage::PairResponse(PairResponsePayload { accepted: true, .. })
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let legacy_peer = node_a
+        .list_peers()
+        .await
+        .into_iter()
+        .find(|p| p.device_id == id_b.device_id)
+        .unwrap();
+    assert_eq!(legacy_peer.capabilities, None);
+    assert!(legacy_peer.supports_sms());
+
+    // Changing local capabilities must NOT emit CapabilitiesUpdated to a legacy peer
+    node_a.set_capabilities(vec!["files".into()]).await;
+    write_control_message(
+        &mut ctrl,
+        &ControlMessage::Ping(PingPayload {
+            seq: 99,
+            sent_at_ms: 1234,
+        }),
+    )
+    .await
+    .unwrap();
+    let mut got_pong = false;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !got_pong {
+            match read_control_message(&mut ctrl).await.unwrap() {
+                ControlMessage::CapabilitiesUpdated(_) => {
+                    panic!("unexpected CapabilitiesUpdated sent to legacy peer");
+                }
+                ControlMessage::Pong(p) if p.seq == 99 => {
+                    got_pong = true;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(got_pong);
+
+    node_a.shutdown().await;
 }

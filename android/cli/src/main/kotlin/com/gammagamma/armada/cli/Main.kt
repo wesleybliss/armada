@@ -10,6 +10,7 @@ import com.gammagamma.armada.manager.LocalInfo
 import com.gammagamma.armada.protocol.ArmadaJson
 import com.gammagamma.armada.protocol.BatteryState
 import com.gammagamma.armada.protocol.DeviceType
+import com.gammagamma.armada.protocol.FormFactor
 import com.gammagamma.armada.protocol.HostPort
 import com.gammagamma.armada.protocol.ProtocolConstants
 import com.gammagamma.armada.protocol.SmsMessage
@@ -18,6 +19,8 @@ import com.gammagamma.armada.protocol.SmsReplyResultPayload
 import com.gammagamma.armada.protocol.SmsStyleKind
 import com.gammagamma.armada.protocol.SmsStyleSpan
 import com.gammagamma.armada.protocol.SmsTransport
+import com.gammagamma.armada.protocol.defaultCapabilitiesFor
+import com.gammagamma.armada.protocol.normalizeCapabilities
 import com.gammagamma.armada.store.AtomicFilePairedDeviceStore
 import com.gammagamma.armada.tailscale.JvmTailscaleProvider
 import com.gammagamma.armada.tailscale.NoopTailscaleProvider
@@ -66,6 +69,8 @@ internal data class CliOptions(
     val heartbeatMs: Long = 10_000L,
     val backoffMs: Long = 1_000L,
     val json: Boolean = false,
+    val capabilities: List<String> = defaultCapabilitiesFor(DeviceType.ANDROID),
+    val formFactor: FormFactor? = null,
 ) {
     fun resolvedDownloadDir(): File {
         val base = File(dataDir)
@@ -75,6 +80,8 @@ internal data class CliOptions(
     fun toArmadaConfig(): ArmadaConfig = ArmadaConfig(
         deviceName = name,
         deviceType = DeviceType.ANDROID,
+        capabilities = capabilities,
+        formFactor = formFactor,
         tcpPort = port,
         udpPort = udpPort,
         enableUdp = !noUdp,
@@ -107,6 +114,8 @@ internal fun parseArgs(args: Array<String>): ParseResult {
     var heartbeatMs = 10_000L
     var backoffMs = 1_000L
     var json = false
+    var capabilities = defaultCapabilitiesFor(DeviceType.ANDROID)
+    var formFactor: FormFactor? = null
 
     var i = 0
     while (i < args.size) {
@@ -156,6 +165,19 @@ internal fun parseArgs(args: Array<String>): ParseResult {
                 "--json" -> {
                     if (inlineVal != null) throw IllegalArgumentException("$flag does not take a value")
                     json = true
+                }
+                "--capabilities" -> {
+                    val v = requireValue().trim()
+                    capabilities = if (v.isEmpty() || v.equals("none", ignoreCase = true)) {
+                        emptyList()
+                    } else {
+                        normalizeCapabilities(v.split(','))
+                    }
+                }
+                "--form-factor" -> {
+                    val v = requireValue()
+                    formFactor = FormFactor.fromWire(v)
+                        ?: throw IllegalArgumentException("invalid --form-factor '$v': expected phone|tablet|desktop|laptop")
                 }
                 "--data-dir" -> dataDir = requireValue()
                 "--download-dir" -> downloadDir = requireValue()
@@ -211,6 +233,8 @@ internal fun parseArgs(args: Array<String>): ParseResult {
             heartbeatMs = heartbeatMs,
             backoffMs = backoffMs,
             json = json,
+            capabilities = capabilities,
+            formFactor = formFactor,
         ),
     )
 }
@@ -233,6 +257,8 @@ internal fun usageText(): String = buildString {
     appendLine("  --heartbeat-ms <long>        Heartbeat interval in ms (default: 10000)")
     appendLine("  --backoff-ms <long>       Base reconnect backoff in ms (default: 1000)")
     appendLine("  --json                    Emit compact JSON-Lines events/results to stdout")
+    appendLine("  --capabilities <csv|none> Comma-separated advertised capabilities")
+    appendLine("  --form-factor <kind>      Advertised form factor (phone|tablet|desktop|laptop)")
     appendLine("  -h, --help                Show this help message and exit")
 }
 
@@ -304,6 +330,8 @@ internal fun startedJson(info: LocalInfo): JsonObject = buildJsonObject {
     put("device_id", info.deviceId)
     put("device_name", info.deviceName)
     put("device_type", ArmadaJson.encodeToJsonElement(info.deviceType))
+    put("capabilities", ArmadaJson.encodeToJsonElement(info.capabilities))
+    put("form_factor", ArmadaJson.encodeToJsonElement(info.formFactor))
     put("tcp_port", info.tcpPort)
     put("udp_port", info.udpPort)
     put("cert_fingerprint", info.certFingerprint)
@@ -331,6 +359,8 @@ internal fun eventToJson(event: ArmadaEvent): JsonObject = when (event) {
         put("device_type", ArmadaJson.encodeToJsonElement(event.deviceType))
         put("addr", event.addr.toString())
         put("source", ArmadaJson.encodeToJsonElement(event.source))
+        put("capabilities", ArmadaJson.encodeToJsonElement(event.capabilities))
+        put("form_factor", ArmadaJson.encodeToJsonElement(event.formFactor))
     }
     is ArmadaEvent.DiscoveryLost -> buildJsonObject {
         put("event", "discovery_lost")
@@ -347,6 +377,7 @@ internal fun eventToJson(event: ArmadaEvent): JsonObject = when (event) {
         put("device_id", event.deviceId)
         put("device_name", event.deviceName)
         put("device_type", ArmadaJson.encodeToJsonElement(event.deviceType))
+        put("form_factor", ArmadaJson.encodeToJsonElement(event.formFactor))
         put("verification_code", event.verificationCode)
         put("cert_fingerprint", event.certFingerprint)
     }
@@ -473,6 +504,12 @@ internal fun eventToJson(event: ArmadaEvent): JsonObject = when (event) {
         put("event", "tailscale_status_changed")
         put("status", ArmadaJson.encodeToJsonElement(event.status))
     }
+    is ArmadaEvent.CapabilitiesUpdated -> buildJsonObject {
+        put("event", "capabilities_updated")
+        put("device_id", event.deviceId)
+        put("capabilities", ArmadaJson.encodeToJsonElement(event.capabilities))
+        put("form_factor", ArmadaJson.encodeToJsonElement(event.formFactor))
+    }
 }
 
 private fun formatEventHuman(event: ArmadaEvent): String = when (event) {
@@ -530,6 +567,8 @@ private fun formatEventHuman(event: ArmadaEvent): String = when (event) {
         "event sms_messages_received device_id=${event.deviceId} thread=${event.response.threadKey} count=${event.response.messages.size}"
     is ArmadaEvent.TailscaleStatusChanged ->
         "event tailscale_status_changed enabled=${event.status.enabled} available=${event.status.available} self_ip=${event.status.selfIp} peers=${event.status.onlinePeerCount}"
+    is ArmadaEvent.CapabilitiesUpdated ->
+        "event capabilities_updated device_id=${event.deviceId} caps=${event.capabilities} form=${event.formFactor}"
 }
 
 internal fun tokenizeCommand(line: String): List<String> {
@@ -609,6 +648,8 @@ internal suspend fun executeCommand(
                     put("device_id", info.deviceId)
                     put("device_name", info.deviceName)
                     put("device_type", ArmadaJson.encodeToJsonElement(info.deviceType))
+                    put("capabilities", ArmadaJson.encodeToJsonElement(info.capabilities))
+                    put("form_factor", ArmadaJson.encodeToJsonElement(info.formFactor))
                     put("tcp_port", info.tcpPort)
                     put("udp_port", info.udpPort)
                     put("cert_fingerprint", info.certFingerprint)
@@ -781,6 +822,19 @@ internal suspend fun executeCommand(
                 val tid = args[0]
                 manager.cancelTransfer(tid)
                 buildJsonObject { put("transfer_id", tid) }
+            }
+            "set-capabilities" -> {
+                require(args.size == 1) { "usage: set-capabilities <csv|none>" }
+                val raw = args[0].trim()
+                val caps = if (raw.isEmpty() || raw.equals("none", ignoreCase = true)) {
+                    emptyList()
+                } else {
+                    normalizeCapabilities(raw.split(','))
+                }
+                manager.setCapabilities(caps)
+                buildJsonObject {
+                    put("capabilities", ArmadaJson.encodeToJsonElement(caps))
+                }
             }
             "network-changed" -> {
                 require(args.isEmpty()) { "usage: network-changed" }
