@@ -21,6 +21,8 @@ import com.gammagamma.armada.protocol.SmsStyleSpan
 import com.gammagamma.armada.protocol.SmsTransport
 import com.gammagamma.armada.protocol.defaultCapabilitiesFor
 import com.gammagamma.armada.protocol.normalizeCapabilities
+import com.gammagamma.armada.store.AccessMethod
+import com.gammagamma.armada.store.AccessMethodKind
 import com.gammagamma.armada.store.AtomicFilePairedDeviceStore
 import com.gammagamma.armada.tailscale.JvmTailscaleProvider
 import com.gammagamma.armada.tailscale.NoopTailscaleProvider
@@ -64,6 +66,7 @@ internal data class CliOptions(
     val udpTargets: List<HostPort> = emptyList(),
     val noMdns: Boolean = false,
     val noTailscale: Boolean = false,
+    val noRelay: Boolean = false,
     val tailscalePeers: List<HostPort> = emptyList(),
     val tailscaleSelfIp: String? = null,
     val heartbeatMs: Long = 10_000L,
@@ -90,6 +93,7 @@ internal data class CliOptions(
         baseBackoffMs = backoffMs,
         maxBackoffMs = minOf(30_000L, maxOf(2_000L, backoffMs * 16L)),
         enableTailscale = !noTailscale,
+        allowPeerRelay = !noRelay,
     )
 }
 
@@ -109,6 +113,7 @@ internal fun parseArgs(args: Array<String>): ParseResult {
     val udpTargets = mutableListOf<HostPort>()
     var noMdns = false
     var noTailscale = false
+    var noRelay = false
     val tailscalePeers = mutableListOf<HostPort>()
     var tailscaleSelfIp: String? = null
     var heartbeatMs = 10_000L
@@ -147,6 +152,10 @@ internal fun parseArgs(args: Array<String>): ParseResult {
                 "--no-tailscale" -> {
                     if (inlineVal != null) throw IllegalArgumentException("$flag does not take a value")
                     noTailscale = true
+                }
+                "--no-relay" -> {
+                    if (inlineVal != null) throw IllegalArgumentException("$flag does not take a value")
+                    noRelay = true
                 }
                 "--tailscale-peer" -> {
                     val v = requireValue()
@@ -228,6 +237,7 @@ internal fun parseArgs(args: Array<String>): ParseResult {
             udpTargets = udpTargets.toList(),
             noMdns = noMdns,
             noTailscale = noTailscale,
+            noRelay = noRelay,
             tailscalePeers = tailscalePeers.toList(),
             tailscaleSelfIp = tailscaleSelfIp,
             heartbeatMs = heartbeatMs,
@@ -252,6 +262,7 @@ internal fun usageText(): String = buildString {
     appendLine("  --udp-target <host:port>     Unicast UDP discovery target (repeatable)")
     appendLine("  --no-mdns                    Disable mDNS discovery (CLI parity no-op)")
     appendLine("  --no-tailscale               Disable Tailscale discovery and fallback")
+    appendLine("  --no-relay                   Disable peer relay forwarding")
     appendLine("  --tailscale-peer <ip[:port]> Explicit Tailscale UDP probe target (repeatable)")
     appendLine("  --tailscale-self-ip <ip>     Override advertised Tailscale self IP")
     appendLine("  --heartbeat-ms <long>        Heartbeat interval in ms (default: 10000)")
@@ -336,6 +347,8 @@ internal fun startedJson(info: LocalInfo): JsonObject = buildJsonObject {
     put("udp_port", info.udpPort)
     put("cert_fingerprint", info.certFingerprint)
     put("tailscale", ArmadaJson.encodeToJsonElement(info.tailscale))
+    put("allow_peer_relay", info.allowPeerRelay)
+    put("active_relay_count", info.activeRelayCount)
 }
 
 internal fun commandResultJson(
@@ -510,6 +523,15 @@ internal fun eventToJson(event: ArmadaEvent): JsonObject = when (event) {
         put("capabilities", ArmadaJson.encodeToJsonElement(event.capabilities))
         put("form_factor", ArmadaJson.encodeToJsonElement(event.formFactor))
     }
+    is ArmadaEvent.PeerAccessUpdated -> buildJsonObject {
+        put("event", "peer_access_updated")
+        put("device_id", event.deviceId)
+    }
+    is ArmadaEvent.RelayStatusChanged -> buildJsonObject {
+        put("event", "relay_status_changed")
+        put("allow_peer_relay", event.allowPeerRelay)
+        put("active_tunnels", event.activeTunnels)
+    }
 }
 
 private fun formatEventHuman(event: ArmadaEvent): String = when (event) {
@@ -569,6 +591,10 @@ private fun formatEventHuman(event: ArmadaEvent): String = when (event) {
         "event tailscale_status_changed enabled=${event.status.enabled} available=${event.status.available} self_ip=${event.status.selfIp} peers=${event.status.onlinePeerCount}"
     is ArmadaEvent.CapabilitiesUpdated ->
         "event capabilities_updated device_id=${event.deviceId} caps=${event.capabilities} form=${event.formFactor}"
+    is ArmadaEvent.PeerAccessUpdated ->
+        "event peer_access_updated device_id=${event.deviceId}"
+    is ArmadaEvent.RelayStatusChanged ->
+        "event relay_status_changed allow_peer_relay=${event.allowPeerRelay} active_tunnels=${event.activeTunnels}"
 }
 
 internal fun tokenizeCommand(line: String): List<String> {
@@ -654,6 +680,8 @@ internal suspend fun executeCommand(
                     put("udp_port", info.udpPort)
                     put("cert_fingerprint", info.certFingerprint)
                     put("tailscale", ArmadaJson.encodeToJsonElement(info.tailscale))
+                    put("allow_peer_relay", info.allowPeerRelay)
+                    put("active_relay_count", info.activeRelayCount)
                 }
             }
             "tailscale" -> {
@@ -834,6 +862,110 @@ internal suspend fun executeCommand(
                 manager.setCapabilities(caps)
                 buildJsonObject {
                     put("capabilities", ArmadaJson.encodeToJsonElement(caps))
+                }
+            }
+            "set-relay" -> {
+                require(args.size == 1) { "usage: set-relay <on|off>" }
+                val enabled = when (args[0].lowercase(Locale.ROOT)) {
+                    "on", "true", "1" -> true
+                    "off", "false", "0" -> false
+                    else -> throw IllegalArgumentException("expected on|off")
+                }
+                manager.setAllowPeerRelay(enabled)
+                buildJsonObject { put("allow_peer_relay", enabled) }
+            }
+            "access-list" -> {
+                require(args.size == 1) { "usage: access-list <device_id>" }
+                ArmadaJson.encodeToJsonElement(manager.getPeerAccessConfig(args[0]))
+            }
+            "access-add" -> {
+                require(args.size >= 3) { "usage: access-add <device_id> <lan|tailscale|custom|relay> <target> [label...]" }
+                val deviceId = args[0]
+                val kind = when (args[1].lowercase(Locale.ROOT)) {
+                    "lan" -> AccessMethodKind.LAN
+                    "tailscale" -> AccessMethodKind.TAILSCALE
+                    "custom" -> AccessMethodKind.CUSTOM
+                    "relay" -> AccessMethodKind.RELAY
+                    else -> throw IllegalArgumentException("unknown access kind: ${args[1]}")
+                }
+                val target = args[2]
+                val label = if (args.size > 3) args.drop(3).joinToString(" ") else null
+                val cur = manager.getPeerAccessConfig(deviceId)
+                val method = AccessMethod(
+                    id = "",
+                    kind = kind,
+                    label = label,
+                    address = if (kind != AccessMethodKind.RELAY) target else null,
+                    relayDeviceId = if (kind == AccessMethodKind.RELAY) target else null,
+                    enabled = true,
+                )
+                val updated = manager.updatePeerAccessConfig(
+                    deviceId,
+                    cur.copy(accessMethods = cur.accessMethods + method),
+                )
+                ArmadaJson.encodeToJsonElement(updated)
+            }
+            "access-remove" -> {
+                require(args.size == 2) { "usage: access-remove <device_id> <method_id>" }
+                val deviceId = args[0]
+                val methodId = args[1]
+                val cur = manager.getPeerAccessConfig(deviceId)
+                val nextPref = cur.preferredAccessMethodId.takeUnless { it == methodId }
+                val updated = manager.updatePeerAccessConfig(
+                    deviceId,
+                    cur.copy(
+                        accessMethods = cur.accessMethods.filterNot { it.id == methodId },
+                        preferredAccessMethodId = nextPref,
+                    ),
+                )
+                ArmadaJson.encodeToJsonElement(updated)
+            }
+            "access-prefer" -> {
+                require(args.size == 2) { "usage: access-prefer <device_id> <auto|auto:lan|auto:tailscale|relay:<id>|<method_id>>" }
+                val deviceId = args[0]
+                val pref = args[1]
+                val cur = manager.getPeerAccessConfig(deviceId)
+                val updated = manager.updatePeerAccessConfig(
+                    deviceId,
+                    cur.copy(preferredAccessMethodId = if (pref.equals("auto", ignoreCase = true)) null else pref),
+                )
+                ArmadaJson.encodeToJsonElement(updated)
+            }
+            "access-toggle" -> {
+                require(args.size == 3) { "usage: access-toggle <device_id> <auto_lan|auto_tailscale|auto_relay|<method_id>> <on|off>" }
+                val deviceId = args[0]
+                val key = args[1]
+                val enabled = when (args[2].lowercase(Locale.ROOT)) {
+                    "on", "true", "1" -> true
+                    "off", "false", "0" -> false
+                    else -> throw IllegalArgumentException("expected on|off")
+                }
+                val cur = manager.getPeerAccessConfig(deviceId)
+                val next = when (key) {
+                    "auto_lan" -> cur.copy(allowAutoLan = enabled)
+                    "auto_tailscale" -> cur.copy(allowAutoTailscale = enabled)
+                    "auto_relay" -> cur.copy(allowAutoRelay = enabled)
+                    else -> {
+                        if (cur.accessMethods.none { it.id == key }) {
+                            throw IllegalArgumentException("unknown access method id: $key")
+                        }
+                        cur.copy(
+                            accessMethods = cur.accessMethods.map {
+                                if (it.id == key) it.copy(enabled = enabled) else it
+                            },
+                        )
+                    }
+                }
+                ArmadaJson.encodeToJsonElement(manager.updatePeerAccessConfig(deviceId, next))
+            }
+            "connect-route" -> {
+                require(args.size in 1..2) { "usage: connect-route <device_id> [route_id]" }
+                val deviceId = args[0]
+                val routeId = args.getOrNull(1)
+                manager.connectPeerViaRoute(deviceId, routeId)
+                buildJsonObject {
+                    put("device_id", deviceId)
+                    put("route_id", routeId)
                 }
             }
             "network-changed" -> {

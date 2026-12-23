@@ -1,12 +1,17 @@
 #!/bin/bash
+set -euo pipefail
 
-# Note: the cut delimiter is actually a tab here
 query="${1:-_tcp|100\.}"
-device=$(adb devices -l | grep -v "offline" | grep -iE "$query" | cut -d ' ' -f1)
+device=$(QUERY="$query" adb devices -l | awk '
+    BEGIN { q = tolower(ENVIRON["QUERY"]) }
+    NR > 1 && $2 == "device" && tolower($0) ~ q { print $1 }
+' | head -n 1)
 
 if [[ -z "$device" ]]; then
     echo "No wireless device connected (query: $query)"
-    echo "Result: $device"
+    echo ""
+    echo "Connected devices:"
+    adb devices -l
     echo ""
     echo "Run connect-adb galaxian (or connect-adb <device>) to connect first"
     exit 1

@@ -24,6 +24,7 @@ import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material.icons.filled.Sms
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VpnLock
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -58,10 +59,12 @@ import androidx.compose.ui.unit.dp
 import com.gammagamma.armada.data.DownloadLocation
 import com.gammagamma.armada.data.displayLabel
 import com.gammagamma.armada.data.hasPersistedWritePermission
+import com.gammagamma.armada.protocol.ConnectionState
 import com.gammagamma.armada.service.ArmadaUiState
 import com.gammagamma.armada.store.EPHEMERAL_MAX_MESSAGES
 import com.gammagamma.armada.store.MessageStorageMode
 import com.gammagamma.armada.store.PERSISTENT_MAX_MESSAGES
+import com.gammagamma.armada.tailscale.ConnectionTransport
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -78,6 +81,8 @@ fun SettingsScreen(
     onSetNotifyTransfers: (Boolean) -> Unit,
     onSetMirrorSmsNotifications: (Boolean) -> Unit,
     onSetEnableTailscale: (Boolean) -> Unit = {},
+    onSetAllowPeerRelay: (Boolean) -> Unit = {},
+    onOpenDeviceAccess: (String) -> Unit = {},
     onOpenNotificationAccessSettings: () -> Unit,
     onRequestSmsPermissions: () -> Unit,
     onSetDownloadLocation: (DownloadLocation) -> Unit,
@@ -127,10 +132,11 @@ fun SettingsScreen(
                     leadingContent = {
                         Icon(Icons.Default.Smartphone, contentDescription = null)
                     },
-                    headlineContent = { Text("Device Name") },
                     supportingContent = { Text(state.settings.deviceName) },
                     modifier = Modifier.clickable { showRenameDialog = true },
-                )
+                ) {
+                    Text("Device Name")
+                }
             }
 
             item(key = "div_1") { HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp)) }
@@ -143,7 +149,6 @@ fun SettingsScreen(
                     leadingContent = {
                         Icon(Icons.Default.Sms, contentDescription = null)
                     },
-                    headlineContent = { Text("Messages") },
                     supportingContent = { Text(storageSummary) },
                     trailingContent = {
                         Icon(
@@ -152,7 +157,9 @@ fun SettingsScreen(
                         )
                     },
                     modifier = Modifier.clickable(onClick = onOpenMessagesSettings),
-                )
+                ) {
+                    Text("Messages")
+                }
             }
 
             item(key = "div_sms") { HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp)) }
@@ -165,7 +172,6 @@ fun SettingsScreen(
                     leadingContent = {
                         Icon(Icons.Default.Sms, contentDescription = null)
                     },
-                    headlineContent = { Text("Mirror SMS & RCS Notifications") },
                     supportingContent = {
                         Text(
                             if (state.hasTelephonySms) {
@@ -181,7 +187,9 @@ fun SettingsScreen(
                             onCheckedChange = onSetMirrorSmsNotifications,
                         )
                     },
-                )
+                ) {
+                    Text("Mirror SMS & RCS Notifications")
+                }
             }
             if (state.hasTelephonySms || state.settings.mirrorSmsNotifications) {
                 item(key = "sms_notif_access") {
@@ -189,7 +197,6 @@ fun SettingsScreen(
                         leadingContent = {
                             Icon(Icons.Default.Notifications, contentDescription = null)
                         },
-                        headlineContent = { Text("Notification Access") },
                         supportingContent = {
                             Text(
                                 if (notificationAccessGranted) {
@@ -200,14 +207,15 @@ fun SettingsScreen(
                             )
                         },
                         modifier = Modifier.clickable(onClick = onOpenNotificationAccessSettings),
-                    )
+                    ) {
+                        Text("Notification Access")
+                    }
                 }
                 item(key = "sms_perms") {
                     ListItem(
                         leadingContent = {
                             Icon(Icons.Default.Sms, contentDescription = null)
                         },
-                        headlineContent = { Text("SMS & Contacts Access") },
                         supportingContent = {
                             Text(
                                 if (smsPermissionsGranted) {
@@ -218,7 +226,9 @@ fun SettingsScreen(
                             )
                         },
                         modifier = Modifier.clickable(onClick = onRequestSmsPermissions),
-                    )
+                    ) {
+                        Text("SMS & Contacts Access")
+                    }
                 }
             }
 
@@ -239,7 +249,6 @@ fun SettingsScreen(
                     leadingContent = {
                         Icon(Icons.Default.VpnLock, contentDescription = null)
                     },
-                    headlineContent = { Text("Tailscale Support") },
                     supportingContent = { Text(tsSummary) },
                     trailingContent = {
                         Switch(
@@ -247,7 +256,70 @@ fun SettingsScreen(
                             onCheckedChange = onSetEnableTailscale,
                         )
                     },
-                )
+                ) {
+                    Text("Tailscale Support")
+                }
+            }
+            item(key = "peer_relay_switch") {
+                val activeCount = state.localInfo?.activeRelayCount ?: 0
+                val relaySummary = when {
+                    !state.settings.allowPeerRelay -> "Disabled — other paired devices cannot relay through this device"
+                    activeCount > 0 -> "Forward encrypted traffic between paired devices ($activeCount active)"
+                    else -> "Forward end-to-end encrypted traffic between your paired devices"
+                }
+                ListItem(
+                    leadingContent = {
+                        Icon(Icons.Default.Tune, contentDescription = null)
+                    },
+                    supportingContent = { Text(relaySummary) },
+                    trailingContent = {
+                        Switch(
+                            checked = state.settings.allowPeerRelay,
+                            onCheckedChange = onSetAllowPeerRelay,
+                        )
+                    },
+                ) {
+                    Text("Allow Peer Relay")
+                }
+            }
+            val pairedPeers = state.peers.filter { it.paired }
+            if (pairedPeers.isNotEmpty()) {
+                val peerNames = state.peers.associate { it.deviceId to it.deviceName }
+                item(key = "sec_device_access") {
+                    SettingsSectionHeader("Device Access")
+                }
+                pairedPeers.forEach { peer ->
+                    item(key = "access-${peer.deviceId}") {
+                        val routeDesc = if (peer.state == ConnectionState.CONNECTED_AUTHENTICATED) {
+                            when (peer.activeTransport) {
+                                ConnectionTransport.LAN -> "Connected • Local network"
+                                ConnectionTransport.TAILSCALE -> "Connected • Tailscale"
+                                ConnectionTransport.RELAY -> {
+                                    val via = peer.activeRelayDeviceId?.let { peerNames[it] ?: it } ?: "paired device"
+                                    "Connected • Via $via"
+                                }
+                                null -> "Connected"
+                            }
+                        } else {
+                            "Offline"
+                        }
+                        ListItem(
+                            leadingContent = {
+                                Icon(Icons.Default.Tune, contentDescription = null)
+                            },
+                            supportingContent = { Text(routeDesc) },
+                            trailingContent = {
+                                Icon(
+                                    Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                    contentDescription = null,
+                                )
+                            },
+                            modifier = Modifier.clickable { onOpenDeviceAccess(peer.deviceId) },
+                        ) {
+                            Text(peer.deviceName)
+                        }
+                    }
+                }
             }
 
             item(key = "div_networking") { HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp)) }
@@ -260,7 +332,6 @@ fun SettingsScreen(
                     leadingContent = {
                         Icon(Icons.Default.Notifications, contentDescription = null)
                     },
-                    headlineContent = { Text("Transfer Notifications") },
                     supportingContent = { Text("Show progress and completion alerts") },
                     trailingContent = {
                         Switch(
@@ -268,14 +339,15 @@ fun SettingsScreen(
                             onCheckedChange = onSetNotifyTransfers,
                         )
                     },
-                )
+                ) {
+                    Text("Transfer Notifications")
+                }
             }
             item(key = "download_location") {
                 ListItem(
                     leadingContent = {
                         Icon(Icons.Default.Folder, contentDescription = null)
                     },
-                    headlineContent = { Text("Download Location") },
                     supportingContent = {
                         if (downloadAccessLost) {
                             Text(
@@ -287,7 +359,9 @@ fun SettingsScreen(
                         }
                     },
                     modifier = Modifier.clickable { showDownloadLocationDialog = true },
-                )
+                ) {
+                    Text("Download Location")
+                }
             }
 
             item(key = "div_3") { HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp)) }
@@ -300,7 +374,6 @@ fun SettingsScreen(
                     leadingContent = {
                         Icon(Icons.Default.Notifications, contentDescription = null)
                     },
-                    headlineContent = { Text("Notification Permission") },
                     supportingContent = {
                         Text(if (notificationsGranted) "Granted" else "Tap to grant notification access")
                     },
@@ -309,14 +382,15 @@ fun SettingsScreen(
                     } else {
                         Modifier
                     },
-                )
+                ) {
+                    Text("Notification Permission")
+                }
             }
             item(key = "sys_battery_opt") {
                 ListItem(
                     leadingContent = {
                         Icon(Icons.Default.BatterySaver, contentDescription = null)
                     },
-                    headlineContent = { Text("Battery Optimization") },
                     supportingContent = {
                         Text(
                             if (batteryOptIgnored) {
@@ -331,7 +405,9 @@ fun SettingsScreen(
                     } else {
                         Modifier
                     },
-                )
+                ) {
+                    Text("Battery Optimization")
+                }
             }
         }
     }
@@ -427,9 +503,10 @@ fun MessagesSettingsScreen(
             }
             item(key = "stored_count") {
                 ListItem(
-                    headlineContent = { Text("Stored Messages") },
                     supportingContent = { Text(countLabel) },
-                )
+                ) {
+                    Text("Stored Messages")
+                }
             }
             item(key = "clear_history") {
                 Row(
@@ -458,7 +535,6 @@ fun MessagesSettingsScreen(
             }
             item(key = "msg_notif_enabled") {
                 ListItem(
-                    headlineContent = { Text("Message Notifications") },
                     supportingContent = { Text("Notify when a text snippet arrives in the background") },
                     trailingContent = {
                         Switch(
@@ -466,11 +542,12 @@ fun MessagesSettingsScreen(
                             onCheckedChange = onSetNotifyMessages,
                         )
                     },
-                )
+                ) {
+                    Text("Message Notifications")
+                }
             }
             item(key = "msg_notif_preview") {
                 ListItem(
-                    headlineContent = { Text("Show Message Preview") },
                     supportingContent = { Text("Include snippet text in notifications") },
                     trailingContent = {
                         Switch(
@@ -479,7 +556,9 @@ fun MessagesSettingsScreen(
                             onCheckedChange = onSetShowMessagePreview,
                         )
                     },
-                )
+                ) {
+                    Text("Show Message Preview")
+                }
             }
         }
     }

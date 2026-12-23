@@ -31,6 +31,8 @@ pub struct DaemonSettings {
     pub enter_to_send: bool,
     #[serde(default = "default_true")]
     pub enable_tailscale: bool,
+    #[serde(default = "default_true")]
+    pub allow_peer_relay: bool,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -46,6 +48,7 @@ struct PartialDaemonSettings {
     notify_link_received: Option<bool>,
     enter_to_send: Option<bool>,
     enable_tailscale: Option<bool>,
+    allow_peer_relay: Option<bool>,
 }
 
 pub fn default_markdown_dir(data_dir: &Path) -> PathBuf {
@@ -80,6 +83,7 @@ impl SettingsStore {
             notify_link_received: true,
             enter_to_send: true,
             enable_tailscale: true,
+            allow_peer_relay: true,
         };
 
         let resolved = if path.exists() {
@@ -118,6 +122,9 @@ impl SettingsStore {
                 enable_tailscale: partial
                     .enable_tailscale
                     .unwrap_or(defaults.enable_tailscale),
+                allow_peer_relay: partial
+                    .allow_peer_relay
+                    .unwrap_or(defaults.allow_peer_relay),
             }
         } else {
             defaults
@@ -176,6 +183,7 @@ mod tests {
         assert!(initial.notify_link_received);
         assert!(initial.enter_to_send);
         assert!(initial.enable_tailscale);
+        assert!(initial.allow_peer_relay);
 
         // Save updated settings -> persists across reload
         let mut updated = initial.clone();
@@ -186,6 +194,7 @@ mod tests {
         updated.notify_link_received = false;
         updated.enter_to_send = false;
         updated.enable_tailscale = false;
+        updated.allow_peer_relay = false;
         store.save(updated.clone()).unwrap();
 
         let reloaded = SettingsStore::load_or_default(dir.path(), "ignored".into(), dl.clone()).unwrap();
@@ -209,5 +218,6 @@ mod tests {
         assert!(p.notify_link_received);
         assert!(p.enter_to_send);
         assert!(p.enable_tailscale);
+        assert!(p.allow_peer_relay);
     }
 }

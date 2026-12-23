@@ -1,20 +1,27 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use socket2::{SockRef, TcpKeepalive};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc, Mutex, Notify, RwLock};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, trace, warn};
 use uuid::Uuid;
 
+use crate::access::{
+    infer_active_method_id, is_active_connection_allowed, plan_connection_routes,
+    should_auto_upgrade, AccessMethod, PeerAccessConfig, PlannedRoute, AUTO_LAN_ROUTE_ID,
+    RELAY_ROUTE_PREFIX,
+};
 use crate::battery::{BatteryProvider, StaticBatteryProvider};
 use crate::discovery::avahi::{start_avahi_discovery, AvahiConfig, AvahiDiscoveryHandle};
 use crate::discovery::udp::{start_udp_discovery, UdpDiscoveryConfig, UdpDiscoveryHandle};
@@ -29,13 +36,15 @@ use crate::messages::{
 use crate::network::{start_network_monitor, NetworkMonitorHandle};
 use crate::protocol::{
     default_capabilities_for_device_type, detect_linux_form_factor, normalize_capabilities,
-    normalize_share_title, now_ms, read_control_message, supports_sms, validate_share_url,
-    write_control_message, BatteryState, BatteryStatusPayload, CapabilitiesUpdatedPayload,
-    ConnectionState, ControlMessage, DeviceType, ErrorPayload, FileAcceptPayload,
-    FileCancelPayload, FileCompletePayload, FileOfferItem, FileOfferPayload, FileProgressPayload,
-    FormFactor, HelloPayload, PairRequestPayload, PairResponsePayload, PingPayload, PongPayload,
-    ShareUrlPayload, TextMessagePayload, UnpairPayload, DEFAULT_TCP_PORT, DEFAULT_UDP_PORT,
-    PROTOCOL_VERSION, STREAM_CONTROL, STREAM_DATA,
+    normalize_share_title, now_ms, read_control_message, read_json_frame, supports_sms,
+    validate_share_url, write_control_message, write_json_frame, BatteryState,
+    BatteryStatusPayload, CapabilitiesUpdatedPayload, ConnectionState, ControlMessage, DeviceType,
+    ErrorPayload, FileAcceptPayload, FileCancelPayload, FileCompletePayload, FileOfferItem,
+    FileOfferPayload, FileProgressPayload, FormFactor, HelloPayload, PairRequestPayload,
+    PairResponsePayload, PingPayload, PongPayload, RelayPeersPayload, RelayStreamRequest,
+    RelayStreamResponse, ShareUrlPayload, TextMessagePayload, UnpairPayload, DEFAULT_TCP_PORT,
+    DEFAULT_UDP_PORT, MAX_CONCURRENT_RELAYS, PROTOCOL_VERSION, STREAM_CONTROL, STREAM_DATA,
+    STREAM_RELAY,
 };
 use crate::sms::{
     validate_sms_reply_text, SmsConversationsRequestPayload, SmsConversationsResponsePayload,
@@ -88,11 +97,16 @@ pub struct ArmadaConfig {
     pub discovery_stale_timeout: Duration,
     pub mdns_lost_grace: Duration,
     pub enable_tailscale: bool,
+    pub allow_peer_relay: bool,
     pub tailscale_probe_interval: Duration,
     pub tailscale_poll_interval: Duration,
     pub lan_upgrade_cooldown: Duration,
     pub message_storage: MessageStorageMode,
     pub markdown_dir: PathBuf,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 impl ArmadaConfig {
@@ -119,6 +133,7 @@ impl ArmadaConfig {
             discovery_stale_timeout: Duration::from_secs(75),
             mdns_lost_grace: Duration::from_secs(5),
             enable_tailscale: true,
+            allow_peer_relay: true,
             tailscale_probe_interval: Duration::from_secs(30),
             tailscale_poll_interval: Duration::from_secs(30),
             lan_upgrade_cooldown: Duration::from_secs(15),
@@ -144,6 +159,10 @@ pub struct LocalInfo {
     pub download_dir: PathBuf,
     #[serde(default)]
     pub tailscale: TailscaleStatus,
+    #[serde(default = "default_true")]
+    pub allow_peer_relay: bool,
+    #[serde(default)]
+    pub active_relay_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -177,6 +196,24 @@ pub struct PeerSnapshot {
     pub active_address: Option<SocketAddr>,
     #[serde(default)]
     pub active_transport: Option<ConnectionTransport>,
+    #[serde(default)]
+    pub active_relay_device_id: Option<String>,
+    #[serde(default)]
+    pub active_access_method_id: Option<String>,
+    #[serde(default)]
+    pub relay_enabled: bool,
+    #[serde(default)]
+    pub available_relay_peers: Vec<String>,
+    #[serde(default)]
+    pub access_methods: Vec<AccessMethod>,
+    #[serde(default)]
+    pub preferred_access_method_id: Option<String>,
+    #[serde(default = "default_true")]
+    pub allow_auto_lan: bool,
+    #[serde(default = "default_true")]
+    pub allow_auto_tailscale: bool,
+    #[serde(default = "default_true")]
+    pub allow_auto_relay: bool,
     pub cert_fingerprint: Option<String>,
     pub battery: Option<BatteryState>,
     pub pending_pairing: Option<PendingPairInfo>,
@@ -322,15 +359,159 @@ pub enum ArmadaEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         form_factor: Option<FormFactor>,
     },
+    PeerAccessUpdated {
+        device_id: String,
+    },
+    RelayStatusChanged {
+        allow_peer_relay: bool,
+        active_tunnels: usize,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PeerConnTarget {
+    Direct(SocketAddr),
+    Relayed { relay_device_id: String },
+}
+
+impl PeerConnTarget {
+    fn direct_addr(&self) -> Option<SocketAddr> {
+        match self {
+            Self::Direct(addr) => Some(*addr),
+            Self::Relayed { .. } => None,
+        }
+    }
+
+    fn relay_device_id(&self) -> Option<&str> {
+        match self {
+            Self::Direct(_) => None,
+            Self::Relayed { relay_device_id } => Some(relay_device_id.as_str()),
+        }
+    }
+}
+
+enum OutboundTlsStream {
+    Direct(tokio_rustls::client::TlsStream<TcpStream>),
+    Relayed(tokio_rustls::client::TlsStream<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for OutboundTlsStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Direct(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Relayed(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for OutboundTlsStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Direct(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Relayed(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Direct(s) => Pin::new(s).poll_flush(cx),
+            Self::Relayed(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Direct(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Relayed(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+struct RelayTunnelEntry {
+    caller_id: String,
+    target_id: String,
+    cancel: CancellationToken,
+}
+
+#[derive(Default)]
+struct RelayRegistry {
+    next_id: AtomicU64,
+    tunnels: Mutex<HashMap<u64, RelayTunnelEntry>>,
+}
+
+impl RelayRegistry {
+    async fn try_register(
+        &self,
+        caller_id: String,
+        target_id: String,
+        cancel: CancellationToken,
+    ) -> Option<(u64, usize)> {
+        let mut guard = self.tunnels.lock().await;
+        if guard.len() >= MAX_CONCURRENT_RELAYS {
+            return None;
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        guard.insert(
+            id,
+            RelayTunnelEntry {
+                caller_id,
+                target_id,
+                cancel,
+            },
+        );
+        Some((id, guard.len()))
+    }
+
+    async fn unregister(&self, id: u64) -> usize {
+        let mut guard = self.tunnels.lock().await;
+        guard.remove(&id);
+        guard.len()
+    }
+
+    async fn active_count(&self) -> usize {
+        self.tunnels.lock().await.len()
+    }
+
+    async fn cancel_all(&self) -> usize {
+        let mut guard = self.tunnels.lock().await;
+        for entry in guard.values() {
+            entry.cancel.cancel();
+        }
+        guard.clear();
+        0
+    }
+
+    async fn cancel_for_device(&self, device_id: &str) -> usize {
+        let mut guard = self.tunnels.lock().await;
+        guard.retain(|_, entry| {
+            if entry.caller_id == device_id || entry.target_id == device_id {
+                entry.cancel.cancel();
+                false
+            } else {
+                true
+            }
+        });
+        guard.len()
+    }
 }
 
 struct ActiveConnHandle {
     conn_id: u64,
     is_outbound: bool,
-    remote_listen_addr: SocketAddr,
+    conn_target: PeerConnTarget,
     transport: ConnectionTransport,
+    active_method_id: Option<String>,
     tls_peer_fp: String,
     supports_capabilities_update: bool,
+    supports_relay_protocol: bool,
     outbound_tx: mpsc::Sender<ControlMessage>,
     cancel: CancellationToken,
     probe_deadline_ms: Arc<AtomicI64>,
@@ -350,6 +531,8 @@ struct PeerRuntime {
     battery: Option<BatteryState>,
     pending_pairing: Option<PendingPairInfo>,
     key_mismatch_blocked: bool,
+    relay_enabled: bool,
+    advertised_relay_targets: HashSet<String>,
     active_conn: Option<ActiveConnHandle>,
     reconnect_notify: Arc<Notify>,
     mdns_active: bool,
@@ -358,7 +541,7 @@ struct PeerRuntime {
     last_udp_seen_ms: i64,
     last_tailscale_seen_ms: i64,
     last_discovery_seen_ms: i64,
-    last_lan_upgrade_ms: i64,
+    last_route_upgrade_ms: i64,
 }
 
 impl PeerRuntime {
@@ -376,6 +559,8 @@ impl PeerRuntime {
             battery: None,
             pending_pairing: None,
             key_mismatch_blocked: false,
+            relay_enabled: false,
+            advertised_relay_targets: HashSet::new(),
             active_conn: None,
             reconnect_notify: Arc::new(Notify::new()),
             mdns_active: false,
@@ -384,7 +569,7 @@ impl PeerRuntime {
             last_udp_seen_ms: 0,
             last_tailscale_seen_ms: 0,
             last_discovery_seen_ms: 0,
-            last_lan_upgrade_ms: 0,
+            last_route_upgrade_ms: 0,
         }
     }
 
@@ -495,6 +680,7 @@ struct NodeInner {
     tailscale_refresh_notify: Arc<Notify>,
     udp_handle: Option<Arc<UdpDiscoveryHandle>>,
     transfers: Arc<TransferRegistry>,
+    relay_registry: Arc<RelayRegistry>,
     messages: Mutex<Box<dyn MessageStore>>,
     peers: RwLock<HashMap<String, PeerRuntime>>,
     reconnect_active: Mutex<HashSet<String>>,
@@ -655,6 +841,7 @@ impl ArmadaNode {
             tailscale_refresh_notify,
             udp_handle: udp_handle.clone(),
             transfers: Arc::new(TransferRegistry::new()),
+            relay_registry: Arc::new(RelayRegistry::default()),
             messages: Mutex::new(initial_messages),
             peers: RwLock::new(initial_peers),
             reconnect_active: Mutex::new(HashSet::new()),
@@ -817,6 +1004,7 @@ impl ArmadaNode {
     pub async fn local_info(&self) -> LocalInfo {
         let cfg = self.inner.config.read().await;
         let ts = self.inner.tailscale_snapshot.read().await;
+        let active_relay_count = self.inner.relay_registry.active_count().await;
         LocalInfo {
             device_id: self.inner.identity.device_id.clone(),
             device_name: cfg.device_name.clone(),
@@ -829,6 +1017,8 @@ impl ArmadaNode {
             spki_fingerprint: self.inner.identity.spki_fingerprint.clone(),
             download_dir: cfg.download_dir.clone(),
             tailscale: ts.to_status(cfg.enable_tailscale),
+            allow_peer_relay: cfg.allow_peer_relay,
+            active_relay_count,
         }
     }
 
@@ -839,6 +1029,35 @@ impl ArmadaNode {
 
     pub async fn set_tailscale_enabled(&self, enabled: bool) {
         self.inner.set_tailscale_enabled(enabled).await;
+    }
+
+    pub async fn set_allow_peer_relay(&self, enabled: bool) {
+        self.inner.set_allow_peer_relay(enabled).await;
+    }
+
+    pub async fn get_peer_access_config(&self, device_id: &str) -> Result<PeerAccessConfig> {
+        let rec = self
+            .inner
+            .store
+            .get(device_id)
+            .ok_or_else(|| ArmadaError::NotPaired(device_id.to_string()))?;
+        Ok(rec.access_config())
+    }
+
+    pub async fn update_peer_access_config(
+        &self,
+        device_id: &str,
+        config: PeerAccessConfig,
+    ) -> Result<PeerAccessConfig> {
+        self.inner.update_peer_access_config(device_id, config).await
+    }
+
+    pub async fn connect_peer_via_route(
+        &self,
+        device_id: &str,
+        route_id: Option<&str>,
+    ) -> Result<()> {
+        self.inner.connect_peer_via_route(device_id, route_id).await
     }
 
     pub async fn resolve_address(&self, raw: &str) -> Result<SocketAddr> {
@@ -1188,6 +1407,29 @@ impl NodeInner {
 
     async fn list_peers(&self) -> Vec<PeerSnapshot> {
         let peers = self.peers.read().await;
+        let mut relay_candidates_by_target: HashMap<String, Vec<String>> = HashMap::new();
+        for p in peers.values() {
+            let conn_alive = p
+                .active_conn
+                .as_ref()
+                .is_some_and(|c| !c.cancel.is_cancelled() && c.conn_target.direct_addr().is_some());
+            if conn_alive
+                && p.state == ConnectionState::ConnectedAuthenticated
+                && p.relay_enabled
+            {
+                for target_id in &p.advertised_relay_targets {
+                    relay_candidates_by_target
+                        .entry(target_id.clone())
+                        .or_default()
+                        .push(p.device_id.clone());
+                }
+            }
+        }
+        for list in relay_candidates_by_target.values_mut() {
+            list.sort();
+            list.dedup();
+        }
+
         let mut out: Vec<PeerSnapshot> = peers
             .values()
             .map(|p| {
@@ -1199,6 +1441,24 @@ impl NodeInner {
                     .active_conn
                     .as_ref()
                     .filter(|c| !c.cancel.is_cancelled());
+                let access_cfg = rec.as_ref().map(PairedDeviceRecord::access_config).unwrap_or_default();
+                let active_address = active_conn.and_then(|c| c.conn_target.direct_addr());
+                let active_relay_device_id = active_conn
+                    .and_then(|c| c.conn_target.relay_device_id().map(str::to_string));
+                let active_access_method_id = active_conn.map(|c| {
+                    c.active_method_id.clone().unwrap_or_else(|| {
+                        infer_active_method_id(
+                            &access_cfg,
+                            c.transport,
+                            c.conn_target.direct_addr(),
+                            c.conn_target.relay_device_id(),
+                        )
+                    })
+                });
+                let available_relay_peers = relay_candidates_by_target
+                    .get(&p.device_id)
+                    .cloned()
+                    .unwrap_or_default();
                 PeerSnapshot {
                     device_id: p.device_id.clone(),
                     device_name: p.device_name.clone(),
@@ -1213,11 +1473,20 @@ impl NodeInner {
                     }),
                     paired: rec.is_some(),
                     state: p.state,
-                    known_addresses: rec.map(|r| r.known_addresses).unwrap_or_default(),
+                    known_addresses: rec.as_ref().map(|r| r.known_addresses.clone()).unwrap_or_default(),
                     discovered_addrs: p.discovered_addrs.clone(),
                     tailscale_address,
-                    active_address: active_conn.map(|c| c.remote_listen_addr),
+                    active_address,
                     active_transport: active_conn.map(|c| c.transport),
+                    active_relay_device_id,
+                    active_access_method_id,
+                    relay_enabled: p.relay_enabled,
+                    available_relay_peers,
+                    access_methods: access_cfg.access_methods,
+                    preferred_access_method_id: access_cfg.preferred_access_method_id,
+                    allow_auto_lan: access_cfg.allow_auto_lan,
+                    allow_auto_tailscale: access_cfg.allow_auto_tailscale,
+                    allow_auto_relay: access_cfg.allow_auto_relay,
                     cert_fingerprint: p.cert_fingerprint.clone(),
                     battery: p.battery.clone(),
                     pending_pairing: p.pending_pairing.clone(),
@@ -1226,6 +1495,267 @@ impl NodeInner {
             .collect();
         out.sort_by(|a, b| a.device_name.cmp(&b.device_name).then(a.device_id.cmp(&b.device_id)));
         out
+    }
+
+    async fn available_relays_for_target(&self, target_device_id: &str) -> Vec<String> {
+        let peers = self.peers.read().await;
+        let mut relays: Vec<String> = peers
+            .values()
+            .filter(|p| {
+                p.device_id != target_device_id
+                    && p.state == ConnectionState::ConnectedAuthenticated
+                    && p.relay_enabled
+                    && p.advertised_relay_targets.contains(target_device_id)
+                    && p.active_conn
+                        .as_ref()
+                        .is_some_and(|c| !c.cancel.is_cancelled() && c.conn_target.direct_addr().is_some())
+            })
+            .map(|p| p.device_id.clone())
+            .collect();
+        relays.sort();
+        relays
+    }
+
+    async fn broadcast_relay_peers(&self) {
+        let allow_peer_relay = self.config.read().await.allow_peer_relay;
+        let (direct_paired_ids, targets) = {
+            let peers = self.peers.read().await;
+            let direct_ids: Vec<String> = peers
+                .values()
+                .filter(|p| {
+                    self.store.is_paired(&p.device_id)
+                        && p.state == ConnectionState::ConnectedAuthenticated
+                        && p.active_conn.as_ref().is_some_and(|c| {
+                            !c.cancel.is_cancelled() && c.conn_target.direct_addr().is_some()
+                        })
+                })
+                .map(|p| p.device_id.clone())
+                .collect();
+            let recipients: Vec<(String, mpsc::Sender<ControlMessage>)> = peers
+                .values()
+                .filter(|p| {
+                    self.store.is_paired(&p.device_id)
+                        && p.state == ConnectionState::ConnectedAuthenticated
+                })
+                .filter_map(|p| {
+                    p.active_conn
+                        .as_ref()
+                        .filter(|c| !c.cancel.is_cancelled() && c.supports_relay_protocol)
+                        .map(|c| (p.device_id.clone(), c.outbound_tx.clone()))
+                })
+                .collect();
+            (direct_ids, recipients)
+        };
+
+        for (recipient_id, tx) in targets {
+            let mut device_ids: Vec<String> = if allow_peer_relay {
+                direct_paired_ids
+                    .iter()
+                    .filter(|id| *id != &recipient_id)
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            device_ids.sort();
+            let _ = tx
+                .try_send(ControlMessage::RelayPeers(RelayPeersPayload {
+                    relay_enabled: allow_peer_relay,
+                    device_ids,
+                }));
+        }
+    }
+
+    async fn set_allow_peer_relay(self: &Arc<Self>, enabled: bool) {
+        {
+            let mut cfg = self.config.write().await;
+            if cfg.allow_peer_relay == enabled {
+                return;
+            }
+            cfg.allow_peer_relay = enabled;
+        }
+        let active_tunnels = if !enabled {
+            self.relay_registry.cancel_all().await
+        } else {
+            self.relay_registry.active_count().await
+        };
+        self.broadcast_relay_peers().await;
+        self.emit(ArmadaEvent::RelayStatusChanged {
+            allow_peer_relay: enabled,
+            active_tunnels,
+        });
+    }
+
+    async fn update_peer_access_config(
+        self: &Arc<Self>,
+        device_id: &str,
+        config: PeerAccessConfig,
+    ) -> Result<PeerAccessConfig> {
+        let paired_ids: HashSet<String> = self
+            .store
+            .list()
+            .into_iter()
+            .map(|r| r.device_id)
+            .collect();
+        if !paired_ids.contains(device_id) {
+            return Err(ArmadaError::NotPaired(device_id.to_string()));
+        }
+        let normalized = config.normalize_and_validate(
+            &self.identity.device_id,
+            device_id,
+            &paired_ids,
+        )?;
+        self.store.update_access_config(device_id, normalized.clone())?;
+        let should_wake = {
+            let mut peers = self.peers.write().await;
+            if let Some(entry) = peers.get_mut(device_id) {
+                let mut dropped_disallowed = false;
+                if let Some(conn) = entry.active_conn.as_mut() {
+                    if !conn.cancel.is_cancelled() {
+                        if !is_active_connection_allowed(
+                            &normalized,
+                            conn.transport,
+                            conn.conn_target.direct_addr(),
+                            conn.conn_target.relay_device_id(),
+                        ) {
+                            conn.cancel.cancel();
+                            dropped_disallowed = true;
+                        } else {
+                            conn.active_method_id = Some(infer_active_method_id(
+                                &normalized,
+                                conn.transport,
+                                conn.conn_target.direct_addr(),
+                                conn.conn_target.relay_device_id(),
+                            ));
+                        }
+                    }
+                }
+                if (dropped_disallowed || entry.state != ConnectionState::ConnectedAuthenticated)
+                    && !entry.key_mismatch_blocked
+                {
+                    entry.reconnect_notify.notify_one();
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        self.emit(ArmadaEvent::PeerAccessUpdated {
+            device_id: device_id.to_string(),
+        });
+        if should_wake {
+            self.spawn_reconnect_loop(device_id.to_string());
+        }
+        Ok(normalized)
+    }
+
+    async fn resolve_direct_candidates_for_peer(&self, device_id: &str) -> Vec<SocketAddr> {
+        let enable_ts = self.config.read().await.enable_tailscale;
+        let rec = self.store.get(device_id);
+        let access_cfg = rec.as_ref().map(PairedDeviceRecord::access_config).unwrap_or_default();
+        let (discovered, runtime_ts, active_direct, magic_suffix) = {
+            let peers = self.peers.read().await;
+            let p = peers.get(device_id);
+            let active_direct = p.and_then(|pr| {
+                pr.active_conn
+                    .as_ref()
+                    .filter(|c| !c.cancel.is_cancelled())
+                    .and_then(|c| c.conn_target.direct_addr())
+            });
+            let ts = self.tailscale_snapshot.read().await.magic_dns_suffix.clone();
+            (
+                p.map(|pr| pr.discovered_addrs.clone()).unwrap_or_default(),
+                p.and_then(|pr| pr.tailscale_address),
+                active_direct,
+                ts,
+            )
+        };
+        let mut out = Vec::new();
+        if let Some(addr) = active_direct {
+            out.push(addr);
+        }
+        let known = rec
+            .as_ref()
+            .map(|r| r.known_addresses.clone())
+            .unwrap_or_default();
+        let stored_ts = rec.as_ref().and_then(|r| r.tailscale_address);
+        let sorted = sort_candidate_addresses(&discovered, &known, runtime_ts.or(stored_ts), enable_ts);
+        for addr in sorted {
+            if !out.contains(&addr) {
+                out.push(addr);
+            }
+        }
+        for method in &access_cfg.access_methods {
+            if !method.enabled {
+                continue;
+            }
+            if method.kind == crate::access::AccessMethodKind::Relay {
+                continue;
+            }
+            if method.kind == crate::access::AccessMethodKind::Tailscale && !enable_ts {
+                continue;
+            }
+            if let Some(raw) = &method.address {
+                if let Ok(resolved) =
+                    resolve_connect_target(raw, DEFAULT_TCP_PORT, magic_suffix.as_deref()).await
+                {
+                    if is_tailscale_ip(resolved.ip()) && !enable_ts {
+                        continue;
+                    }
+                    if !out.contains(&resolved) {
+                        out.push(resolved);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    async fn resolve_planned_routes(
+        &self,
+        device_id: &str,
+        override_route_id: Option<&str>,
+    ) -> Vec<PlannedRoute> {
+        let (enable_ts, ts_available, rec, discovered, runtime_ts, available_relays) = {
+            let cfg = self.config.read().await;
+            let ts = self.tailscale_snapshot.read().await;
+            let rec = self.store.get(device_id);
+            let peers = self.peers.read().await;
+            let p = peers.get(device_id);
+            let disc = p.map(|pr| pr.discovered_addrs.clone()).unwrap_or_default();
+            let rts = p.and_then(|pr| pr.tailscale_address);
+            drop(peers);
+            let relays = self.available_relays_for_target(device_id).await;
+            (
+                cfg.enable_tailscale,
+                ts.available || !ts.probe_targets.is_empty(),
+                rec,
+                disc,
+                rts,
+                relays,
+            )
+        };
+        let access_cfg = rec
+            .as_ref()
+            .map(PairedDeviceRecord::access_config)
+            .unwrap_or_default();
+        let known = rec
+            .as_ref()
+            .map(|r| r.known_addresses.clone())
+            .unwrap_or_default();
+        let stored_ts = rec.as_ref().and_then(|r| r.tailscale_address);
+        plan_connection_routes(
+            &access_cfg,
+            &discovered,
+            &known,
+            runtime_ts.or(stored_ts),
+            &available_relays,
+            ts_available,
+            enable_ts,
+            override_route_id,
+        )
     }
 
     async fn refresh_tailscale_state(self: &Arc<Self>) {
@@ -1283,21 +1813,111 @@ impl NodeInner {
             if let Some(udp) = &self.udp_handle {
                 udp.trigger_tailscale_probe();
             }
+            let upgrade_cooldown_ms = self.config.read().await.lan_upgrade_cooldown.as_millis() as i64;
+            let now = now_ms();
             let mut to_wake = Vec::new();
+            let mut relay_to_ts_upgrade = Vec::new();
             {
-                let peers = self.peers.read().await;
-                for peer in peers.values() {
-                    if self.store.is_paired(&peer.device_id)
-                        && !peer.key_mismatch_blocked
-                        && peer.state != ConnectionState::ConnectedAuthenticated
-                    {
+                let mut peers = self.peers.write().await;
+                for peer in peers.values_mut() {
+                    if !self.store.is_paired(&peer.device_id) || peer.key_mismatch_blocked {
+                        continue;
+                    }
+                    if peer.state != ConnectionState::ConnectedAuthenticated {
                         peer.reconnect_notify.notify_one();
                         to_wake.push(peer.device_id.clone());
+                    } else if (newly_available || ip_changed)
+                        && now.saturating_sub(peer.last_route_upgrade_ms) >= upgrade_cooldown_ms
+                    {
+                        if let Some(conn) = &peer.active_conn {
+                            if !conn.cancel.is_cancelled()
+                                && conn.transport == ConnectionTransport::Relay
+                            {
+                                let access_cfg = self
+                                    .store
+                                    .get(&peer.device_id)
+                                    .map(|r| r.access_config())
+                                    .unwrap_or_default();
+                                if should_auto_upgrade(
+                                    &access_cfg,
+                                    ConnectionTransport::Relay,
+                                    conn.active_method_id.as_deref(),
+                                    ConnectionTransport::Tailscale,
+                                ) {
+                                    peer.last_route_upgrade_ms = now;
+                                    relay_to_ts_upgrade.push((
+                                        peer.device_id.clone(),
+                                        conn.active_method_id.clone(),
+                                    ));
+                                }
+                            }
+                        }
                     }
                 }
             }
             for id in to_wake {
                 self.spawn_reconnect_loop(id);
+            }
+            for (peer_id, cur_method) in relay_to_ts_upgrade {
+                let this = self.clone();
+                tokio::spawn(async move {
+                    if this.transfers.has_active_for_peer(&peer_id).await {
+                        return;
+                    }
+                    let access_cfg = this
+                        .store
+                        .get(&peer_id)
+                        .map(|r| r.access_config())
+                        .unwrap_or_default();
+                    let routes = this.resolve_planned_routes(&peer_id, None).await;
+                    let magic_suffix = this
+                        .tailscale_snapshot
+                        .read()
+                        .await
+                        .magic_dns_suffix
+                        .clone();
+                    for route in routes {
+                        if let PlannedRoute::Direct {
+                            addr_str,
+                            resolved,
+                            method_id,
+                            transport_hint,
+                            ..
+                        } = route
+                        {
+                            if transport_hint != ConnectionTransport::Tailscale
+                                || !should_auto_upgrade(
+                                    &access_cfg,
+                                    ConnectionTransport::Relay,
+                                    cur_method.as_deref(),
+                                    transport_hint,
+                                )
+                            {
+                                continue;
+                            }
+                            let addr = match resolved {
+                                Some(a) => a,
+                                None => match resolve_connect_target(
+                                    &addr_str,
+                                    DEFAULT_TCP_PORT,
+                                    magic_suffix.as_deref(),
+                                )
+                                .await
+                                {
+                                    Ok(a) => a,
+                                    Err(_) => continue,
+                                },
+                            };
+                            if this
+                                .connect_outbound_direct(addr, false, Some(method_id))
+                                .await
+                                .is_ok()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                });
             }
         }
     }
@@ -1447,7 +2067,7 @@ impl NodeInner {
                 };
                 let now = now_ms();
                 let mut should_wake_reconnect = false;
-                let mut lan_upgrade_addr: Option<SocketAddr> = None;
+                let mut lan_upgrade_addr: Option<(SocketAddr, Option<String>)> = None;
                 let blocked;
                 let evicted;
                 {
@@ -1457,7 +2077,8 @@ impl NodeInner {
                         .filter(|(other_id, _)| *other_id != &dev.device_id)
                         .find_map(|(_, other)| {
                             other.active_conn.as_ref().filter(|c| {
-                                !c.cancel.is_cancelled() && c.remote_listen_addr == dev.addr
+                                !c.cancel.is_cancelled()
+                                    && c.conn_target.direct_addr() == Some(dev.addr)
                             })
                         });
                     if let Some(conn) = conflict_conn {
@@ -1498,16 +2119,37 @@ impl NodeInner {
                         if entry.state != ConnectionState::ConnectedAuthenticated {
                             should_wake_reconnect = true;
                             entry.reconnect_notify.notify_one();
-                        } else if !is_ts_discovery
-                            && !has_active_xfer
-                            && entry.active_conn.as_ref().is_some_and(|c| {
+                        } else if !has_active_xfer {
+                            let cand_transport = if is_ts_discovery {
+                                ConnectionTransport::Tailscale
+                            } else {
+                                ConnectionTransport::Lan
+                            };
+                            let access_cfg = self
+                                .store
+                                .get(&dev.device_id)
+                                .map(|r| r.access_config())
+                                .unwrap_or_default();
+                            if entry.active_conn.as_ref().is_some_and(|c| {
                                 !c.cancel.is_cancelled()
-                                    && c.transport == ConnectionTransport::Tailscale
-                            })
-                            && now.saturating_sub(entry.last_lan_upgrade_ms) >= upgrade_cooldown_ms
-                        {
-                            entry.last_lan_upgrade_ms = now;
-                            lan_upgrade_addr = Some(dev.addr);
+                                    && should_auto_upgrade(
+                                        &access_cfg,
+                                        c.transport,
+                                        c.active_method_id.as_deref(),
+                                        cand_transport,
+                                    )
+                            }) && now.saturating_sub(entry.last_route_upgrade_ms)
+                                >= upgrade_cooldown_ms
+                            {
+                                entry.last_route_upgrade_ms = now;
+                                let method_id = infer_active_method_id(
+                                    &access_cfg,
+                                    cand_transport,
+                                    Some(dev.addr),
+                                    None,
+                                );
+                                lan_upgrade_addr = Some((dev.addr, Some(method_id)));
+                            }
                         }
                     }
                     evicted = self.supersede_endpoint_locked(&mut peers, &dev.device_id, dev.addr);
@@ -1530,13 +2172,16 @@ impl NodeInner {
                 if should_wake_reconnect && !blocked {
                     self.spawn_reconnect_loop(dev.device_id.clone());
                 }
-                if let Some(upgrade_addr) = lan_upgrade_addr {
+                if let Some((upgrade_addr, method_id)) = lan_upgrade_addr {
                     let this = self.clone();
                     let peer_id = dev.device_id;
                     tokio::spawn(async move {
-                        debug!("attempting Tailscale -> LAN upgrade for {peer_id} at {upgrade_addr}");
-                        if let Err(e) = this.connect_outbound_and_hello(upgrade_addr).await {
-                            debug!("LAN upgrade attempt for {peer_id} at {upgrade_addr} failed: {e}");
+                        debug!("attempting auto-upgrade for {peer_id} to {upgrade_addr}");
+                        if let Err(e) = this
+                            .connect_outbound_direct(upgrade_addr, false, method_id)
+                            .await
+                        {
+                            debug!("auto-upgrade attempt for {peer_id} at {upgrade_addr} failed: {e}");
                         }
                     });
                 }
@@ -1579,20 +2224,47 @@ impl NodeInner {
 
     async fn on_network_changed(self: &Arc<Self>) {
         info!("handling network change: probing active connections and waking reconnect loops");
-        let hb_ms = self.config.read().await.heartbeat_interval.as_millis() as i64;
+        let (hb_ms, upgrade_cooldown_ms) = {
+            let cfg = self.config.read().await;
+            (
+                cfg.heartbeat_interval.as_millis() as i64,
+                cfg.lan_upgrade_cooldown.as_millis() as i64,
+            )
+        };
         let probe_window = (hb_ms * 2).min(2500).max(400);
         let now = now_ms();
 
         let mut paired_to_wake = Vec::new();
+        let mut peers_to_upgrade = Vec::new();
         {
-            let peers = self.peers.read().await;
-            for peer in peers.values() {
+            let mut peers = self.peers.write().await;
+            for peer in peers.values_mut() {
                 if let Some(conn) = &peer.active_conn {
                     let cur = conn.probe_deadline_ms.load(Ordering::Relaxed);
                     if cur == 0 {
                         conn.probe_deadline_ms.store(now + probe_window, Ordering::Relaxed);
                     }
                     conn.probe_notify.notify_one();
+                    if self.store.is_paired(&peer.device_id)
+                        && !peer.key_mismatch_blocked
+                        && conn.transport != ConnectionTransport::Lan
+                        && now.saturating_sub(peer.last_route_upgrade_ms) >= upgrade_cooldown_ms
+                    {
+                        let access_cfg = self
+                            .store
+                            .get(&peer.device_id)
+                            .map(|r| r.access_config())
+                            .unwrap_or_default();
+                        if should_auto_upgrade(
+                            &access_cfg,
+                            conn.transport,
+                            conn.active_method_id.as_deref(),
+                            ConnectionTransport::Lan,
+                        ) {
+                            peer.last_route_upgrade_ms = now;
+                            peers_to_upgrade.push((peer.device_id.clone(), conn.transport, conn.active_method_id.clone()));
+                        }
+                    }
                 } else if self.store.is_paired(&peer.device_id) && !peer.key_mismatch_blocked {
                     peer.reconnect_notify.notify_one();
                     paired_to_wake.push(peer.device_id.clone());
@@ -1602,38 +2274,129 @@ impl NodeInner {
         for id in paired_to_wake {
             self.spawn_reconnect_loop(id);
         }
+        for (peer_id, cur_transport, cur_method) in peers_to_upgrade {
+            let this = self.clone();
+            tokio::spawn(async move {
+                if this.transfers.has_active_for_peer(&peer_id).await {
+                    return;
+                }
+                let access_cfg = this
+                    .store
+                    .get(&peer_id)
+                    .map(|r| r.access_config())
+                    .unwrap_or_default();
+                let routes = this.resolve_planned_routes(&peer_id, None).await;
+                let magic_suffix = this
+                    .tailscale_snapshot
+                    .read()
+                    .await
+                    .magic_dns_suffix
+                    .clone();
+                for route in routes {
+                    if let PlannedRoute::Direct {
+                        addr_str,
+                        resolved,
+                        method_id,
+                        transport_hint,
+                        ..
+                    } = route
+                    {
+                        if !should_auto_upgrade(
+                            &access_cfg,
+                            cur_transport,
+                            cur_method.as_deref(),
+                            transport_hint,
+                        ) {
+                            continue;
+                        }
+                        let addr = match resolved {
+                            Some(a) => a,
+                            None => match resolve_connect_target(
+                                &addr_str,
+                                DEFAULT_TCP_PORT,
+                                magic_suffix.as_deref(),
+                            )
+                            .await
+                            {
+                                Ok(a) => a,
+                                Err(_) => continue,
+                            },
+                        };
+                        if this
+                            .connect_outbound_direct(addr, false, Some(method_id))
+                            .await
+                            .is_ok()
+                        {
+                            break;
+                        }
+                    }
+                }
+            });
+        }
     }
 
     async fn connect_peer(self: &Arc<Self>, device_id: &str) -> Result<()> {
-        let enable_ts = self.config.read().await.enable_tailscale;
-        let rec = self.store.get(device_id);
-        let known = rec
-            .as_ref()
-            .map(|r| r.known_addresses.clone())
-            .unwrap_or_default();
-        let stored_ts = rec.as_ref().and_then(|r| r.tailscale_address);
-        let (discovered, runtime_ts) = {
-            let peers = self.peers.read().await;
-            peers
-                .get(device_id)
-                .map(|p| (p.discovered_addrs.clone(), p.tailscale_address))
-                .unwrap_or_default()
-        };
-        let candidates = sort_candidate_addresses(
-            &discovered,
-            &known,
-            runtime_ts.or(stored_ts),
-            enable_ts,
-        );
-        if candidates.is_empty() {
+        self.connect_peer_via_route(device_id, None).await
+    }
+
+    async fn connect_peer_via_route(
+        self: &Arc<Self>,
+        device_id: &str,
+        route_id: Option<&str>,
+    ) -> Result<()> {
+        let explicit_switch = route_id.is_some();
+        let routes = self.resolve_planned_routes(device_id, route_id).await;
+        if routes.is_empty() {
             return Err(ArmadaError::DeviceNotFound(format!(
-                "no known or discovered addresses for {device_id}"
+                "no known, discovered, or relay routes for {device_id}"
             )));
         }
+        let magic_suffix = self
+            .tailscale_snapshot
+            .read()
+            .await
+            .magic_dns_suffix
+            .clone();
         let mut last_err = None;
-        for addr in candidates {
-            match self.connect_outbound_and_hello(addr).await {
-                Ok(_) => return Ok(()),
+        for (idx, route) in routes.into_iter().enumerate() {
+            let prefer = explicit_switch && idx == 0;
+            let res = match route {
+                PlannedRoute::Direct {
+                    addr_str,
+                    resolved,
+                    method_id,
+                    ..
+                } => {
+                    let addr = match resolved {
+                        Some(a) => a,
+                        None => match resolve_connect_target(
+                            &addr_str,
+                            DEFAULT_TCP_PORT,
+                            magic_suffix.as_deref(),
+                        )
+                        .await
+                        {
+                            Ok(a) => a,
+                            Err(e) => {
+                                last_err = Some(e);
+                                continue;
+                            }
+                        },
+                    };
+                    self.connect_outbound_direct(addr, prefer, Some(method_id))
+                        .await
+                        .map(|_| ())
+                }
+                PlannedRoute::Relay {
+                    relay_device_id,
+                    method_id,
+                } => self
+                    .connect_outbound_via_relay(&relay_device_id, device_id, prefer, Some(method_id))
+                    .await
+                    .map(|_| ()),
+            };
+            match res {
+                Ok(()) => return Ok(()),
                 Err(e) => last_err = Some(e),
             }
         }
@@ -1661,17 +2424,285 @@ impl NodeInner {
         match kind_byte[0] {
             STREAM_CONTROL => {
                 let (reader, writer) = tokio::io::split(tls_stream);
-                self.run_control_connection(reader, writer, peer_addr, tls_peer_fp, false, None)
-                    .await
+                self.run_control_connection(
+                    reader,
+                    writer,
+                    peer_addr,
+                    tls_peer_fp,
+                    false,
+                    None,
+                    None,
+                    false,
+                    None,
+                )
+                .await
             }
             STREAM_DATA => self.handle_inbound_data_stream(tls_stream, tls_peer_fp).await,
+            STREAM_RELAY => self.handle_inbound_relay_stream(tls_stream, tls_peer_fp).await,
             other => Err(ArmadaError::Protocol(format!(
                 "unknown stream preamble byte: 0x{other:02x}"
             ))),
         }
     }
 
+    async fn handle_inbound_relay_stream(
+        self: Arc<Self>,
+        mut tls_stream: tokio_rustls::server::TlsStream<TcpStream>,
+        tls_peer_fp: String,
+    ) -> Result<()> {
+        let req: RelayStreamRequest =
+            tokio::time::timeout(Duration::from_secs(5), read_json_frame(&mut tls_stream))
+                .await
+                .map_err(|_| ArmadaError::Protocol("relay request timed out".into()))??;
+
+        let reject = |msg: &str| RelayStreamResponse {
+            ok: false,
+            error: Some(msg.to_string()),
+        };
+
+        if req.version != PROTOCOL_VERSION {
+            let _ = write_json_frame(&mut tls_stream, &reject("unsupported relay version")).await;
+            return Err(ArmadaError::Protocol("unsupported relay version".into()));
+        }
+        if !self.config.read().await.allow_peer_relay {
+            let _ = write_json_frame(&mut tls_stream, &reject("peer relay disabled")).await;
+            return Err(ArmadaError::InvalidState("peer relay disabled".into()));
+        }
+        let Some(caller_rec) = self.store.get_by_fingerprint(&tls_peer_fp) else {
+            let _ = write_json_frame(&mut tls_stream, &reject("caller is not paired")).await;
+            return Err(ArmadaError::NotPaired("relay caller is not paired".into()));
+        };
+        let target_id = req.target_device_id.trim();
+        if target_id.is_empty()
+            || target_id == self.identity.device_id
+            || target_id == caller_rec.device_id
+            || req.visited.iter().any(|v| v == target_id || v == &self.identity.device_id)
+        {
+            let _ = write_json_frame(&mut tls_stream, &reject("invalid relay target")).await;
+            return Err(ArmadaError::Protocol("invalid relay target".into()));
+        }
+        if !self.store.is_paired(target_id) {
+            let _ = write_json_frame(&mut tls_stream, &reject("target device is not paired")).await;
+            return Err(ArmadaError::NotPaired(format!("relay target {target_id} is not paired")));
+        }
+
+        let target_addrs = self.resolve_direct_candidates_for_peer(target_id).await;
+        if target_addrs.is_empty() {
+            let _ = write_json_frame(&mut tls_stream, &reject("no direct address for target")).await;
+            return Err(ArmadaError::DeviceNotFound(format!("no direct address for relay target {target_id}")));
+        }
+
+        let mut target_tcp = None;
+        for addr in target_addrs {
+            match tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(addr)).await {
+                Ok(Ok(tcp)) => {
+                    configure_tcp_socket(&tcp, Some(262_144));
+                    target_tcp = Some(tcp);
+                    break;
+                }
+                Ok(Err(e)) => debug!("relay dial to {target_id} at {addr} failed: {e}"),
+                Err(_) => debug!("relay dial to {target_id} at {addr} timed out"),
+            }
+        }
+        let Some(mut target_tcp) = target_tcp else {
+            let _ = write_json_frame(&mut tls_stream, &reject("could not connect to target")).await;
+            return Err(ArmadaError::NotConnected(format!("relay target {target_id} unreachable")));
+        };
+
+        let tunnel_cancel = CancellationToken::new();
+        let Some((tunnel_id, active_count)) = self
+            .relay_registry
+            .try_register(
+                caller_rec.device_id.clone(),
+                target_id.to_string(),
+                tunnel_cancel.clone(),
+            )
+            .await
+        else {
+            let _ = write_json_frame(&mut tls_stream, &reject("relay capacity reached")).await;
+            return Err(ArmadaError::InvalidState("relay capacity reached".into()));
+        };
+
+        let allow_relay = self.config.read().await.allow_peer_relay;
+        self.emit(ArmadaEvent::RelayStatusChanged {
+            allow_peer_relay: allow_relay,
+            active_tunnels: active_count,
+        });
+
+        let ok_resp = RelayStreamResponse {
+            ok: true,
+            error: None,
+        };
+        if let Err(e) = write_json_frame(&mut tls_stream, &ok_resp).await {
+            let remaining = self.relay_registry.unregister(tunnel_id).await;
+            self.emit(ArmadaEvent::RelayStatusChanged {
+                allow_peer_relay: self.config.read().await.allow_peer_relay,
+                active_tunnels: remaining,
+            });
+            return Err(e);
+        }
+        let _ = tls_stream.flush().await;
+
+        debug!(
+            "relay tunnel #{tunnel_id} established: {} -> {}",
+            caller_rec.device_id, target_id
+        );
+
+        tokio::select! {
+            _ = self.cancel.cancelled() => {}
+            _ = tunnel_cancel.cancelled() => {}
+            res = tokio::io::copy_bidirectional(&mut tls_stream, &mut target_tcp) => {
+                if let Err(e) = res {
+                    debug!("relay tunnel #{tunnel_id} ended with io error: {e}");
+                }
+            }
+        }
+
+        let remaining = self.relay_registry.unregister(tunnel_id).await;
+        self.emit(ArmadaEvent::RelayStatusChanged {
+            allow_peer_relay: self.config.read().await.allow_peer_relay,
+            active_tunnels: remaining,
+        });
+        Ok(())
+    }
+
+    async fn open_relayed_tls_stream(
+        &self,
+        relay_device_id: &str,
+        target_device_id: &str,
+    ) -> Result<(OutboundTlsStream, String)> {
+        let relay_rec = self
+            .store
+            .get(relay_device_id)
+            .ok_or_else(|| ArmadaError::NotPaired(format!("relay device {relay_device_id} is not paired")))?;
+        let target_rec = self
+            .store
+            .get(target_device_id)
+            .ok_or_else(|| ArmadaError::NotPaired(format!("target device {target_device_id} is not paired")))?;
+
+        let relay_addrs = self.resolve_direct_candidates_for_peer(relay_device_id).await;
+        if relay_addrs.is_empty() {
+            return Err(ArmadaError::DeviceNotFound(format!(
+                "no direct address for relay {relay_device_id}"
+            )));
+        }
+
+        let mut last_err = None;
+        for addr in relay_addrs {
+            let tcp = match tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(addr)).await {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    last_err = Some(ArmadaError::Io(e));
+                    continue;
+                }
+                Err(_) => {
+                    last_err = Some(ArmadaError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "relay connect timeout",
+                    )));
+                    continue;
+                }
+            };
+            configure_tcp_socket(&tcp, Some(262_144));
+
+            let mut outer_tls = match tokio::time::timeout(
+                Duration::from_secs(4),
+                self.tls_ctx
+                    .connector
+                    .connect(ArmadaTlsContext::dummy_server_name(), tcp),
+            )
+            .await
+            {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    last_err = Some(ArmadaError::Tls(format!("relay outer TLS failed: {e}")));
+                    continue;
+                }
+                Err(_) => {
+                    last_err = Some(ArmadaError::Tls("relay outer TLS timed out".into()));
+                    continue;
+                }
+            };
+
+            let outer_fp = peer_cert_fingerprint(outer_tls.get_ref().1.peer_certificates())?;
+            if !outer_fp.eq_ignore_ascii_case(&relay_rec.cert_fingerprint) {
+                return Err(ArmadaError::Security {
+                    code: "KEY_MISMATCH".into(),
+                    message: format!("relay {relay_device_id} presented unexpected certificate"),
+                });
+            }
+
+            if let Err(e) = outer_tls.write_all(&[STREAM_RELAY]).await {
+                last_err = Some(ArmadaError::Io(e));
+                continue;
+            }
+            let req = RelayStreamRequest {
+                version: PROTOCOL_VERSION,
+                target_device_id: target_device_id.to_string(),
+                hop_limit: 1,
+                visited: vec![self.identity.device_id.clone()],
+            };
+            if let Err(e) = write_json_frame(&mut outer_tls, &req).await {
+                last_err = Some(e);
+                continue;
+            }
+            let resp: RelayStreamResponse = match tokio::time::timeout(
+                Duration::from_secs(8),
+                read_json_frame(&mut outer_tls),
+            )
+            .await
+            {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
+                    last_err = Some(e);
+                    continue;
+                }
+                Err(_) => {
+                    last_err = Some(ArmadaError::Protocol("relay response timed out".into()));
+                    continue;
+                }
+            };
+            if !resp.ok {
+                last_err = Some(ArmadaError::NotConnected(
+                    resp.error.unwrap_or_else(|| "relay refused stream".into()),
+                ));
+                continue;
+            }
+
+            let inner_tls = tokio::time::timeout(
+                Duration::from_secs(5),
+                self.tls_ctx
+                    .connector
+                    .connect(ArmadaTlsContext::dummy_server_name(), outer_tls),
+            )
+            .await
+            .map_err(|_| ArmadaError::Tls("relayed inner TLS timed out".into()))?
+            .map_err(|e| ArmadaError::Tls(format!("relayed inner TLS failed: {e}")))?;
+
+            let inner_fp = peer_cert_fingerprint(inner_tls.get_ref().1.peer_certificates())?;
+            if !inner_fp.eq_ignore_ascii_case(&target_rec.cert_fingerprint) {
+                return Err(ArmadaError::Security {
+                    code: "KEY_MISMATCH".into(),
+                    message: format!("relayed target {target_device_id} presented unexpected certificate"),
+                });
+            }
+
+            return Ok((OutboundTlsStream::Relayed(inner_tls), inner_fp));
+        }
+
+        Err(last_err.unwrap_or_else(|| ArmadaError::NotConnected(format!("relay {relay_device_id} unreachable"))))
+    }
+
     async fn connect_outbound_and_hello(self: &Arc<Self>, addr: SocketAddr) -> Result<String> {
+        self.connect_outbound_direct(addr, false, None).await
+    }
+
+    async fn connect_outbound_direct(
+        self: &Arc<Self>,
+        addr: SocketAddr,
+        prefer_this_route: bool,
+        method_id: Option<String>,
+    ) -> Result<String> {
         let tcp = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(addr))
             .await
             .map_err(|_| ArmadaError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timeout")))??;
@@ -1698,7 +2729,17 @@ impl NodeInner {
         let this = self.clone();
         tokio::spawn(async move {
             if let Err(e) = this
-                .run_control_connection(reader, writer, addr, tls_peer_fp, true, Some(tx_ready))
+                .run_control_connection(
+                    reader,
+                    writer,
+                    addr,
+                    tls_peer_fp,
+                    true,
+                    Some(tx_ready),
+                    None,
+                    prefer_this_route,
+                    method_id,
+                )
                 .await
             {
                 debug!("outbound control connection to {addr} ended: {e}");
@@ -1710,6 +2751,49 @@ impl NodeInner {
             .map_err(|_| ArmadaError::NotConnected(format!("control handshake dropped for {addr}")))?
     }
 
+    async fn connect_outbound_via_relay(
+        self: &Arc<Self>,
+        relay_device_id: &str,
+        target_device_id: &str,
+        prefer_this_route: bool,
+        method_id: Option<String>,
+    ) -> Result<String> {
+        let (mut tls_stream, inner_fp) = self
+            .open_relayed_tls_stream(relay_device_id, target_device_id)
+            .await?;
+        tls_stream.write_all(&[STREAM_CONTROL]).await?;
+        tls_stream.flush().await?;
+
+        let (tx_ready, rx_ready) = tokio::sync::oneshot::channel::<Result<String>>();
+        let (reader, writer) = tokio::io::split(tls_stream);
+        let this = self.clone();
+        let relay_id = relay_device_id.to_string();
+        let placeholder_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
+        tokio::spawn(async move {
+            if let Err(e) = this
+                .run_control_connection(
+                    reader,
+                    writer,
+                    placeholder_addr,
+                    inner_fp,
+                    true,
+                    Some(tx_ready),
+                    Some(relay_id),
+                    prefer_this_route,
+                    method_id,
+                )
+                .await
+            {
+                debug!("outbound relayed control connection ended: {e}");
+            }
+        });
+
+        rx_ready
+            .await
+            .map_err(|_| ArmadaError::NotConnected(format!("relayed control handshake dropped for {target_device_id}")))?
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn run_control_connection<R, W>(
         self: Arc<Self>,
         mut reader: R,
@@ -1718,6 +2802,9 @@ impl NodeInner {
         tls_peer_fp: String,
         is_outbound: bool,
         mut ready_tx: Option<tokio::sync::oneshot::Sender<Result<String>>>,
+        outbound_relay_id: Option<String>,
+        prefer_this_route: bool,
+        preferred_method_id: Option<String>,
     ) -> Result<()>
     where
         R: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -1743,6 +2830,10 @@ impl NodeInner {
             tailscale_ip: local_ts_ip,
             capabilities: Some(normalize_capabilities(&local_cfg.capabilities)),
             form_factor: local_cfg.form_factor.and_then(FormFactor::normalize),
+            relay_supported: Some(true),
+            relay_enabled: Some(local_cfg.allow_peer_relay),
+            relayed_via: outbound_relay_id.clone(),
+            prefer_this_route: prefer_this_route.then_some(true),
         });
         write_control_message(&mut writer, &hello).await?;
 
@@ -1829,18 +2920,41 @@ impl NodeInner {
             .map(normalize_capabilities);
         let remote_form = remote_hello.form_factor.and_then(FormFactor::normalize);
         let supports_capabilities_update = remote_caps.is_some();
-        let remote_listen_addr = SocketAddr::new(peer_socket_addr.ip(), remote_hello.tcp_port);
-        let conn_transport = ConnectionTransport::from_ip(peer_socket_addr.ip());
+        let supports_relay_protocol = remote_hello.relay_supported == Some(true);
+        let remote_relay_enabled = remote_hello.relay_enabled.unwrap_or(false);
+        let remote_prefers_route = remote_hello.prefer_this_route == Some(true);
+        let relay_id = outbound_relay_id.or_else(|| {
+            remote_hello
+                .relayed_via
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+        let (conn_target, conn_transport) = match relay_id {
+            Some(rid) => (
+                PeerConnTarget::Relayed {
+                    relay_device_id: rid,
+                },
+                ConnectionTransport::Relay,
+            ),
+            None => {
+                let listen_addr = SocketAddr::new(peer_socket_addr.ip(), remote_hello.tcp_port);
+                (
+                    PeerConnTarget::Direct(listen_addr),
+                    ConnectionTransport::from_ip(peer_socket_addr.ip()),
+                )
+            }
+        };
         let hello_ts_addr = remote_hello
             .tailscale_ip
             .as_deref()
             .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok())
             .filter(|ip| is_tailscale_ip(*ip))
             .map(|ip| SocketAddr::new(ip, remote_hello.tcp_port));
-        let inferred_ts_addr = if is_tailscale_ip(remote_listen_addr.ip()) {
-            Some(remote_listen_addr)
-        } else {
-            hello_ts_addr
+        let inferred_ts_addr = match conn_target.direct_addr() {
+            Some(addr) if is_tailscale_ip(addr.ip()) => Some(addr),
+            _ => hello_ts_addr,
         };
 
         // Key-mismatch check against persistent paired device store
@@ -1912,6 +3026,19 @@ impl NodeInner {
             ConnectionState::ConnectedUnpaired
         };
 
+        let access_cfg = paired_rec
+            .as_ref()
+            .map(PairedDeviceRecord::access_config)
+            .unwrap_or_default();
+        let active_method_id = preferred_method_id.unwrap_or_else(|| {
+            infer_active_method_id(
+                &access_cfg,
+                conn_transport,
+                conn_target.direct_addr(),
+                conn_target.relay_device_id(),
+            )
+        });
+
         let evicted = {
             let mut peers = self.peers.write().await;
             let superseded = {
@@ -1932,30 +3059,52 @@ impl NodeInner {
                 }
                 entry.cert_fingerprint = Some(tls_peer_fp.clone());
                 entry.key_mismatch_blocked = false;
-                entry.push_discovered_addr(remote_listen_addr);
+                entry.relay_enabled = remote_relay_enabled;
+                if let Some(direct_addr) = conn_target.direct_addr() {
+                    entry.push_discovered_addr(direct_addr);
+                }
                 if let Some(ts_addr) = inferred_ts_addr {
                     entry.tailscale_address = Some(ts_addr);
-                    if ts_addr != remote_listen_addr {
+                    if conn_target.direct_addr() != Some(ts_addr) {
                         entry.push_discovered_addr(ts_addr);
                     }
                 }
 
                 if let Some(existing) = &entry.active_conn {
                     if !existing.cancel.is_cancelled() {
-                        match (existing.transport, conn_transport) {
-                            (ConnectionTransport::Tailscale, ConnectionTransport::Lan) => {
-                                // LAN always supersedes an active Tailscale connection.
-                                existing.cancel.cancel();
-                            }
-                            (ConnectionTransport::Lan, ConnectionTransport::Tailscale) => {
+                        if is_paired && (prefer_this_route || remote_prefers_route) {
+                            existing.cancel.cancel();
+                        } else {
+                            let existing_rank = existing.transport.priority_rank();
+                            let new_rank = conn_transport.priority_rank();
+                            let existing_pinned = is_paired
+                                && access_cfg.preferred_access_method_id.as_deref().is_some_and(
+                                    |pref| {
+                                        pref != AUTO_LAN_ROUTE_ID
+                                            && (existing.active_method_id.as_deref() == Some(pref)
+                                                || (pref == "auto:tailscale"
+                                                    && existing.transport
+                                                        == ConnectionTransport::Tailscale)
+                                                || (pref.starts_with(RELAY_ROUTE_PREFIX)
+                                                    && existing.transport
+                                                        == ConnectionTransport::Relay))
+                                    },
+                                );
+                            if new_rank < existing_rank {
+                                if existing_pinned {
+                                    keep_this_conn = false;
+                                } else {
+                                    existing.cancel.cancel();
+                                }
+                            } else if new_rank > existing_rank {
                                 if existing.probe_deadline_ms.load(Ordering::Relaxed) > 0 {
-                                    // Existing LAN socket is already suspected stale.
                                     existing.cancel.cancel();
                                 } else {
                                     keep_this_conn = false;
-                                    let probe_window = (local_cfg.heartbeat_interval.as_millis() as i64 * 2)
-                                        .min(2500)
-                                        .max(400);
+                                    let probe_window =
+                                        (local_cfg.heartbeat_interval.as_millis() as i64 * 2)
+                                            .min(2500)
+                                            .max(400);
                                     let _ = existing.probe_deadline_ms.compare_exchange(
                                         0,
                                         now_ms() + probe_window,
@@ -1964,20 +3113,17 @@ impl NodeInner {
                                     );
                                     existing.probe_notify.notify_one();
                                 }
-                            }
-                            _ => {
-                                if existing.is_outbound != is_outbound {
-                                    // Smaller device_id keeps outbound; larger device_id keeps inbound.
-                                    let prefer_outbound = self.identity.device_id < peer_id;
-                                    if is_outbound != prefer_outbound {
-                                        keep_this_conn = false;
-                                    } else {
-                                        existing.cancel.cancel();
-                                    }
+                            } else if existing.is_outbound != is_outbound {
+                                // Smaller device_id keeps outbound; larger device_id keeps inbound.
+                                let prefer_outbound = self.identity.device_id < peer_id;
+                                if is_outbound != prefer_outbound {
+                                    keep_this_conn = false;
                                 } else {
-                                    // Same direction (reconnect race): replace older with newer.
                                     existing.cancel.cancel();
                                 }
+                            } else {
+                                // Same direction (reconnect race): replace older with newer.
+                                existing.cancel.cancel();
                             }
                         }
                     }
@@ -1988,17 +3134,23 @@ impl NodeInner {
                     entry.active_conn = Some(ActiveConnHandle {
                         conn_id,
                         is_outbound,
-                        remote_listen_addr,
+                        conn_target: conn_target.clone(),
                         transport: conn_transport,
+                        active_method_id: Some(active_method_id),
                         tls_peer_fp: tls_peer_fp.clone(),
                         supports_capabilities_update,
+                        supports_relay_protocol,
                         outbound_tx: outbound_tx.clone(),
                         cancel: conn_cancel.clone(),
                         probe_deadline_ms: probe_deadline_ms.clone(),
                         probe_notify: probe_notify.clone(),
                     });
                 }
-                self.supersede_endpoint_locked(&mut peers, &peer_id, remote_listen_addr)
+                if let Some(direct_addr) = conn_target.direct_addr() {
+                    self.supersede_endpoint_locked(&mut peers, &peer_id, direct_addr)
+                } else {
+                    Vec::new()
+                }
             };
             superseded
         };
@@ -2012,7 +3164,7 @@ impl NodeInner {
 
         if is_paired {
             if let Some(ts_addr) = inferred_ts_addr {
-                if ts_addr != remote_listen_addr || !keep_this_conn {
+                if conn_target.direct_addr() != Some(ts_addr) || !keep_this_conn {
                     let _ = self.store.record_tailscale_address(&peer_id, ts_addr);
                 }
             }
@@ -2027,7 +3179,9 @@ impl NodeInner {
         }
 
         if is_paired {
-            let _ = self.store.record_address(&peer_id, remote_listen_addr);
+            if let Some(direct_addr) = conn_target.direct_addr() {
+                let _ = self.store.record_address(&peer_id, direct_addr);
+            }
             let _ = self.store.record_metadata(
                 &peer_id,
                 Some(&remote_hello.device_name),
@@ -2050,6 +3204,9 @@ impl NodeInner {
                     is_present: bat.is_present,
                 }))
                 .await;
+            if supports_relay_protocol || conn_target.direct_addr().is_some() {
+                self.broadcast_relay_peers().await;
+            }
         }
 
         if let Some(tx) = ready_tx.take() {
@@ -2156,7 +3313,7 @@ impl NodeInner {
             }
 
             if !self
-                .handle_control_message(&peer_id, &tls_peer_fp, remote_listen_addr, msg, &outbound_tx)
+                .handle_control_message(&peer_id, &tls_peer_fp, &conn_target, msg, &outbound_tx)
                 .await
             {
                 break;
@@ -2167,6 +3324,7 @@ impl NodeInner {
 
         // Cleanup runtime slot if still ours
         let mut start_reconnect = false;
+        let mut was_direct_auth = false;
         let now = now_ms();
         let (stale_timeout_ms, grace_ms) = {
             let cfg = self.config.read().await;
@@ -2181,7 +3339,13 @@ impl NodeInner {
             let mut remove = false;
             if let Some(entry) = peers.get_mut(&peer_id) {
                 if entry.active_conn.as_ref().map(|c| c.conn_id) == Some(conn_id) {
+                    was_direct_auth = entry
+                        .active_conn
+                        .as_ref()
+                        .is_some_and(|c| c.conn_target.direct_addr().is_some());
                     entry.active_conn = None;
+                    entry.relay_enabled = false;
+                    entry.advertised_relay_targets.clear();
                     if still_paired && !entry.key_mismatch_blocked && !self.cancel.is_cancelled() {
                         entry.state = ConnectionState::Reconnecting;
                         start_reconnect = true;
@@ -2207,6 +3371,10 @@ impl NodeInner {
             }
         }
 
+        if was_direct_auth {
+            self.broadcast_relay_peers().await;
+        }
+
         if start_reconnect {
             self.spawn_reconnect_loop(peer_id);
         }
@@ -2218,10 +3386,11 @@ impl NodeInner {
         self: &Arc<Self>,
         peer_id: &str,
         tls_peer_fp: &str,
-        remote_listen_addr: SocketAddr,
+        conn_target: &PeerConnTarget,
         msg: ControlMessage,
         outbound_tx: &mpsc::Sender<ControlMessage>,
     ) -> bool {
+        let remote_listen_addr = conn_target.direct_addr();
         match msg {
             ControlMessage::Hello(_) => {
                 trace!("ignoring duplicate hello from {peer_id}");
@@ -2312,14 +3481,21 @@ impl NodeInner {
                         device_type: dev_type,
                         cert_fingerprint: tls_peer_fp.to_string(),
                         cert_pem: None,
-                        known_addresses: vec![remote_listen_addr],
+                        known_addresses: Vec::new(),
                         tailscale_address: ts_addr,
                         paired_at_ms: now_ms(),
                         last_seen_ms: Some(now_ms()),
                         capabilities: dev_caps,
                         form_factor: dev_form,
+                        access_methods: Vec::new(),
+                        preferred_access_method_id: None,
+                        allow_auto_lan: true,
+                        allow_auto_tailscale: true,
+                        allow_auto_relay: true,
                     };
-                    rec.record_address(remote_listen_addr);
+                    if let Some(addr) = remote_listen_addr {
+                        rec.record_address(addr);
+                    }
                     if let Err(e) = self.store.upsert(rec) {
                         warn!("failed to persist paired device {peer_id}: {e}");
                     }
@@ -2341,6 +3517,7 @@ impl NodeInner {
                             is_present: bat.is_present,
                         }))
                         .await;
+                    self.broadcast_relay_peers().await;
                 } else {
                     if let Some(entry) = self.peers.write().await.get_mut(peer_id) {
                         entry.pending_pairing = None;
@@ -2353,6 +3530,11 @@ impl NodeInner {
             }
             ControlMessage::Unpair(u) => {
                 let _ = self.store.remove(peer_id);
+                let active_tunnels = self.relay_registry.cancel_for_device(peer_id).await;
+                self.emit(ArmadaEvent::RelayStatusChanged {
+                    allow_peer_relay: self.config.read().await.allow_peer_relay,
+                    active_tunnels,
+                });
                 let now = now_ms();
                 let (stale_timeout_ms, grace_ms) = {
                     let cfg = self.config.read().await;
@@ -2367,6 +3549,8 @@ impl NodeInner {
                     if let Some(entry) = peers.get_mut(peer_id) {
                         entry.battery = None;
                         entry.pending_pairing = None;
+                        entry.relay_enabled = false;
+                        entry.advertised_relay_targets.clear();
                         entry.state = ConnectionState::Disconnected;
                     }
                     if peers
@@ -2379,6 +3563,7 @@ impl NodeInner {
                         removed_from_peers = true;
                     }
                 }
+                self.broadcast_relay_peers().await;
                 self.emit(ArmadaEvent::Unpaired {
                     device_id: peer_id.to_string(),
                     reason: u.reason,
@@ -2477,6 +3662,57 @@ impl NodeInner {
                     capabilities: norm_caps,
                     form_factor: norm_form,
                 });
+            }
+            ControlMessage::RelayPeers(payload) => {
+                let sanitized_targets: HashSet<String> = payload
+                    .device_ids
+                    .into_iter()
+                    .filter(|id| !id.is_empty() && id != &self.identity.device_id && id != peer_id)
+                    .take(256)
+                    .collect();
+                let mut to_wake = Vec::new();
+                {
+                    let mut peers = self.peers.write().await;
+                    if let Some(entry) = peers.get_mut(peer_id) {
+                        entry.relay_enabled = payload.relay_enabled;
+                        entry.advertised_relay_targets = if payload.relay_enabled {
+                            sanitized_targets.clone()
+                        } else {
+                            HashSet::new()
+                        };
+                    }
+                    if payload.relay_enabled {
+                        for target_id in &sanitized_targets {
+                            let Some(rec) = self.store.get(target_id) else {
+                                continue;
+                            };
+                            let access_cfg = rec.access_config();
+                            let allows_this_relay = access_cfg.allow_auto_relay
+                                || access_cfg.access_methods.iter().any(|m| {
+                                    m.enabled
+                                        && m.kind == crate::access::AccessMethodKind::Relay
+                                        && m.relay_device_id.as_deref() == Some(peer_id)
+                                });
+                            if !allows_this_relay {
+                                continue;
+                            }
+                            if let Some(target_entry) = peers.get(target_id) {
+                                if target_entry.state != ConnectionState::ConnectedAuthenticated
+                                    && !target_entry.key_mismatch_blocked
+                                {
+                                    target_entry.reconnect_notify.notify_one();
+                                    to_wake.push(target_id.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                self.emit(ArmadaEvent::PeerAccessUpdated {
+                    device_id: peer_id.to_string(),
+                });
+                for id in to_wake {
+                    self.spawn_reconnect_loop(id);
+                }
             }
             ControlMessage::SmsNotification(notification) => {
                 self.emit(ArmadaEvent::SmsNotificationReceived {
@@ -2635,12 +3871,15 @@ impl NodeInner {
                 let this = self.clone();
                 let transfer_id = acc.transfer_id;
                 let peer_id_s = peer_id.to_string();
+                let target = conn_target.clone();
+                let expected_fp = tls_peer_fp.to_string();
                 let tx_ctrl = outbound_tx.clone();
                 tokio::spawn(async move {
                     this.execute_outgoing_transfer(
                         transfer_id,
                         peer_id_s,
-                        remote_listen_addr,
+                        target,
+                        expected_fp,
                         auth_token,
                         items,
                         cancel,
@@ -2681,7 +3920,7 @@ impl NodeInner {
                 if e.code == "KEY_MISMATCH" {
                     self.emit(ArmadaEvent::SecurityError {
                         device_id: Some(peer_id.to_string()),
-                        addr: Some(remote_listen_addr),
+                        addr: remote_listen_addr,
                         code: e.code,
                         message: e.message,
                     });
@@ -2697,7 +3936,8 @@ impl NodeInner {
         self: &Arc<Self>,
         transfer_id: String,
         peer_id: String,
-        remote_addr: SocketAddr,
+        target: PeerConnTarget,
+        expected_peer_fp: String,
         auth_token: String,
         items: Vec<(crate::transfer::TransferItemInfo, PathBuf)>,
         cancel: CancellationToken,
@@ -2705,10 +3945,11 @@ impl NodeInner {
     ) {
         let idle_timeout = self.config.read().await.transfer_idle_timeout;
         info!(
-            "starting outgoing transfer {} ({} file(s)) to {}",
+            "starting outgoing transfer {} ({} file(s)) to {} via {:?}",
             transfer_id,
             items.len(),
-            peer_id
+            peer_id,
+            target
         );
         let mut err_msg: Option<String> = None;
 
@@ -2717,7 +3958,9 @@ impl NodeInner {
                 err_msg = Some("cancelled".into());
                 break;
             }
-            let stream_res = self.open_data_stream(remote_addr).await;
+            let stream_res = self
+                .open_data_stream(&target, &peer_id, &expected_peer_fp)
+                .await;
             let mut tls_stream = match stream_res {
                 Ok(s) => s,
                 Err(e) => {
@@ -2832,22 +4075,47 @@ impl NodeInner {
 
     async fn open_data_stream(
         &self,
-        addr: SocketAddr,
-    ) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
-        let tcp = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr))
-            .await
-            .map_err(|_| ArmadaError::Transfer("data stream connect timeout".into()))??;
-        configure_tcp_socket(&tcp, Some(262_144));
-        let tls = tokio::time::timeout(
-            Duration::from_secs(5),
-            self.tls_ctx
-                .connector
-                .connect(ArmadaTlsContext::dummy_server_name(), tcp),
-        )
-        .await
-        .map_err(|_| ArmadaError::Tls("data stream TLS timeout".into()))?
-        .map_err(|e| ArmadaError::Tls(format!("data stream TLS failed: {e}")))?;
-        Ok(tls)
+        target: &PeerConnTarget,
+        peer_id: &str,
+        expected_peer_fp: &str,
+    ) -> Result<OutboundTlsStream> {
+        match target {
+            PeerConnTarget::Direct(addr) => {
+                let tcp = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr))
+                    .await
+                    .map_err(|_| ArmadaError::Transfer("data stream connect timeout".into()))??;
+                configure_tcp_socket(&tcp, Some(262_144));
+                let tls = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    self.tls_ctx
+                        .connector
+                        .connect(ArmadaTlsContext::dummy_server_name(), tcp),
+                )
+                .await
+                .map_err(|_| ArmadaError::Tls("data stream TLS timeout".into()))?
+                .map_err(|e| ArmadaError::Tls(format!("data stream TLS failed: {e}")))?;
+                let peer_fp = peer_cert_fingerprint(tls.get_ref().1.peer_certificates())?;
+                if !peer_fp.eq_ignore_ascii_case(expected_peer_fp) {
+                    return Err(ArmadaError::Security {
+                        code: "KEY_MISMATCH".into(),
+                        message: format!("data stream leaf cert mismatch for {peer_id}"),
+                    });
+                }
+                Ok(OutboundTlsStream::Direct(tls))
+            }
+            PeerConnTarget::Relayed { relay_device_id } => {
+                let (stream, inner_fp) = self
+                    .open_relayed_tls_stream(relay_device_id, peer_id)
+                    .await?;
+                if !inner_fp.eq_ignore_ascii_case(expected_peer_fp) {
+                    return Err(ArmadaError::Security {
+                        code: "KEY_MISMATCH".into(),
+                        message: format!("relayed data stream leaf cert mismatch for {peer_id}"),
+                    });
+                }
+                Ok(stream)
+            }
+        }
     }
 
     async fn handle_inbound_data_stream(
@@ -3013,7 +4281,7 @@ impl NodeInner {
             }
             (
                 conn.outbound_tx.clone(),
-                conn.remote_listen_addr,
+                conn.conn_target.direct_addr(),
                 pending.cert_fingerprint,
                 p.device_name.clone(),
                 p.device_type,
@@ -3030,14 +4298,21 @@ impl NodeInner {
                 device_type: dev_type,
                 cert_fingerprint: remote_fp.clone(),
                 cert_pem: None,
-                known_addresses: vec![remote_listen_addr],
+                known_addresses: Vec::new(),
                 tailscale_address: ts_addr,
                 paired_at_ms: now_ms(),
                 last_seen_ms: Some(now_ms()),
                 capabilities: dev_caps,
                 form_factor: dev_form,
+                access_methods: Vec::new(),
+                preferred_access_method_id: None,
+                allow_auto_lan: true,
+                allow_auto_tailscale: true,
+                allow_auto_relay: true,
             };
-            rec.record_address(remote_listen_addr);
+            if let Some(addr) = remote_listen_addr {
+                rec.record_address(addr);
+            }
             self.store.upsert(rec)?;
         }
 
@@ -3068,6 +4343,7 @@ impl NodeInner {
                     is_present: bat.is_present,
                 }))
                 .await;
+            self.broadcast_relay_peers().await;
         } else {
             self.emit(ArmadaEvent::PairingRejected {
                 device_id: device_id.to_string(),
@@ -3080,6 +4356,11 @@ impl NodeInner {
 
     async fn unpair_device(&self, device_id: &str) -> Result<()> {
         let removed = self.store.remove(device_id)?;
+        let active_tunnels = self.relay_registry.cancel_for_device(device_id).await;
+        self.emit(ArmadaEvent::RelayStatusChanged {
+            allow_peer_relay: self.config.read().await.allow_peer_relay,
+            active_tunnels,
+        });
         let now = now_ms();
         let (stale_timeout_ms, grace_ms) = {
             let cfg = self.config.read().await;
@@ -3095,6 +4376,8 @@ impl NodeInner {
                 p.battery = None;
                 p.pending_pairing = None;
                 p.key_mismatch_blocked = false;
+                p.relay_enabled = false;
+                p.advertised_relay_targets.clear();
                 p.state = ConnectionState::Disconnected;
                 p.active_conn
                     .take()
@@ -3121,6 +4404,7 @@ impl NodeInner {
             tokio::time::sleep(Duration::from_millis(40)).await;
             cancel.cancel();
         }
+        self.broadcast_relay_peers().await;
 
         if removed.is_some() {
             self.emit(ArmadaEvent::Unpaired {
@@ -3388,34 +4672,15 @@ impl NodeInner {
                     break;
                 }
 
-                let allow_tailscale = {
-                    let cfg = this.config.read().await;
-                    let ts = this.tailscale_snapshot.read().await;
-                    cfg.enable_tailscale && (ts.available || !ts.probe_targets.is_empty())
-                };
-
-                let (already_connected, blocked, notify, mut candidates) = {
+                let (already_connected, blocked, notify) = {
                     let peers = this.peers.read().await;
                     let Some(p) = peers.get(&device_id) else {
                         break;
                     };
-                    let rec = this.store.get(&device_id);
-                    let known = rec
-                        .as_ref()
-                        .map(|r| r.known_addresses.clone())
-                        .unwrap_or_default();
-                    let stored_ts = rec.as_ref().and_then(|r| r.tailscale_address);
-                    let cands = sort_candidate_addresses(
-                        &p.discovered_addrs,
-                        &known,
-                        p.tailscale_address.or(stored_ts),
-                        allow_tailscale,
-                    );
                     (
                         p.state == ConnectionState::ConnectedAuthenticated,
                         p.key_mismatch_blocked,
                         p.reconnect_notify.clone(),
-                        cands,
                     )
                 };
 
@@ -3423,18 +4688,65 @@ impl NodeInner {
                     break;
                 }
 
+                let routes = this.resolve_planned_routes(&device_id, None).await;
+                let magic_suffix = this
+                    .tailscale_snapshot
+                    .read()
+                    .await
+                    .magic_dns_suffix
+                    .clone();
                 let mut connected = false;
-                for addr in candidates.drain(..) {
+                for route in routes {
                     if this.cancel.is_cancelled() || !this.store.is_paired(&device_id) {
                         break;
                     }
-                    match this.connect_outbound_and_hello(addr).await {
-                        Ok(_) => {
+                    let res = match route {
+                        PlannedRoute::Direct {
+                            addr_str,
+                            resolved,
+                            method_id,
+                            ..
+                        } => {
+                            let addr = match resolved {
+                                Some(a) => a,
+                                None => match resolve_connect_target(
+                                    &addr_str,
+                                    DEFAULT_TCP_PORT,
+                                    magic_suffix.as_deref(),
+                                )
+                                .await
+                                {
+                                    Ok(a) => a,
+                                    Err(e) => {
+                                        debug!("reconnect resolve {device_id} ({addr_str}) failed: {e}");
+                                        continue;
+                                    }
+                                },
+                            };
+                            this.connect_outbound_direct(addr, false, Some(method_id))
+                                .await
+                                .map(|_| ())
+                        }
+                        PlannedRoute::Relay {
+                            relay_device_id,
+                            method_id,
+                        } => this
+                            .connect_outbound_via_relay(
+                                &relay_device_id,
+                                &device_id,
+                                false,
+                                Some(method_id),
+                            )
+                            .await
+                            .map(|_| ()),
+                    };
+                    match res {
+                        Ok(()) => {
                             connected = true;
                             break;
                         }
                         Err(e) => {
-                            debug!("reconnect attempt to {device_id} at {addr} failed: {e}");
+                            debug!("reconnect attempt to {device_id} failed: {e}");
                         }
                     }
                 }

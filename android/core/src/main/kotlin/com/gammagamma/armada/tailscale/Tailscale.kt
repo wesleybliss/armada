@@ -82,7 +82,16 @@ enum class ConnectionTransport {
     LAN,
 
     @SerialName("tailscale")
-    TAILSCALE;
+    TAILSCALE,
+
+    @SerialName("relay")
+    RELAY;
+
+    fun priorityRank(): Int = when (this) {
+        LAN -> 0
+        TAILSCALE -> 1
+        RELAY -> 2
+    }
 
     companion object {
         fun fromHost(host: String): ConnectionTransport =
@@ -289,6 +298,24 @@ fun sortCandidateAddresses(
     }
 
     return lan + ts
+}
+
+fun validateConnectTargetSyntax(
+    raw: String,
+    defaultPort: Int = ProtocolConstants.DEFAULT_TCP_PORT,
+) {
+    val trimmed = raw.trim()
+    require(trimmed.isNotEmpty()) { "address cannot be empty" }
+    require(trimmed.none { it.isWhitespace() || Character.isISOControl(it.code) }) {
+        "address must not contain whitespace or control characters"
+    }
+    if (parseNumericIp(trimmed) != null) return
+    val (host, port) = splitHostAndPort(trimmed, defaultPort)
+    require(port in 1..65535) { "port must be 1..=65535" }
+    if (parseNumericIp(host) != null) return
+    require(host.all { it.isLetterOrDigit() || it == '-' || it == '.' || it == '_' }) {
+        "invalid host '$host' in address '$trimmed'"
+    }
 }
 
 suspend fun resolveConnectTarget(

@@ -52,6 +52,7 @@ pub fn is_tailscale_ip(ip: IpAddr) -> bool {
 pub enum ConnectionTransport {
     Lan,
     Tailscale,
+    Relay,
 }
 
 impl ConnectionTransport {
@@ -60,6 +61,14 @@ impl ConnectionTransport {
             Self::Tailscale
         } else {
             Self::Lan
+        }
+    }
+
+    pub fn priority_rank(self) -> u8 {
+        match self {
+            Self::Lan => 0,
+            Self::Tailscale => 1,
+            Self::Relay => 2,
         }
     }
 }
@@ -529,6 +538,50 @@ pub fn sort_candidate_addresses(
 
     lan.extend(ts);
     lan
+}
+
+/// Validate the syntax of an address target (`ip`, `ip:port`, `[ipv6]`, `[ipv6]:port`,
+/// `hostname`, or `hostname:port`) without performing DNS resolution.
+pub fn validate_connect_target_syntax(raw: &str, default_port: u16) -> Result<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ArmadaError::InvalidState("address cannot be empty".into()));
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(ArmadaError::InvalidState(
+            "address must not contain whitespace or control characters".into(),
+        ));
+    }
+    if let Ok(addr) = trimmed.parse::<SocketAddr>() {
+        if addr.port() == 0 {
+            return Err(ArmadaError::InvalidState("port must be 1..=65535".into()));
+        }
+        return Ok(());
+    }
+    if trimmed.parse::<IpAddr>().is_ok() {
+        return Ok(());
+    }
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        if inner.parse::<Ipv6Addr>().is_ok() {
+            return Ok(());
+        }
+    }
+    let (host, port) = split_host_and_port(trimmed, default_port)?;
+    if port == 0 {
+        return Err(ArmadaError::InvalidState("port must be 1..=65535".into()));
+    }
+    if host.parse::<IpAddr>().is_ok() {
+        return Ok(());
+    }
+    if !host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_')
+    {
+        return Err(ArmadaError::InvalidState(format!(
+            "invalid host '{host}' in address '{trimmed}'"
+        )));
+    }
+    Ok(())
 }
 
 /// Resolve an address string supporting `ip:port`, `[ipv6]:port`, bare `ip`, `hostname:port`, or bare `hostname`

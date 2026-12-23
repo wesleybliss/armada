@@ -9,8 +9,9 @@ use zbus::fdo::DBusProxy;
 use zbus::Connection;
 
 use crate::models::{
-    DaemonSettings, LocalInfo, MessageRecord, PairByAddressResult, PeerSnapshot, PendingPairInfo,
-    SmsConversation, SmsDeviceCapabilities, SmsMessage, SmsReplyResult, TransferSnapshot,
+    DaemonSettings, LocalInfo, MessageRecord, PairByAddressResult, PeerAccessConfig, PeerSnapshot,
+    PendingPairInfo, SmsConversation, SmsDeviceCapabilities, SmsMessage, SmsReplyResult,
+    TransferSnapshot,
 };
 
 pub const DBUS_BUS_NAME: &str = "com.gammagamma.armada.Daemon";
@@ -32,6 +33,9 @@ pub trait ArmadaDaemon {
     fn approve_pair(&self, device_id: &str) -> zbus::Result<()>;
     fn reject_pair(&self, device_id: &str) -> zbus::Result<()>;
     fn unpair_device(&self, device_id: &str) -> zbus::Result<()>;
+    fn get_peer_access_config(&self, device_id: &str) -> zbus::Result<String>;
+    fn update_peer_access_config(&self, device_id: &str, config_json: &str) -> zbus::Result<String>;
+    fn connect_peer_via_route(&self, device_id: &str, route_id: &str) -> zbus::Result<()>;
     fn send_files(&self, device_id: &str, file_paths: Vec<String>) -> zbus::Result<String>;
     fn cancel_transfer(&self, transfer_id: &str) -> zbus::Result<()>;
     fn set_download_dir(&self, path: &str) -> zbus::Result<()>;
@@ -127,6 +131,14 @@ pub enum DaemonCommand {
     UnpairDevice {
         device_id: String,
         device_name: String,
+    },
+    UpdatePeerAccessConfig {
+        device_id: String,
+        config: PeerAccessConfig,
+    },
+    ConnectPeerViaRoute {
+        device_id: String,
+        route_id: Option<String>,
     },
     SendFiles {
         device_id: String,
@@ -891,6 +903,46 @@ async fn handle_command(
                 }
             }
         },
+        DaemonCommand::UpdatePeerAccessConfig { device_id, config } => {
+            match serde_json::to_string(&config) {
+                Ok(json_str) => match proxy.update_peer_access_config(&device_id, &json_str).await {
+                    Ok(_) => {
+                        refresh_devices(proxy, ui_tx).await;
+                    }
+                    Err(e) => {
+                        if is_service_gone(&e) {
+                            let _ = lost_tx.send(e.to_string());
+                        } else {
+                            let _ = ui_tx.send(UiEvent::Toast(format!(
+                                "Failed to update access settings: {e}"
+                            )));
+                        }
+                    }
+                },
+                Err(e) => {
+                    let _ = ui_tx.send(UiEvent::Toast(format!("Invalid access settings: {e}")));
+                }
+            }
+        }
+        DaemonCommand::ConnectPeerViaRoute {
+            device_id,
+            route_id,
+        } => {
+            let route_arg = route_id.as_deref().unwrap_or("");
+            match proxy.connect_peer_via_route(&device_id, route_arg).await {
+                Ok(()) => {
+                    let _ = ui_tx.send(UiEvent::Toast("Connected".into()));
+                    refresh_devices(proxy, ui_tx).await;
+                }
+                Err(e) => {
+                    if is_service_gone(&e) {
+                        let _ = lost_tx.send(e.to_string());
+                    } else {
+                        let _ = ui_tx.send(UiEvent::Toast(format!("Connection failed: {e}")));
+                    }
+                }
+            }
+        }
         DaemonCommand::SendFiles {
             device_id,
             device_name,

@@ -131,12 +131,77 @@ impl PendingPairInfo {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConnectionTransport {
     Lan,
     Tailscale,
+    Relay,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessMethodKind {
+    Lan,
+    Tailscale,
+    Custom,
+    Relay,
+}
+
+impl AccessMethodKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Lan => "Local network",
+            Self::Tailscale => "Tailscale",
+            Self::Custom => "Custom address",
+            Self::Relay => "Relay",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessMethod {
+    pub id: String,
+    pub kind: AccessMethodKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_device_id: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerAccessConfig {
+    #[serde(default)]
+    pub access_methods: Vec<AccessMethod>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_access_method_id: Option<String>,
+    #[serde(default = "default_true")]
+    pub allow_auto_lan: bool,
+    #[serde(default = "default_true")]
+    pub allow_auto_tailscale: bool,
+    #[serde(default = "default_true")]
+    pub allow_auto_relay: bool,
+}
+
+impl Default for PeerAccessConfig {
+    fn default() -> Self {
+        Self {
+            access_methods: Vec::new(),
+            preferred_access_method_id: None,
+            allow_auto_lan: true,
+            allow_auto_tailscale: true,
+            allow_auto_relay: true,
+        }
+    }
+}
+
+pub const AUTO_LAN_ROUTE_ID: &str = "auto:lan";
+pub const AUTO_TAILSCALE_ROUTE_ID: &str = "auto:tailscale";
+pub const RELAY_ROUTE_PREFIX: &str = "relay:";
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct TailscaleStatus {
@@ -188,12 +253,39 @@ pub struct PeerSnapshot {
     pub active_address: Option<String>,
     #[serde(default)]
     pub active_transport: Option<ConnectionTransport>,
+    #[serde(default)]
+    pub active_relay_device_id: Option<String>,
+    #[serde(default)]
+    pub active_access_method_id: Option<String>,
+    #[serde(default)]
+    pub relay_enabled: bool,
+    #[serde(default)]
+    pub available_relay_peers: Vec<String>,
+    #[serde(default)]
+    pub access_methods: Vec<AccessMethod>,
+    #[serde(default)]
+    pub preferred_access_method_id: Option<String>,
+    #[serde(default = "default_true")]
+    pub allow_auto_lan: bool,
+    #[serde(default = "default_true")]
+    pub allow_auto_tailscale: bool,
+    #[serde(default = "default_true")]
+    pub allow_auto_relay: bool,
     pub cert_fingerprint: Option<String>,
     pub battery: Option<BatteryState>,
     pub pending_pairing: Option<PendingPairInfo>,
 }
 
 impl PeerSnapshot {
+    pub fn access_config(&self) -> PeerAccessConfig {
+        PeerAccessConfig {
+            access_methods: self.access_methods.clone(),
+            preferred_access_method_id: self.preferred_access_method_id.clone(),
+            allow_auto_lan: self.allow_auto_lan,
+            allow_auto_tailscale: self.allow_auto_tailscale,
+            allow_auto_relay: self.allow_auto_relay,
+        }
+    }
     pub fn supports_sms(&self) -> bool {
         match &self.capabilities {
             Some(caps) => caps.iter().any(|c| c == "sms"),
@@ -224,6 +316,10 @@ pub struct LocalInfo {
     pub local_battery: BatteryState,
     #[serde(default)]
     pub tailscale: TailscaleStatus,
+    #[serde(default = "default_true")]
+    pub allow_peer_relay: bool,
+    #[serde(default)]
+    pub active_relay_count: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -316,6 +412,8 @@ pub struct DaemonSettings {
     pub enter_to_send: bool,
     #[serde(default = "default_true")]
     pub enable_tailscale: bool,
+    #[serde(default = "default_true")]
+    pub allow_peer_relay: bool,
 }
 
 const fn default_true() -> bool {

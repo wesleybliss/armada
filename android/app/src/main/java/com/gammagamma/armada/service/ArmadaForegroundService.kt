@@ -61,6 +61,7 @@ import com.gammagamma.armada.sms.SmsReplyDispatcher
 import com.gammagamma.armada.store.EPHEMERAL_MAX_MESSAGES
 import com.gammagamma.armada.store.InMemoryMessageStore
 import com.gammagamma.armada.store.MessageStorageMode
+import com.gammagamma.armada.store.PeerAccessConfig
 import com.gammagamma.armada.transfer.FileInputSource
 import com.gammagamma.armada.transfer.FileOutputSink
 import com.gammagamma.armada.transfer.OutputFileSession
@@ -188,6 +189,7 @@ class ArmadaForegroundService : Service(), ArmadaController {
                 }
                 manager.setCapabilities(computeAndroidCapabilities(initial.mirrorSmsNotifications))
                 manager.setTailscaleEnabled(initial.enableTailscale)
+                manager.setAllowPeerRelay(initial.allowPeerRelay)
                 manager.start()
                 managerStarted = true
                 networkMonitor.start()
@@ -474,6 +476,31 @@ class ArmadaForegroundService : Service(), ArmadaController {
                 settingsRepo.update { it.copy(enableTailscale = enabled) }
                 manager.setTailscaleEnabled(enabled)
             }.onFailure { setError(it.message ?: "Failed to update Tailscale setting") }
+        }
+    }
+
+    override fun setAllowPeerRelay(enabled: Boolean) {
+        scope.launch {
+            runCatching {
+                settingsRepo.update { it.copy(allowPeerRelay = enabled) }
+                manager.setAllowPeerRelay(enabled)
+            }.onFailure { setError(it.message ?: "Failed to update peer relay setting") }
+        }
+    }
+
+    override fun updatePeerAccessConfig(deviceId: String, config: PeerAccessConfig) {
+        scope.launch {
+            runCatching {
+                manager.updatePeerAccessConfig(deviceId, config)
+            }.onFailure { setError(it.message ?: "Failed to update access methods") }
+        }
+    }
+
+    override fun connectPeerViaRoute(deviceId: String, routeId: String?) {
+        scope.launch {
+            runCatching {
+                manager.connectPeerViaRoute(deviceId, routeId)
+            }.onFailure { setError(it.message ?: "Connection failed") }
         }
     }
 

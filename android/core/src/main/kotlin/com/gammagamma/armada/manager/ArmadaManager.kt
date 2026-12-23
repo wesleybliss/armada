@@ -32,6 +32,9 @@ import com.gammagamma.armada.protocol.PairResponsePayload
 import com.gammagamma.armada.protocol.PingPayload
 import com.gammagamma.armada.protocol.PongPayload
 import com.gammagamma.armada.protocol.ProtocolConstants
+import com.gammagamma.armada.protocol.RelayPeersPayload
+import com.gammagamma.armada.protocol.RelayStreamRequest
+import com.gammagamma.armada.protocol.RelayStreamResponse
 import com.gammagamma.armada.protocol.ShareUrlPayload
 import com.gammagamma.armada.protocol.SharedUrlRecord
 import com.gammagamma.armada.protocol.SmsConversationsRequestPayload
@@ -51,10 +54,20 @@ import com.gammagamma.armada.protocol.normalizeCapabilities
 import com.gammagamma.armada.protocol.normalizeShareTitle
 import com.gammagamma.armada.protocol.supportsSms
 import com.gammagamma.armada.protocol.validateAndNormalizeShareUrl
+import com.gammagamma.armada.store.AUTO_LAN_ROUTE_ID
+import com.gammagamma.armada.store.AccessMethod
+import com.gammagamma.armada.store.AccessMethodKind
 import com.gammagamma.armada.store.InMemoryMessageStore
 import com.gammagamma.armada.store.MessageStore
 import com.gammagamma.armada.store.PairedDeviceRecord
 import com.gammagamma.armada.store.PairedDeviceStore
+import com.gammagamma.armada.store.PeerAccessConfig
+import com.gammagamma.armada.store.PlannedRoute
+import com.gammagamma.armada.store.RELAY_ROUTE_PREFIX
+import com.gammagamma.armada.store.inferActiveMethodId
+import com.gammagamma.armada.store.isActiveConnectionAllowed
+import com.gammagamma.armada.store.planConnectionRoutes
+import com.gammagamma.armada.store.shouldAutoUpgrade
 import com.gammagamma.armada.tailscale.ConnectionTransport
 import com.gammagamma.armada.tailscale.NoopTailscaleProvider
 import com.gammagamma.armada.tailscale.TailscaleProvider
@@ -73,6 +86,7 @@ import com.gammagamma.armada.transfer.TransferSnapshot
 import com.gammagamma.armada.transfer.TransferStatus
 import com.gammagamma.armada.transfer.sanitizeFilename
 import com.gammagamma.armada.transport.ArmadaTlsContext
+import com.gammagamma.armada.transport.RelayedTunnelSocket
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -102,6 +116,7 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.IOException
 import java.net.InetSocketAddress
+import java.net.Socket
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -128,6 +143,7 @@ data class ArmadaConfig(
     val discoveryStaleTimeoutMs: Long = 75_000L,
     val mdnsLostGraceMs: Long = 5_000L,
     val enableTailscale: Boolean = true,
+    val allowPeerRelay: Boolean = true,
     val tailscaleProbeIntervalMs: Long = 30_000L,
     val tailscalePollIntervalMs: Long = 30_000L,
     val lanUpgradeCooldownMs: Long = 15_000L,
@@ -145,6 +161,8 @@ data class LocalInfo(
     @SerialName("tailscale") val tailscale: TailscaleStatus = TailscaleStatus(),
     val capabilities: List<String> = emptyList(),
     @SerialName("form_factor") val formFactor: FormFactor? = null,
+    @SerialName("allow_peer_relay") val allowPeerRelay: Boolean = true,
+    @SerialName("active_relay_count") val activeRelayCount: Int = 0,
 )
 
 @Serializable
@@ -175,8 +193,24 @@ data class PeerSnapshot(
     @SerialName("tailscale_address") val tailscaleAddress: HostPort? = null,
     @SerialName("active_address") val activeAddress: HostPort? = null,
     @SerialName("active_transport") val activeTransport: ConnectionTransport? = null,
+    @SerialName("active_relay_device_id") val activeRelayDeviceId: String? = null,
+    @SerialName("active_access_method_id") val activeAccessMethodId: String? = null,
+    @SerialName("relay_enabled") val relayEnabled: Boolean = false,
+    @SerialName("available_relay_peers") val availableRelayPeers: List<String> = emptyList(),
+    @SerialName("access_methods") val accessMethods: List<AccessMethod> = emptyList(),
+    @SerialName("preferred_access_method_id") val preferredAccessMethodId: String? = null,
+    @SerialName("allow_auto_lan") val allowAutoLan: Boolean = true,
+    @SerialName("allow_auto_tailscale") val allowAutoTailscale: Boolean = true,
+    @SerialName("allow_auto_relay") val allowAutoRelay: Boolean = true,
 ) {
     fun supportsSms(): Boolean = supportsSms(deviceType, capabilities)
+    fun accessConfig(): PeerAccessConfig = PeerAccessConfig(
+        accessMethods = accessMethods,
+        preferredAccessMethodId = preferredAccessMethodId,
+        allowAutoLan = allowAutoLan,
+        allowAutoTailscale = allowAutoTailscale,
+        allowAutoRelay = allowAutoRelay,
+    )
 }
 
 @Serializable
@@ -286,15 +320,89 @@ sealed interface ArmadaEvent {
         val capabilities: List<String>,
         val formFactor: FormFactor? = null,
     ) : ArmadaEvent
+
+    data class PeerAccessUpdated(
+        val deviceId: String,
+    ) : ArmadaEvent
+
+    data class RelayStatusChanged(
+        val allowPeerRelay: Boolean,
+        val activeTunnels: Int,
+    ) : ArmadaEvent
+}
+
+private sealed interface PeerConnTarget {
+    fun directAddr(): HostPort? = (this as? Direct)?.addr
+    fun relayDeviceId(): String? = (this as? Relayed)?.relayDeviceId
+
+    data class Direct(val addr: HostPort) : PeerConnTarget
+    data class Relayed(val relayDeviceId: String) : PeerConnTarget
+}
+
+private class RelayTunnelEntry(
+    val callerId: String,
+    val targetId: String,
+    val closed: AtomicBoolean = AtomicBoolean(false),
+    val closeAction: () -> Unit,
+) {
+    fun cancel() {
+        if (closed.compareAndSet(false, true)) {
+            runCatching { closeAction() }
+        }
+    }
+}
+
+private class RelayRegistry {
+    private val nextId = AtomicLong(1L)
+    private val mutex = Mutex()
+    private val tunnels = linkedMapOf<Long, RelayTunnelEntry>()
+
+    suspend fun tryRegister(
+        callerId: String,
+        targetId: String,
+        closeAction: () -> Unit,
+    ): Pair<Long, Int>? = mutex.withLock {
+        if (tunnels.size >= ProtocolConstants.MAX_CONCURRENT_RELAYS) return@withLock null
+        val id = nextId.getAndIncrement()
+        tunnels[id] = RelayTunnelEntry(callerId, targetId, closeAction = closeAction)
+        id to tunnels.size
+    }
+
+    suspend fun unregister(id: Long): Int = mutex.withLock {
+        tunnels.remove(id)?.cancel()
+        tunnels.size
+    }
+
+    suspend fun activeCount(): Int = mutex.withLock { tunnels.size }
+
+    suspend fun cancelAll(): Int = mutex.withLock {
+        tunnels.values.forEach { it.cancel() }
+        tunnels.clear()
+        0
+    }
+
+    suspend fun cancelForDevice(deviceId: String): Int = mutex.withLock {
+        val iter = tunnels.entries.iterator()
+        while (iter.hasNext()) {
+            val entry = iter.next().value
+            if (entry.callerId == deviceId || entry.targetId == deviceId) {
+                entry.cancel()
+                iter.remove()
+            }
+        }
+        tunnels.size
+    }
 }
 
 private class ActiveConnHandle(
     val connId: Long,
     val isOutbound: Boolean,
-    val remoteListenAddr: HostPort,
+    val connTarget: PeerConnTarget,
     val transport: ConnectionTransport,
+    @Volatile var activeMethodId: String?,
     val tlsPeerFp: String,
     val supportsCapabilitiesUpdate: Boolean,
+    val supportsRelayProtocol: Boolean,
     val socket: SSLSocket,
     val outboundChannel: Channel<ControlMessage>,
     val closed: AtomicBoolean,
@@ -323,6 +431,8 @@ private class PeerRuntime(
     var battery: BatteryState? = null,
     var pendingPairing: PendingPairInfo? = null,
     var keyMismatchBlocked: Boolean = false,
+    var relayEnabled: Boolean = false,
+    val advertisedRelayTargets: MutableSet<String> = linkedSetOf(),
     var activeConn: ActiveConnHandle? = null,
     val reconnectWake: Channel<Unit> = Channel(Channel.CONFLATED),
     var mdnsActive: Boolean = false,
@@ -331,7 +441,7 @@ private class PeerRuntime(
     var lastUdpSeenMs: Long = 0L,
     var lastTailscaleSeenMs: Long = 0L,
     var lastDiscoverySeenMs: Long = 0L,
-    var lastLanUpgradeMs: Long = 0L,
+    var lastRouteUpgradeMs: Long = 0L,
 ) {
     fun pushDiscoveredAddr(addr: HostPort) {
         discoveredAddrs.removeAll { it == addr }
@@ -413,6 +523,8 @@ class ArmadaManager(
     private var actualUdpPort: Int? = null
 
     private val transfers = TransferRegistry()
+    private val relayRegistry = RelayRegistry()
+    private val activeRelayCount = AtomicLong(0L)
     private val peersMutex = Mutex()
     private val peers = linkedMapOf<String, PeerRuntime>()
     private val reconnectActive = ConcurrentHashMap.newKeySet<String>()
@@ -430,6 +542,9 @@ class ArmadaManager(
 
     @Volatile
     private var enableTailscale: Boolean = config.enableTailscale
+
+    @Volatile
+    private var allowPeerRelay: Boolean = config.allowPeerRelay
 
     @Volatile
     private var currentTailscaleSnapshot: TailscaleSnapshot = TailscaleSnapshot()
@@ -589,7 +704,79 @@ class ArmadaManager(
         certFingerprint = identity.certFingerprint,
         spkiFingerprint = identity.spkiFingerprint,
         tailscale = tailscaleStatus(),
+        allowPeerRelay = allowPeerRelay,
+        activeRelayCount = activeRelayCount.get().toInt(),
     )
+
+    suspend fun setAllowPeerRelay(enabled: Boolean) {
+        if (allowPeerRelay == enabled) return
+        allowPeerRelay = enabled
+        val active = if (!enabled) {
+            relayRegistry.cancelAll()
+        } else {
+            relayRegistry.activeCount()
+        }
+        activeRelayCount.set(active.toLong())
+        broadcastRelayPeers()
+        emit(ArmadaEvent.RelayStatusChanged(allowPeerRelay = enabled, activeTunnels = active))
+        refreshSnapshot()
+    }
+
+    suspend fun getPeerAccessConfig(deviceId: String): PeerAccessConfig {
+        val rec = pairedStore.get(deviceId)
+            ?: throw IllegalStateException("device $deviceId is not paired")
+        return rec.accessConfig()
+    }
+
+    suspend fun updatePeerAccessConfig(deviceId: String, config: PeerAccessConfig): PeerAccessConfig {
+        val pairedIds = pairedStore.list().map { it.deviceId }.toSet()
+        if (!pairedIds.contains(deviceId)) {
+            throw IllegalStateException("device $deviceId is not paired")
+        }
+        val normalized = config.normalizeAndValidate(
+            localDeviceId = identity.deviceId,
+            targetDeviceId = deviceId,
+            pairedIds = pairedIds,
+        )
+        pairedStore.updateAccessConfig(deviceId, normalized)
+        val shouldWake = peersMutex.withLock {
+            val entry = peers[deviceId] ?: return@withLock false
+            var droppedDisallowed = false
+            entry.activeConn?.takeIf { !it.closed.get() }?.let { c ->
+                if (!isActiveConnectionAllowed(
+                        config = normalized,
+                        transport = c.transport,
+                        directAddr = c.connTarget.directAddr(),
+                        relayDeviceId = c.connTarget.relayDeviceId(),
+                    )
+                ) {
+                    c.closeNow()
+                    droppedDisallowed = true
+                } else {
+                    c.activeMethodId = inferActiveMethodId(
+                        config = normalized,
+                        transport = c.transport,
+                        remoteAddr = c.connTarget.directAddr(),
+                        relayDeviceId = c.connTarget.relayDeviceId(),
+                    )
+                }
+            }
+            if ((droppedDisallowed || entry.state != ConnectionState.CONNECTED_AUTHENTICATED) &&
+                !entry.keyMismatchBlocked
+            ) {
+                entry.reconnectWake.trySend(Unit)
+                true
+            } else {
+                false
+            }
+        }
+        emit(ArmadaEvent.PeerAccessUpdated(deviceId))
+        refreshSnapshot()
+        if (shouldWake) {
+            spawnReconnectLoop(deviceId)
+        }
+        return normalized
+    }
 
     fun tailscaleStatus(): TailscaleStatus = currentTailscaleSnapshot.toStatus(enableTailscale)
 
@@ -673,21 +860,59 @@ class ArmadaManager(
             val targetsChanged = targets != prevTargets && targets.isNotEmpty()
             if (newlyAvailable || ipChanged || targetsChanged) {
                 udpEngine?.triggerTailscaleProbe()
-                val toWake = peersMutex.withLock {
-                    peers.values.mapNotNull { peer ->
-                        if (pairedStore.isPaired(peer.deviceId) &&
-                            !peer.keyMismatchBlocked &&
-                            peer.state != ConnectionState.CONNECTED_AUTHENTICATED
-                        ) {
+                val now = System.currentTimeMillis()
+                val toWake = mutableListOf<String>()
+                val relayToTsUpgrade = mutableListOf<Pair<String, String?>>()
+                peersMutex.withLock {
+                    for (peer in peers.values) {
+                        if (!pairedStore.isPaired(peer.deviceId) || peer.keyMismatchBlocked) continue
+                        if (peer.state != ConnectionState.CONNECTED_AUTHENTICATED) {
                             peer.reconnectWake.trySend(Unit)
-                            peer.deviceId
-                        } else {
-                            null
+                            toWake.add(peer.deviceId)
+                        } else if ((newlyAvailable || ipChanged) &&
+                            (now - peer.lastRouteUpgradeMs) >= config.lanUpgradeCooldownMs
+                        ) {
+                            val active = peer.activeConn?.takeIf { !it.closed.get() } ?: continue
+                            if (active.transport == ConnectionTransport.RELAY) {
+                                val accessCfg = pairedStore.get(peer.deviceId)?.accessConfig() ?: PeerAccessConfig()
+                                if (shouldAutoUpgrade(
+                                        accessCfg,
+                                        ConnectionTransport.RELAY,
+                                        active.activeMethodId,
+                                        ConnectionTransport.TAILSCALE,
+                                    )
+                                ) {
+                                    peer.lastRouteUpgradeMs = now
+                                    relayToTsUpgrade.add(peer.deviceId to active.activeMethodId)
+                                }
+                            }
                         }
                     }
                 }
                 for (id in toWake) {
                     spawnReconnectLoop(id)
+                }
+                for ((peerId, curMethod) in relayToTsUpgrade) {
+                    scope.launch(Dispatchers.IO) {
+                        if (transfers.hasActiveForPeer(peerId)) return@launch
+                        val accessCfg = pairedStore.get(peerId)?.accessConfig() ?: PeerAccessConfig()
+                        val routes = resolvePlannedRoutes(peerId)
+                        val suffix = currentTailscaleSnapshot.magicDnsSuffix
+                        for (route in routes) {
+                            if (route !is PlannedRoute.Direct ||
+                                route.transportHint != ConnectionTransport.TAILSCALE ||
+                                !shouldAutoUpgrade(accessCfg, ConnectionTransport.RELAY, curMethod, route.transportHint)
+                            ) {
+                                continue
+                            }
+                            val addr = route.resolved ?: runCatching {
+                                resolveConnectTarget(route.addrStr, ProtocolConstants.DEFAULT_TCP_PORT, suffix)
+                            }.getOrNull() ?: continue
+                            if (runCatching { connectOutboundDirect(addr, false, route.methodId) }.isSuccess) {
+                                break
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -741,9 +966,31 @@ class ArmadaManager(
     suspend fun listPeers(): List<PeerSnapshot> {
         val pairedMap = pairedStore.list().associateBy { it.deviceId }
         return peersMutex.withLock {
+            val relayCandidatesByTarget = mutableMapOf<String, MutableList<String>>()
+            for (p in peers.values) {
+                val directAlive = p.activeConn?.let { !it.closed.get() && it.connTarget.directAddr() != null } == true
+                if (directAlive && p.state == ConnectionState.CONNECTED_AUTHENTICATED && p.relayEnabled) {
+                    for (targetId in p.advertisedRelayTargets) {
+                        relayCandidatesByTarget.getOrPut(targetId) { mutableListOf() }.add(p.deviceId)
+                    }
+                }
+            }
+            relayCandidatesByTarget.values.forEach { it.sort() }
+
             peers.values.map { p ->
                 val rec = pairedMap[p.deviceId]
                 val active = p.activeConn?.takeIf { !it.closed.get() }
+                val accessCfg = rec?.accessConfig() ?: PeerAccessConfig()
+                val activeAddr = active?.connTarget?.directAddr()
+                val activeRelayId = active?.connTarget?.relayDeviceId()
+                val activeMethodId = active?.let { c ->
+                    c.activeMethodId ?: inferActiveMethodId(
+                        config = accessCfg,
+                        transport = c.transport,
+                        remoteAddr = activeAddr,
+                        relayDeviceId = activeRelayId,
+                    )
+                }
                 PeerSnapshot(
                     deviceId = p.deviceId,
                     deviceName = p.deviceName,
@@ -758,11 +1005,123 @@ class ArmadaManager(
                     battery = p.battery,
                     pendingPairing = p.pendingPairing,
                     tailscaleAddress = p.tailscaleAddress ?: rec?.tailscaleAddress,
-                    activeAddress = active?.remoteListenAddr,
+                    activeAddress = activeAddr,
                     activeTransport = active?.transport,
+                    activeRelayDeviceId = activeRelayId,
+                    activeAccessMethodId = activeMethodId,
+                    relayEnabled = p.relayEnabled,
+                    availableRelayPeers = relayCandidatesByTarget[p.deviceId]?.distinct() ?: emptyList(),
+                    accessMethods = accessCfg.accessMethods,
+                    preferredAccessMethodId = accessCfg.preferredAccessMethodId,
+                    allowAutoLan = accessCfg.allowAutoLan,
+                    allowAutoTailscale = accessCfg.allowAutoTailscale,
+                    allowAutoRelay = accessCfg.allowAutoRelay,
                 )
             }.sortedWith(compareBy<PeerSnapshot> { it.deviceName }.thenBy { it.deviceId })
         }
+    }
+
+    private suspend fun availableRelaysForTarget(targetDeviceId: String): List<String> = peersMutex.withLock {
+        peers.values
+            .filter { p ->
+                p.deviceId != targetDeviceId &&
+                    p.state == ConnectionState.CONNECTED_AUTHENTICATED &&
+                    p.relayEnabled &&
+                    p.advertisedRelayTargets.contains(targetDeviceId) &&
+                    p.activeConn?.let { !it.closed.get() && it.connTarget.directAddr() != null } == true
+            }
+            .map { it.deviceId }
+            .sorted()
+    }
+
+    private suspend fun broadcastRelayPeers() {
+        val pairedIds = pairedStore.list().map { it.deviceId }.toSet()
+        val allow = allowPeerRelay
+        val (directPairedIds, recipients) = peersMutex.withLock {
+            val direct = peers.values
+                .filter { p ->
+                    pairedIds.contains(p.deviceId) &&
+                        p.state == ConnectionState.CONNECTED_AUTHENTICATED &&
+                        p.activeConn?.let { !it.closed.get() && it.connTarget.directAddr() != null } == true
+                }
+                .map { it.deviceId }
+            val targets = peers.values
+                .filter { p ->
+                    pairedIds.contains(p.deviceId) &&
+                        p.state == ConnectionState.CONNECTED_AUTHENTICATED
+                }
+                .mapNotNull { p ->
+                    p.activeConn
+                        ?.takeIf { !it.closed.get() && it.supportsRelayProtocol }
+                        ?.let { p.deviceId to it.outboundChannel }
+                }
+            direct to targets
+        }
+
+        for ((recipientId, chan) in recipients) {
+            val deviceIds = if (allow) {
+                directPairedIds.filter { it != recipientId }.sorted()
+            } else {
+                emptyList()
+            }
+            chan.trySend(ControlMessage.RelayPeers(RelayPeersPayload(relayEnabled = allow, deviceIds = deviceIds)))
+        }
+    }
+
+    private suspend fun resolveDirectCandidatesForPeer(deviceId: String): List<HostPort> {
+        val rec = pairedStore.get(deviceId)
+        val accessCfg = rec?.accessConfig() ?: PeerAccessConfig()
+        val suffix = currentTailscaleSnapshot.magicDnsSuffix
+        val (discovered, runtimeTs, activeDirect) = peersMutex.withLock {
+            val p = peers[deviceId]
+            val active = p?.activeConn?.takeIf { !it.closed.get() }?.connTarget?.directAddr()
+            Triple(p?.discoveredAddrs?.toList() ?: emptyList(), p?.tailscaleAddress, active)
+        }
+        val out = linkedSetOf<HostPort>()
+        if (activeDirect != null) out.add(activeDirect)
+        out.addAll(
+            sortCandidateAddresses(
+                discovered = discovered,
+                known = rec?.knownAddresses ?: emptyList(),
+                tailscaleAddr = runtimeTs ?: rec?.tailscaleAddress,
+                allowTailscale = enableTailscale,
+            ),
+        )
+        for (method in accessCfg.accessMethods) {
+            if (!method.enabled || method.kind == AccessMethodKind.RELAY) continue
+            if (method.kind == AccessMethodKind.TAILSCALE && !enableTailscale) continue
+            val raw = method.address ?: continue
+            val resolved = runCatching {
+                resolveConnectTarget(raw, ProtocolConstants.DEFAULT_TCP_PORT, suffix)
+            }.getOrNull() ?: continue
+            if (isTailscaleHost(resolved.host) && !enableTailscale) continue
+            out.add(resolved)
+        }
+        return out.toList()
+    }
+
+    private suspend fun resolvePlannedRoutes(
+        deviceId: String,
+        overrideRouteId: String? = null,
+    ): List<PlannedRoute> {
+        val rec = pairedStore.get(deviceId)
+        val accessCfg = rec?.accessConfig() ?: PeerAccessConfig()
+        val tsAvailable = currentTailscaleSnapshot.available || currentTailscaleSnapshot.probeTargets.isNotEmpty()
+        val (discovered, runtimeTs) = peersMutex.withLock {
+            val p = peers[deviceId]
+            (p?.discoveredAddrs?.toList() ?: emptyList()) to p?.tailscaleAddress
+        }
+        val relays = availableRelaysForTarget(deviceId)
+        return planConnectionRoutes(
+            config = accessCfg,
+            discovered = discovered,
+            known = rec?.knownAddresses ?: emptyList(),
+            tailscaleAddr = runtimeTs ?: rec?.tailscaleAddress,
+            availableRelayPeers = relays,
+            tailscaleAvailable = tsAvailable,
+            enableTailscaleGlobal = enableTailscale,
+            overrideRouteId = overrideRouteId,
+        )
     }
 
     suspend fun listTransfers(): List<TransferSnapshot> = transfers.listSnapshots()
@@ -810,6 +1169,7 @@ class ArmadaManager(
         val probeWindow = min(2500L, maxOf(400L, config.heartbeatIntervalMs * 2))
         val now = System.currentTimeMillis()
         val toWake = mutableListOf<String>()
+        val toUpgrade = mutableListOf<Triple<String, ConnectionTransport, String?>>()
 
         peersMutex.withLock {
             for (peer in peers.values) {
@@ -817,6 +1177,17 @@ class ArmadaManager(
                 if (conn != null && !conn.closed.get()) {
                     conn.probeDeadlineMs.compareAndSet(0L, now + probeWindow)
                     conn.probeTrigger.trySend(Unit)
+                    if (pairedStore.isPaired(peer.deviceId) &&
+                        !peer.keyMismatchBlocked &&
+                        conn.transport != ConnectionTransport.LAN &&
+                        (now - peer.lastRouteUpgradeMs) >= config.lanUpgradeCooldownMs
+                    ) {
+                        val accessCfg = pairedStore.get(peer.deviceId)?.accessConfig() ?: PeerAccessConfig()
+                        if (shouldAutoUpgrade(accessCfg, conn.transport, conn.activeMethodId, ConnectionTransport.LAN)) {
+                            peer.lastRouteUpgradeMs = now
+                            toUpgrade.add(Triple(peer.deviceId, conn.transport, conn.activeMethodId))
+                        }
+                    }
                 } else if (pairedStore.isPaired(peer.deviceId) && !peer.keyMismatchBlocked) {
                     peer.reconnectWake.trySend(Unit)
                     toWake.add(peer.deviceId)
@@ -824,31 +1195,56 @@ class ArmadaManager(
             }
         }
         toWake.forEach { spawnReconnectLoop(it) }
+        for ((peerId, curTransport, curMethod) in toUpgrade) {
+            scope.launch(Dispatchers.IO) {
+                if (transfers.hasActiveForPeer(peerId)) return@launch
+                val accessCfg = pairedStore.get(peerId)?.accessConfig() ?: PeerAccessConfig()
+                val routes = resolvePlannedRoutes(peerId)
+                val suffix = currentTailscaleSnapshot.magicDnsSuffix
+                for (route in routes) {
+                    if (route !is PlannedRoute.Direct) continue
+                    if (!shouldAutoUpgrade(accessCfg, curTransport, curMethod, route.transportHint)) continue
+                    val addr = route.resolved ?: runCatching {
+                        resolveConnectTarget(route.addrStr, ProtocolConstants.DEFAULT_TCP_PORT, suffix)
+                    }.getOrNull() ?: continue
+                    if (runCatching { connectOutboundDirect(addr, false, route.methodId) }.isSuccess) {
+                        break
+                    }
+                }
+            }
+        }
     }
 
     suspend fun connectByAddress(addr: HostPort): String = connectOutboundAndHello(addr)
 
     suspend fun connectPeer(deviceId: String) {
-        val rec = pairedStore.get(deviceId)
-        val known = rec?.knownAddresses ?: emptyList()
-        val storedTs = rec?.tailscaleAddress
-        val (discovered, runtimeTs) = peersMutex.withLock {
-            val p = peers[deviceId]
-            (p?.discoveredAddrs?.toList() ?: emptyList()) to p?.tailscaleAddress
+        connectPeerViaRoute(deviceId, null)
+    }
+
+    suspend fun connectPeerViaRoute(deviceId: String, routeId: String? = null) {
+        val explicitSwitch = routeId != null
+        val routes = resolvePlannedRoutes(deviceId, routeId)
+        if (routes.isEmpty()) {
+            throw IOException("no known, discovered, or relay routes for $deviceId")
         }
-        val candidates = sortCandidateAddresses(
-            discovered = discovered,
-            known = known,
-            tailscaleAddr = runtimeTs ?: storedTs,
-            allowTailscale = enableTailscale,
-        )
-        if (candidates.isEmpty()) {
-            throw IOException("no known or discovered addresses for $deviceId")
-        }
+        val suffix = currentTailscaleSnapshot.magicDnsSuffix
         var lastErr: Throwable? = null
-        for (addr in candidates) {
+        for ((idx, route) in routes.withIndex()) {
+            val prefer = explicitSwitch && idx == 0
             try {
-                connectOutboundAndHello(addr)
+                when (route) {
+                    is PlannedRoute.Direct -> {
+                        val addr = route.resolved ?: resolveConnectTarget(
+                            route.addrStr,
+                            ProtocolConstants.DEFAULT_TCP_PORT,
+                            suffix,
+                        )
+                        connectOutboundDirect(addr, prefer, route.methodId)
+                    }
+                    is PlannedRoute.Relay -> {
+                        connectOutboundViaRelay(route.relayDeviceId, deviceId, prefer, route.methodId)
+                    }
+                }
                 return
             } catch (t: Throwable) {
                 lastErr = t
@@ -925,7 +1321,7 @@ class ArmadaManager(
             }
             PendingAcceptSnapshot(
                 outbound = c.outboundChannel,
-                listenAddr = c.remoteListenAddr,
+                listenAddr = c.connTarget.directAddr(),
                 remoteFp = pending.certFingerprint,
                 devName = p.deviceName,
                 devType = p.deviceType,
@@ -943,10 +1339,10 @@ class ArmadaManager(
                     deviceName = info.devName,
                     deviceType = info.devType,
                     certFingerprint = info.remoteFp,
-                    knownAddresses = listOf(info.listenAddr),
+                    knownAddresses = listOfNotNull(info.listenAddr),
                     pairedAtMs = now,
                     lastSeenMs = now,
-                    tailscaleAddress = info.tsAddr ?: info.listenAddr.takeIf { isTailscaleHost(it.host) },
+                    tailscaleAddress = info.tsAddr ?: info.listenAddr?.takeIf { isTailscaleHost(it.host) },
                     capabilities = info.capabilities,
                     formFactor = info.formFactor,
                 ),
@@ -964,6 +1360,7 @@ class ArmadaManager(
                     BatteryStatusPayload(bat.level, bat.isCharging, bat.isPresent),
                 ),
             )
+            broadcastRelayPeers()
         } else {
             emit(ArmadaEvent.PairingRejected(deviceId, reason))
         }
@@ -972,6 +1369,9 @@ class ArmadaManager(
 
     suspend fun unpairDevice(deviceId: String) {
         val removed = pairedStore.remove(deviceId)
+        val remainingRelays = relayRegistry.cancelForDevice(deviceId)
+        activeRelayCount.set(remainingRelays.toLong())
+        emit(ArmadaEvent.RelayStatusChanged(allowPeerRelay = allowPeerRelay, activeTunnels = remainingRelays))
         val now = System.currentTimeMillis()
         var removedFromPeers = false
         val conn = peersMutex.withLock {
@@ -979,6 +1379,8 @@ class ArmadaManager(
             p.battery = null
             p.pendingPairing = null
             p.keyMismatchBlocked = false
+            p.relayEnabled = false
+            p.advertisedRelayTargets.clear()
             p.state = ConnectionState.DISCONNECTED
             val c = p.activeConn
             p.activeConn = null
@@ -996,6 +1398,7 @@ class ArmadaManager(
             }
             conn.closeNow()
         }
+        broadcastRelayPeers()
         if (removed != null) {
             emit(ArmadaEvent.Unpaired(deviceId, "user_removed"))
             emit(ArmadaEvent.PeerStateChanged(deviceId, ConnectionState.DISCONNECTED))
@@ -1213,6 +1616,8 @@ class ArmadaManager(
         runCatching { mdnsProvider.stop() }
         batteryProvider.stop()
         runCatching { serverSocket?.close() }
+        val remaining = relayRegistry.cancelAll()
+        activeRelayCount.set(remaining.toLong())
         peersMutex.withLock {
             for (p in peers.values) {
                 p.activeConn?.closeNow()
@@ -1316,12 +1721,12 @@ class ArmadaManager(
                     false
                 }
                 val now = System.currentTimeMillis()
-                var lanUpgradeAddr: HostPort? = null
+                var upgradeTargetPair: Pair<HostPort, String>? = null
                 val outcome = peersMutex.withLock {
                     val conflictConn = peers.entries
                         .firstOrNull { (otherId, other) ->
                             otherId != dev.deviceId &&
-                                other.activeConn?.let { !it.closed.get() && it.remoteListenAddr == dev.addr } == true
+                                other.activeConn?.let { !it.closed.get() && it.connTarget.directAddr() == dev.addr } == true
                         }
                         ?.value
                         ?.activeConn
@@ -1357,13 +1762,18 @@ class ArmadaManager(
                         if (entry.state != ConnectionState.CONNECTED_AUTHENTICATED) {
                             wakeReconnect = true
                             entry.reconnectWake.trySend(Unit)
-                        } else if (!isTsDiscovery &&
-                            !hasActiveXfer &&
-                            entry.activeConn?.let { !it.closed.get() && it.transport == ConnectionTransport.TAILSCALE } == true &&
-                            (now - entry.lastLanUpgradeMs) >= config.lanUpgradeCooldownMs
-                        ) {
-                            entry.lastLanUpgradeMs = now
-                            lanUpgradeAddr = dev.addr
+                        } else if (!hasActiveXfer) {
+                            val candTransport = if (isTsDiscovery) ConnectionTransport.TAILSCALE else ConnectionTransport.LAN
+                            val accessCfg = pairedStore.get(dev.deviceId)?.accessConfig() ?: PeerAccessConfig()
+                            val active = entry.activeConn?.takeIf { !it.closed.get() }
+                            if (active != null &&
+                                shouldAutoUpgrade(accessCfg, active.transport, active.activeMethodId, candTransport) &&
+                                (now - entry.lastRouteUpgradeMs) >= config.lanUpgradeCooldownMs
+                            ) {
+                                entry.lastRouteUpgradeMs = now
+                                val methodId = inferActiveMethodId(accessCfg, candTransport, dev.addr, null)
+                                upgradeTargetPair = dev.addr to methodId
+                            }
                         }
                     }
                     Triple(wakeReconnect, blocked, evicted)
@@ -1391,10 +1801,10 @@ class ArmadaManager(
                 if (wakeReconnect && !blocked) {
                     spawnReconnectLoop(dev.deviceId)
                 }
-                val upgradeTarget = lanUpgradeAddr
+                val upgradeTarget = upgradeTargetPair
                 if (upgradeTarget != null) {
                     scope.launch(Dispatchers.IO) {
-                        runCatching { connectOutboundAndHello(upgradeTarget) }
+                        runCatching { connectOutboundDirect(upgradeTarget.first, false, upgradeTarget.second) }
                     }
                 }
             }
@@ -1437,9 +1847,10 @@ class ArmadaManager(
             socket.soTimeout = 5000
             socket.startHandshake()
             val tlsPeerFp = ArmadaTlsContext.peerFingerprint(socket)
-            val inp = DataInputStream(BufferedInputStream(socket.inputStream))
-            val out = DataOutputStream(BufferedOutputStream(socket.outputStream))
-            val streamType = inp.readByte()
+            // Read preamble unbuffered so STREAM_RELAY never loses inner TLS handshake bytes.
+            val rawInp = DataInputStream(socket.inputStream)
+            val rawOut = DataOutputStream(socket.outputStream)
+            val streamType = rawInp.readByte()
             socket.soTimeout = 0
 
             val remoteHost = socket.inetAddress?.hostAddress?.substringBefore('%') ?: "127.0.0.1"
@@ -1447,6 +1858,8 @@ class ArmadaManager(
 
             when (streamType) {
                 ProtocolConstants.STREAM_CONTROL -> {
+                    val inp = DataInputStream(BufferedInputStream(socket.inputStream))
+                    val out = DataOutputStream(BufferedOutputStream(socket.outputStream))
                     runControlConnection(
                         socket = socket,
                         inp = inp,
@@ -1455,10 +1868,18 @@ class ArmadaManager(
                         tlsPeerFp = tlsPeerFp,
                         isOutbound = false,
                         ready = null,
+                        outboundRelayId = null,
+                        preferThisRoute = false,
+                        preferredMethodId = null,
                     )
                 }
                 ProtocolConstants.STREAM_DATA -> {
+                    val inp = DataInputStream(BufferedInputStream(socket.inputStream))
+                    val out = DataOutputStream(BufferedOutputStream(socket.outputStream))
                     handleInboundDataStream(socket, inp, out, tlsPeerFp)
+                }
+                ProtocolConstants.STREAM_RELAY -> {
+                    handleInboundRelayStream(socket, rawInp, rawOut, tlsPeerFp)
                 }
                 else -> {
                     runCatching { socket.close() }
@@ -1469,7 +1890,231 @@ class ArmadaManager(
         }
     }
 
-    private suspend fun connectOutboundAndHello(addr: HostPort): String {
+    private suspend fun handleInboundRelayStream(
+        outerSocket: SSLSocket,
+        rawInp: DataInputStream,
+        rawOut: DataOutputStream,
+        tlsPeerFp: String,
+    ) {
+        val req = runCatching {
+            outerSocket.soTimeout = 5000
+            val r: RelayStreamRequest = FrameCodec.readJsonFrame(rawInp)
+            outerSocket.soTimeout = 0
+            r
+        }.getOrElse {
+            runCatching { outerSocket.close() }
+            return
+        }
+
+        fun reject(msg: String) {
+            runCatching { FrameCodec.writeJsonFrame(rawOut, RelayStreamResponse(ok = false, error = msg)) }
+            runCatching { outerSocket.close() }
+        }
+
+        if (req.version != ProtocolConstants.PROTOCOL_VERSION) {
+            reject("unsupported relay version")
+            return
+        }
+        if (!allowPeerRelay) {
+            reject("peer relay disabled")
+            return
+        }
+        val callerRec = pairedStore.getByFingerprint(tlsPeerFp)
+        if (callerRec == null) {
+            reject("caller is not paired")
+            return
+        }
+        val targetId = req.targetDeviceId.trim()
+        if (targetId.isEmpty() ||
+            targetId == identity.deviceId ||
+            targetId == callerRec.deviceId ||
+            req.visited.any { it == targetId || it == identity.deviceId }
+        ) {
+            reject("invalid relay target")
+            return
+        }
+        if (!pairedStore.isPaired(targetId)) {
+            reject("target device is not paired")
+            return
+        }
+
+        val targetAddrs = resolveDirectCandidatesForPeer(targetId)
+        if (targetAddrs.isEmpty()) {
+            reject("no direct address for target")
+            return
+        }
+
+        var targetTcp: Socket? = null
+        for (addr in targetAddrs) {
+            val s = Socket()
+            val ok = runCatching {
+                s.tcpNoDelay = true
+                runCatching { s.keepAlive = true }
+                runCatching { s.sendBufferSize = 262_144 }
+                s.connect(InetSocketAddress(addr.host, addr.port), 3000)
+                true
+            }.getOrDefault(false)
+            if (ok) {
+                targetTcp = s
+                break
+            } else {
+                runCatching { s.close() }
+            }
+        }
+        if (targetTcp == null) {
+            reject("could not connect to target")
+            return
+        }
+
+        val registered = relayRegistry.tryRegister(callerRec.deviceId, targetId) {
+            runCatching { outerSocket.close() }
+            runCatching { targetTcp.close() }
+        }
+        if (registered == null) {
+            runCatching { targetTcp.close() }
+            reject("relay capacity reached")
+            return
+        }
+        val (tunnelId, count) = registered
+        activeRelayCount.set(count.toLong())
+        emit(ArmadaEvent.RelayStatusChanged(allowPeerRelay = allowPeerRelay, activeTunnels = count))
+        refreshSnapshot()
+
+        val wroteOk = runCatching {
+            FrameCodec.writeJsonFrame(rawOut, RelayStreamResponse(ok = true, error = null))
+            rawOut.flush()
+            true
+        }.getOrDefault(false)
+        if (!wroteOk) {
+            val remaining = relayRegistry.unregister(tunnelId)
+            activeRelayCount.set(remaining.toLong())
+            emit(ArmadaEvent.RelayStatusChanged(allowPeerRelay = allowPeerRelay, activeTunnels = remaining))
+            refreshSnapshot()
+            return
+        }
+
+        try {
+            val in1 = outerSocket.inputStream
+            val out1 = targetTcp.outputStream
+            val in2 = targetTcp.inputStream
+            val out2 = outerSocket.outputStream
+
+            val job1 = scope.launch(Dispatchers.IO) {
+                runCatching {
+                    val buf = ByteArray(16_384)
+                    while (isActive && !outerSocket.isClosed && !targetTcp.isClosed) {
+                        val n = in1.read(buf)
+                        if (n < 0) break
+                        if (n > 0) {
+                            out1.write(buf, 0, n)
+                            out1.flush()
+                        }
+                    }
+                }
+                runCatching { outerSocket.close() }
+                runCatching { targetTcp.close() }
+            }
+            val job2 = scope.launch(Dispatchers.IO) {
+                runCatching {
+                    val buf = ByteArray(16_384)
+                    while (isActive && !outerSocket.isClosed && !targetTcp.isClosed) {
+                        val n = in2.read(buf)
+                        if (n < 0) break
+                        if (n > 0) {
+                            out2.write(buf, 0, n)
+                            out2.flush()
+                        }
+                    }
+                }
+                runCatching { outerSocket.close() }
+                runCatching { targetTcp.close() }
+            }
+            job1.join()
+            job2.join()
+        } finally {
+            val remaining = relayRegistry.unregister(tunnelId)
+            activeRelayCount.set(remaining.toLong())
+            emit(ArmadaEvent.RelayStatusChanged(allowPeerRelay = allowPeerRelay, activeTunnels = remaining))
+            refreshSnapshot()
+        }
+    }
+
+    private suspend fun openRelayedTlsSocket(
+        relayDeviceId: String,
+        targetDeviceId: String,
+    ): Pair<SSLSocket, String> {
+        val relayRec = pairedStore.get(relayDeviceId)
+            ?: throw IllegalStateException("relay device $relayDeviceId is not paired")
+        val targetRec = pairedStore.get(targetDeviceId)
+            ?: throw IllegalStateException("target device $targetDeviceId is not paired")
+        val relayAddrs = resolveDirectCandidatesForPeer(relayDeviceId)
+        if (relayAddrs.isEmpty()) {
+            throw IOException("no direct address for relay $relayDeviceId")
+        }
+
+        var lastErr: Throwable? = null
+        for (addr in relayAddrs) {
+            var outerSsl: SSLSocket? = null
+            try {
+                outerSsl = withContext(Dispatchers.IO) {
+                    tlsCtx.connect(InetSocketAddress(addr.host, addr.port), timeoutMs = 3000, sendBufferSize = 262_144)
+                }
+                val outerFp = ArmadaTlsContext.peerFingerprint(outerSsl)
+                if (!outerFp.equals(relayRec.certFingerprint, ignoreCase = true)) {
+                    runCatching { outerSsl.close() }
+                    throw SecurityException("relay $relayDeviceId presented unexpected certificate")
+                }
+
+                // Unbuffered streams for STREAM_RELAY handshake so inner TLS bytes are never swallowed.
+                val rawOut = DataOutputStream(outerSsl.outputStream)
+                val rawInp = DataInputStream(outerSsl.inputStream)
+                withContext(Dispatchers.IO) {
+                    rawOut.writeByte(ProtocolConstants.STREAM_RELAY.toInt())
+                    FrameCodec.writeJsonFrame(
+                        rawOut,
+                        RelayStreamRequest(
+                            version = ProtocolConstants.PROTOCOL_VERSION,
+                            targetDeviceId = targetDeviceId,
+                            hopLimit = 1,
+                            visited = listOf(identity.deviceId),
+                        ),
+                    )
+                    outerSsl.soTimeout = 8000
+                    val resp: RelayStreamResponse = FrameCodec.readJsonFrame(rawInp)
+                    outerSsl.soTimeout = 0
+                    if (!resp.ok) {
+                        throw IOException(resp.error ?: "relay refused stream")
+                    }
+                }
+
+                val innerSsl = withContext(Dispatchers.IO) {
+                    tlsCtx.wrapClientSocket(RelayedTunnelSocket(outerSsl), timeoutMs = 5000)
+                }
+                val innerFp = ArmadaTlsContext.peerFingerprint(innerSsl)
+                if (!innerFp.equals(targetRec.certFingerprint, ignoreCase = true)) {
+                    runCatching { innerSsl.close() }
+                    throw SecurityException("relayed target $targetDeviceId presented unexpected certificate")
+                }
+                return innerSsl to innerFp
+            } catch (sec: SecurityException) {
+                runCatching { outerSsl?.close() }
+                throw sec
+            } catch (t: Throwable) {
+                runCatching { outerSsl?.close() }
+                lastErr = t
+            }
+        }
+        throw lastErr ?: IOException("relay $relayDeviceId unreachable")
+    }
+
+    private suspend fun connectOutboundAndHello(addr: HostPort): String =
+        connectOutboundDirect(addr, preferThisRoute = false, methodId = null)
+
+    private suspend fun connectOutboundDirect(
+        addr: HostPort,
+        preferThisRoute: Boolean,
+        methodId: String?,
+    ): String {
         val (socket, tlsPeerFp, inp, out) = withContext(Dispatchers.IO) {
             val s = tlsCtx.connect(InetSocketAddress(addr.host, addr.port), timeoutMs = 3000)
             val fp = ArmadaTlsContext.peerFingerprint(s)
@@ -1490,9 +2135,45 @@ class ArmadaManager(
                 tlsPeerFp = tlsPeerFp,
                 isOutbound = true,
                 ready = ready,
+                outboundRelayId = null,
+                preferThisRoute = preferThisRoute,
+                preferredMethodId = methodId,
             )
         }
         return withTimeout(5000L) { ready.await() }
+    }
+
+    private suspend fun connectOutboundViaRelay(
+        relayDeviceId: String,
+        targetDeviceId: String,
+        preferThisRoute: Boolean,
+        methodId: String?,
+    ): String {
+        val (innerSsl, innerFp) = openRelayedTlsSocket(relayDeviceId, targetDeviceId)
+        val (inp, out) = withContext(Dispatchers.IO) {
+            val o = DataOutputStream(BufferedOutputStream(innerSsl.outputStream))
+            val i = DataInputStream(BufferedInputStream(innerSsl.inputStream))
+            o.writeByte(ProtocolConstants.STREAM_CONTROL.toInt())
+            o.flush()
+            i to o
+        }
+
+        val ready = CompletableDeferred<String>()
+        scope.launch(Dispatchers.IO) {
+            runControlConnection(
+                socket = innerSsl,
+                inp = inp,
+                out = out,
+                peerSocketAddr = HostPort("0.0.0.0", 0),
+                tlsPeerFp = innerFp,
+                isOutbound = true,
+                ready = ready,
+                outboundRelayId = relayDeviceId,
+                preferThisRoute = preferThisRoute,
+                preferredMethodId = methodId,
+            )
+        }
+        return withTimeout(6000L) { ready.await() }
     }
 
     private suspend fun runControlConnection(
@@ -1503,6 +2184,9 @@ class ArmadaManager(
         tlsPeerFp: String,
         isOutbound: Boolean,
         ready: CompletableDeferred<String>?,
+        outboundRelayId: String?,
+        preferThisRoute: Boolean,
+        preferredMethodId: String?,
     ) {
         var connId = 0L
         var peerId: String? = null
@@ -1521,6 +2205,10 @@ class ArmadaManager(
                     tailscaleIp = localTsIp,
                     capabilities = currentCapabilities,
                     formFactor = currentFormFactor,
+                    relaySupported = true,
+                    relayEnabled = allowPeerRelay,
+                    relayedVia = outboundRelayId,
+                    preferThisRoute = if (preferThisRoute) true else null,
                 ),
             )
             FrameCodec.writeControlMessage(out, hello)
@@ -1559,14 +2247,22 @@ class ArmadaManager(
             val remoteCaps = remoteHello.capabilities?.let { normalizeCapabilities(it) }
             val remoteForm = remoteHello.formFactor?.normalizedOrNull()
             val supportsCapsUpdate = remoteCaps != null
-            val remoteListenAddr = HostPort(peerSocketAddr.host, remoteHello.tcpPort)
-            val connTransport = ConnectionTransport.fromHost(peerSocketAddr.host)
+            val supportsRelayProtocol = remoteHello.relaySupported == true
+            val remoteRelayEnabled = remoteHello.relayEnabled == true
+            val remotePrefersRoute = remoteHello.preferThisRoute == true
+            val relayId = outboundRelayId ?: remoteHello.relayedVia?.trim()?.takeIf { it.isNotEmpty() }
+            val (connTarget, connTransport) = if (relayId != null) {
+                PeerConnTarget.Relayed(relayId) to ConnectionTransport.RELAY
+            } else {
+                val listenAddr = HostPort(peerSocketAddr.host, remoteHello.tcpPort)
+                PeerConnTarget.Direct(listenAddr) to ConnectionTransport.fromHost(peerSocketAddr.host)
+            }
             val helloTsAddr = remoteHello.tailscaleIp
                 ?.trim()
                 ?.let { rawTs -> parseNumericIp(rawTs)?.takeIf { isTailscaleIp(it) }?.hostAddress }
                 ?.let { cleanIp -> HostPort(cleanIp, remoteHello.tcpPort) }
-            val inferredTsAddr = if (isTailscaleHost(remoteListenAddr.host)) {
-                remoteListenAddr
+            val inferredTsAddr = if (connTarget is PeerConnTarget.Direct && isTailscaleHost(connTarget.addr.host)) {
+                connTarget.addr
             } else {
                 helloTsAddr
             }
@@ -1602,13 +2298,23 @@ class ArmadaManager(
             val probeDeadlineMs = AtomicLong(0L)
             val probeTrigger = Channel<Unit>(Channel.CONFLATED)
 
+            val accessCfg = pairedRec?.accessConfig() ?: PeerAccessConfig()
+            val resolvedMethodId = preferredMethodId ?: inferActiveMethodId(
+                config = accessCfg,
+                transport = connTransport,
+                remoteAddr = connTarget.directAddr(),
+                relayDeviceId = connTarget.relayDeviceId(),
+            )
+
             val handle = ActiveConnHandle(
                 connId = connId,
                 isOutbound = isOutbound,
-                remoteListenAddr = remoteListenAddr,
+                connTarget = connTarget,
                 transport = connTransport,
+                activeMethodId = resolvedMethodId,
                 tlsPeerFp = tlsPeerFp,
                 supportsCapabilitiesUpdate = supportsCapsUpdate,
+                supportsRelayProtocol = supportsRelayProtocol,
                 socket = socket,
                 outboundChannel = outboundChan,
                 closed = closed,
@@ -1633,44 +2339,58 @@ class ArmadaManager(
                 }
                 entry.certFingerprint = tlsPeerFp
                 entry.keyMismatchBlocked = false
-                entry.pushDiscoveredAddr(remoteListenAddr)
+                entry.relayEnabled = remoteRelayEnabled
+                connTarget.directAddr()?.let { entry.pushDiscoveredAddr(it) }
                 if (inferredTsAddr != null) {
                     entry.tailscaleAddress = inferredTsAddr
-                    if (inferredTsAddr != remoteListenAddr) {
+                    if (inferredTsAddr != connTarget.directAddr()) {
                         entry.pushDiscoveredAddr(inferredTsAddr)
                     }
                 }
-                val superseded = supersedeEndpointLocked(rId, remoteListenAddr)
+                val superseded = connTarget.directAddr()?.let { supersedeEndpointLocked(rId, it) } ?: emptyList()
 
                 val existing = entry.activeConn
                 if (existing != null && !existing.closed.get()) {
-                    when {
-                        existing.transport == ConnectionTransport.TAILSCALE &&
-                            connTransport == ConnectionTransport.LAN -> {
-                            // LAN always supersedes an active Tailscale connection.
-                            existing.closeNow()
-                        }
-                        existing.transport == ConnectionTransport.LAN &&
-                            connTransport == ConnectionTransport.TAILSCALE -> {
-                            if (existing.probeDeadlineMs.get() > 0L) {
-                                existing.closeNow()
-                            } else {
-                                keepThisConn = false
-                                val probeWindow = min(2500L, maxOf(400L, config.heartbeatIntervalMs * 2))
-                                existing.probeDeadlineMs.compareAndSet(0L, System.currentTimeMillis() + probeWindow)
-                                existing.probeTrigger.trySend(Unit)
+                    if (isPaired && (preferThisRoute || remotePrefersRoute)) {
+                        existing.closeNow()
+                    } else {
+                        val existingRank = existing.transport.priorityRank()
+                        val newRank = connTransport.priorityRank()
+                        val pref = accessCfg.preferredAccessMethodId
+                        val existingPinned = isPaired && pref != null && pref != AUTO_LAN_ROUTE_ID && (
+                            existing.activeMethodId == pref ||
+                                (pref == "auto:tailscale" && existing.transport == ConnectionTransport.TAILSCALE) ||
+                                (pref.startsWith(RELAY_ROUTE_PREFIX) && existing.transport == ConnectionTransport.RELAY)
+                            )
+                        when {
+                            newRank < existingRank -> {
+                                if (existingPinned) {
+                                    keepThisConn = false
+                                } else {
+                                    existing.closeNow()
+                                }
                             }
-                        }
-                        existing.isOutbound != isOutbound -> {
-                            val preferOutbound = identity.deviceId < rId
-                            if (isOutbound != preferOutbound) {
-                                keepThisConn = false
-                            } else {
+                            newRank > existingRank -> {
+                                if (existing.probeDeadlineMs.get() > 0L) {
+                                    existing.closeNow()
+                                } else {
+                                    keepThisConn = false
+                                    val probeWindow = min(2500L, maxOf(400L, config.heartbeatIntervalMs * 2))
+                                    existing.probeDeadlineMs.compareAndSet(0L, System.currentTimeMillis() + probeWindow)
+                                    existing.probeTrigger.trySend(Unit)
+                                }
+                            }
+                            existing.isOutbound != isOutbound -> {
+                                val preferOutbound = identity.deviceId < rId
+                                if (isOutbound != preferOutbound) {
+                                    keepThisConn = false
+                                } else {
+                                    existing.closeNow()
+                                }
+                            }
+                            else -> {
                                 existing.closeNow()
                             }
-                        }
-                        else -> {
-                            existing.closeNow()
                         }
                     }
                 }
@@ -1686,7 +2406,7 @@ class ArmadaManager(
                 emit(ArmadaEvent.DiscoveryLost(evId, evSrc))
             }
 
-            if (isPaired && inferredTsAddr != null && (inferredTsAddr != remoteListenAddr || !keepThisConn)) {
+            if (isPaired && inferredTsAddr != null && (inferredTsAddr != connTarget.directAddr() || !keepThisConn)) {
                 pairedStore.recordTailscaleAddress(rId, inferredTsAddr)
             }
 
@@ -1701,7 +2421,7 @@ class ArmadaManager(
 
             connHandle = handle
             if (isPaired) {
-                pairedStore.recordAddress(rId, remoteListenAddr)
+                connTarget.directAddr()?.let { pairedStore.recordAddress(rId, it) }
                 pairedStore.recordMetadata(
                     deviceId = rId,
                     deviceName = remoteHello.deviceName,
@@ -1717,6 +2437,9 @@ class ArmadaManager(
                 outboundChan.trySend(
                     ControlMessage.BatteryStatus(BatteryStatusPayload(bat.level, bat.isCharging, bat.isPresent)),
                 )
+                if (supportsRelayProtocol || connTarget.directAddr() != null) {
+                    broadcastRelayPeers()
+                }
             }
 
             ready?.complete(rId)
@@ -1804,7 +2527,7 @@ class ArmadaManager(
                         continue
                     }
 
-                    if (!handleControlMessage(rId, tlsPeerFp, remoteListenAddr, msg, outboundChan)) {
+                    if (!handleControlMessage(rId, tlsPeerFp, connTarget, msg, outboundChan)) {
                         break
                     }
                 }
@@ -1819,12 +2542,16 @@ class ArmadaManager(
             val rId = peerId
             if (rId != null && connHandle != null) {
                 var startReconnect = false
+                var wasDirect = false
                 val now = System.currentTimeMillis()
                 val stillPaired = pairedStore.isPaired(rId)
                 peersMutex.withLock {
                     val entry = peers[rId]
                     if (entry != null && entry.activeConn?.connId == connId) {
+                        wasDirect = entry.activeConn?.connTarget?.directAddr() != null
                         entry.activeConn = null
+                        entry.relayEnabled = false
+                        entry.advertisedRelayTargets.clear()
                         if (stillPaired && !entry.keyMismatchBlocked && !stopped.get()) {
                             entry.state = ConnectionState.RECONNECTING
                             startReconnect = true
@@ -1842,6 +2569,9 @@ class ArmadaManager(
                         }
                     }
                 }
+                if (wasDirect) {
+                    broadcastRelayPeers()
+                }
                 refreshSnapshot()
                 if (startReconnect) {
                     spawnReconnectLoop(rId)
@@ -1853,10 +2583,11 @@ class ArmadaManager(
     private suspend fun handleControlMessage(
         peerId: String,
         tlsPeerFp: String,
-        remoteListenAddr: HostPort,
+        connTarget: PeerConnTarget,
         msg: ControlMessage,
         outbound: Channel<ControlMessage>,
     ): Boolean {
+        val remoteListenAddr = connTarget.directAddr()
         when (msg) {
             is ControlMessage.Hello -> Unit
             is ControlMessage.Ping -> {
@@ -1917,16 +2648,17 @@ class ArmadaManager(
                             deviceName = devName,
                             deviceType = devType,
                             certFingerprint = tlsPeerFp,
-                            knownAddresses = listOf(remoteListenAddr),
+                            knownAddresses = listOfNotNull(remoteListenAddr),
                             pairedAtMs = now,
                             lastSeenMs = now,
-                            tailscaleAddress = tsAddr ?: remoteListenAddr.takeIf { isTailscaleHost(it.host) },
+                            tailscaleAddress = tsAddr ?: remoteListenAddr?.takeIf { isTailscaleHost(it.host) },
                             capabilities = devCaps,
                             formFactor = devForm,
                         ),
                     )
                     emit(ArmadaEvent.Paired(peerId, devName, devType, tlsPeerFp))
                     emit(ArmadaEvent.PeerStateChanged(peerId, ConnectionState.CONNECTED_AUTHENTICATED))
+                    broadcastRelayPeers()
                     refreshSnapshot()
                     val bat = batteryProvider.current()
                     outbound.trySend(
@@ -1940,6 +2672,9 @@ class ArmadaManager(
             }
             is ControlMessage.Unpair -> {
                 pairedStore.remove(peerId)
+                val remainingRelays = relayRegistry.cancelForDevice(peerId)
+                activeRelayCount.set(remainingRelays.toLong())
+                emit(ArmadaEvent.RelayStatusChanged(allowPeerRelay = allowPeerRelay, activeTunnels = remainingRelays))
                 val now = System.currentTimeMillis()
                 var removedFromPeers = false
                 peersMutex.withLock {
@@ -1947,6 +2682,8 @@ class ArmadaManager(
                     if (entry != null) {
                         entry.battery = null
                         entry.pendingPairing = null
+                        entry.relayEnabled = false
+                        entry.advertisedRelayTargets.clear()
                         entry.state = ConnectionState.DISCONNECTED
                         if (!entry.isDiscoveryFresh(now, config.discoveryStaleTimeoutMs, config.mdnsLostGraceMs)) {
                             entry.activeConn = null
@@ -1956,6 +2693,7 @@ class ArmadaManager(
                         }
                     }
                 }
+                broadcastRelayPeers()
                 emit(ArmadaEvent.Unpaired(peerId, msg.payload.reason))
                 if (removedFromPeers) {
                     emit(ArmadaEvent.PeerStateChanged(peerId, ConnectionState.DISCONNECTED))
@@ -2024,6 +2762,44 @@ class ArmadaManager(
                 }
                 emit(ArmadaEvent.CapabilitiesUpdated(peerId, normCaps, normForm))
                 refreshSnapshot()
+            }
+            is ControlMessage.RelayPeers -> {
+                val sanitizedTargets = msg.payload.deviceIds
+                    .filter { it.isNotEmpty() && it != identity.deviceId && it != peerId }
+                    .take(256)
+                    .toSet()
+                val toWake = mutableListOf<String>()
+                peersMutex.withLock {
+                    val entry = peers[peerId]
+                    if (entry != null) {
+                        entry.relayEnabled = msg.payload.relayEnabled
+                        entry.advertisedRelayTargets.clear()
+                        if (msg.payload.relayEnabled) {
+                            entry.advertisedRelayTargets.addAll(sanitizedTargets)
+                        }
+                    }
+                    if (msg.payload.relayEnabled) {
+                        for (targetId in sanitizedTargets) {
+                            val rec = pairedStore.get(targetId) ?: continue
+                            val accessCfg = rec.accessConfig()
+                            val allowsThisRelay = accessCfg.allowAutoRelay ||
+                                accessCfg.accessMethods.any {
+                                    it.enabled && it.kind == AccessMethodKind.RELAY && it.relayDeviceId == peerId
+                                }
+                            if (!allowsThisRelay) continue
+                            val targetEntry = peers[targetId] ?: continue
+                            if (targetEntry.state != ConnectionState.CONNECTED_AUTHENTICATED &&
+                                !targetEntry.keyMismatchBlocked
+                            ) {
+                                targetEntry.reconnectWake.trySend(Unit)
+                                toWake.add(targetId)
+                            }
+                        }
+                    }
+                }
+                emit(ArmadaEvent.PeerAccessUpdated(peerId))
+                refreshSnapshot()
+                toWake.forEach { spawnReconnectLoop(it) }
             }
             is ControlMessage.SmsNotification -> {
                 emit(ArmadaEvent.SmsNotificationReceived(peerId, msg.payload))
@@ -2111,7 +2887,7 @@ class ArmadaManager(
                 val exec = transfers.takeOutgoingForExecution(acc.transferId) ?: return true
                 val (cancelled, items, _) = exec
                 scope.launch(Dispatchers.IO) {
-                    executeOutgoingTransfer(acc.transferId, remoteListenAddr, token, items, cancelled, outbound)
+                    executeOutgoingTransfer(acc.transferId, peerId, connTarget, tlsPeerFp, token, items, cancelled, outbound)
                 }
             }
             is ControlMessage.FileProgress -> Unit
@@ -2141,7 +2917,9 @@ class ArmadaManager(
 
     private suspend fun executeOutgoingTransfer(
         transferId: String,
-        remoteAddr: HostPort,
+        peerId: String,
+        target: PeerConnTarget,
+        expectedPeerFp: String,
         authToken: String,
         items: List<Pair<com.gammagamma.armada.transfer.TransferItemInfo, FileInputSource>>,
         cancelled: AtomicBoolean,
@@ -2155,11 +2933,29 @@ class ArmadaManager(
             }
             var dataSock: SSLSocket? = null
             try {
-                dataSock = tlsCtx.connect(
-                    InetSocketAddress(remoteAddr.host, remoteAddr.port),
-                    timeoutMs = 5000,
-                    sendBufferSize = 262_144,
-                )
+                dataSock = when (target) {
+                    is PeerConnTarget.Direct -> {
+                        val s = tlsCtx.connect(
+                            InetSocketAddress(target.addr.host, target.addr.port),
+                            timeoutMs = 5000,
+                            sendBufferSize = 262_144,
+                        )
+                        val fp = ArmadaTlsContext.peerFingerprint(s)
+                        if (!fp.equals(expectedPeerFp, ignoreCase = true)) {
+                            runCatching { s.close() }
+                            throw SecurityException("data stream leaf cert mismatch for $peerId")
+                        }
+                        s
+                    }
+                    is PeerConnTarget.Relayed -> {
+                        val (s, innerFp) = openRelayedTlsSocket(target.relayDeviceId, peerId)
+                        if (!innerFp.equals(expectedPeerFp, ignoreCase = true)) {
+                            runCatching { s.close() }
+                            throw SecurityException("relayed data stream leaf cert mismatch for $peerId")
+                        }
+                        s
+                    }
+                }
                 transfers.attachOutgoingSocket(transferId, dataSock)
                 DataStreamIo.streamSendFile(
                     socket = dataSock,
@@ -2275,34 +3071,40 @@ class ArmadaManager(
             try {
                 var attempt = 0
                 while (isActive && !stopped.get() && pairedStore.isPaired(deviceId)) {
-                    val rec = pairedStore.get(deviceId)
-                    val (alreadyConn, blocked, wakeChan, candidates) = peersMutex.withLock {
+                    val (alreadyConn, blocked, wakeChan) = peersMutex.withLock {
                         val p = peers[deviceId] ?: return@withLock null
-                        val cands = sortCandidateAddresses(
-                            discovered = p.discoveredAddrs,
-                            known = rec?.knownAddresses ?: emptyList(),
-                            tailscaleAddr = p.tailscaleAddress ?: rec?.tailscaleAddress,
-                            allowTailscale = enableTailscale,
-                        )
-                        Tuple4(
+                        Triple(
                             p.state == ConnectionState.CONNECTED_AUTHENTICATED,
                             p.keyMismatchBlocked,
                             p.reconnectWake,
-                            cands,
                         )
                     } ?: break
 
                     if (alreadyConn || blocked) break
 
+                    val routes = resolvePlannedRoutes(deviceId)
+                    val suffix = currentTailscaleSnapshot.magicDnsSuffix
                     var connected = false
-                    for (addr in candidates) {
+                    for (route in routes) {
                         if (stopped.get() || !pairedStore.isPaired(deviceId)) break
                         try {
-                            connectOutboundAndHello(addr)
+                            when (route) {
+                                is PlannedRoute.Direct -> {
+                                    val addr = route.resolved ?: resolveConnectTarget(
+                                        route.addrStr,
+                                        ProtocolConstants.DEFAULT_TCP_PORT,
+                                        suffix,
+                                    )
+                                    connectOutboundDirect(addr, false, route.methodId)
+                                }
+                                is PlannedRoute.Relay -> {
+                                    connectOutboundViaRelay(route.relayDeviceId, deviceId, false, route.methodId)
+                                }
+                            }
                             connected = true
                             break
                         } catch (_: Throwable) {
-                            // Try next address
+                            // Try next route
                         }
                     }
                     if (connected) break
@@ -2337,7 +3139,7 @@ private data class Tuple6<A, B, C, D, E, F>(
 )
 private class PendingAcceptSnapshot(
     val outbound: Channel<ControlMessage>,
-    val listenAddr: HostPort,
+    val listenAddr: HostPort?,
     val remoteFp: String,
     val devName: String,
     val devType: DeviceType,

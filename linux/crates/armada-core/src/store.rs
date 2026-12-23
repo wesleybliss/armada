@@ -6,12 +6,17 @@ use std::sync::RwLock;
 
 use serde::{Deserialize, Serialize};
 
+use crate::access::{AccessMethod, PeerAccessConfig};
 use crate::error::Result;
 use crate::identity::atomic_write;
 use crate::protocol::{normalize_capabilities, now_ms, DeviceType, FormFactor};
 use crate::tailscale::is_tailscale_ip;
 
 pub const MAX_KNOWN_ADDRESSES: usize = 5;
+
+const fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairedDeviceRecord {
@@ -32,9 +37,37 @@ pub struct PairedDeviceRecord {
     pub capabilities: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub form_factor: Option<FormFactor>,
+    #[serde(default)]
+    pub access_methods: Vec<AccessMethod>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_access_method_id: Option<String>,
+    #[serde(default = "default_true")]
+    pub allow_auto_lan: bool,
+    #[serde(default = "default_true")]
+    pub allow_auto_tailscale: bool,
+    #[serde(default = "default_true")]
+    pub allow_auto_relay: bool,
 }
 
 impl PairedDeviceRecord {
+    pub fn access_config(&self) -> PeerAccessConfig {
+        PeerAccessConfig {
+            access_methods: self.access_methods.clone(),
+            preferred_access_method_id: self.preferred_access_method_id.clone(),
+            allow_auto_lan: self.allow_auto_lan,
+            allow_auto_tailscale: self.allow_auto_tailscale,
+            allow_auto_relay: self.allow_auto_relay,
+        }
+    }
+
+    pub fn set_access_config(&mut self, cfg: PeerAccessConfig) {
+        self.access_methods = cfg.access_methods;
+        self.preferred_access_method_id = cfg.preferred_access_method_id;
+        self.allow_auto_lan = cfg.allow_auto_lan;
+        self.allow_auto_tailscale = cfg.allow_auto_tailscale;
+        self.allow_auto_relay = cfg.allow_auto_relay;
+    }
+
     pub fn record_address(&mut self, addr: SocketAddr) {
         if is_tailscale_ip(addr.ip()) {
             self.tailscale_address = Some(addr);
@@ -82,6 +115,7 @@ impl PairedDeviceRecord {
 
 pub trait PairedDeviceStore: Send + Sync {
     fn get(&self, device_id: &str) -> Option<PairedDeviceRecord>;
+    fn get_by_fingerprint(&self, fingerprint: &str) -> Option<PairedDeviceRecord>;
     fn list(&self) -> Vec<PairedDeviceRecord>;
     fn is_paired(&self, device_id: &str) -> bool {
         self.get(device_id).is_some()
@@ -96,6 +130,11 @@ pub trait PairedDeviceStore: Send + Sync {
         capabilities: Option<Vec<String>>,
         form_factor: Option<FormFactor>,
     ) -> Result<()>;
+    fn update_access_config(
+        &self,
+        device_id: &str,
+        config: PeerAccessConfig,
+    ) -> Result<PairedDeviceRecord>;
     fn remove(&self, device_id: &str) -> Result<Option<PairedDeviceRecord>>;
 }
 
@@ -142,6 +181,15 @@ impl PairedDeviceStore for FilePairedDeviceStore {
             .read()
             .expect("store lock poisoned")
             .get(device_id)
+            .cloned()
+    }
+
+    fn get_by_fingerprint(&self, fingerprint: &str) -> Option<PairedDeviceRecord> {
+        self.records
+            .read()
+            .expect("store lock poisoned")
+            .values()
+            .find(|r| r.cert_fingerprint.eq_ignore_ascii_case(fingerprint))
             .cloned()
     }
 
@@ -195,6 +243,21 @@ impl PairedDeviceStore for FilePairedDeviceStore {
             }
         }
         Ok(())
+    }
+
+    fn update_access_config(
+        &self,
+        device_id: &str,
+        config: PeerAccessConfig,
+    ) -> Result<PairedDeviceRecord> {
+        let mut map = self.records.write().expect("store lock poisoned");
+        let rec = map.get_mut(device_id).ok_or_else(|| {
+            crate::error::ArmadaError::NotPaired(device_id.to_string())
+        })?;
+        rec.set_access_config(config);
+        let cloned = rec.clone();
+        self.persist_locked(&map)?;
+        Ok(cloned)
     }
 
     fn remove(&self, device_id: &str) -> Result<Option<PairedDeviceRecord>> {
