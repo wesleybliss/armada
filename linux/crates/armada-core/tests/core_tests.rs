@@ -94,6 +94,10 @@ async fn protocol_framing_and_sas_determinism() {
         tailscale_ip: None,
         capabilities: Some(vec!["files".into(), "messages".into()]),
         form_factor: Some(armada_core::FormFactor::Laptop),
+        relay_supported: Some(true),
+        relay_enabled: Some(true),
+        relayed_via: None,
+        prefer_this_route: None,
     });
     let mut buf = Vec::new();
     write_control_message(&mut buf, &msg).await.unwrap();
@@ -221,6 +225,10 @@ async fn unpaired_auth_gate_rejects_privileged_messages() {
         tailscale_ip: None,
         capabilities: None,
         form_factor: None,
+        relay_supported: None,
+        relay_enabled: None,
+        relayed_via: None,
+        prefer_this_route: None,
     });
     write_control_message(&mut stream, &hello_b).await.unwrap();
     let first = read_control_message(&mut stream).await.unwrap();
@@ -701,6 +709,10 @@ async fn incoming_transfer_abrupt_eof_and_stall_timeout_fail_cleanly() {
             tailscale_ip: None,
             capabilities: None,
             form_factor: None,
+            relay_supported: None,
+            relay_enabled: None,
+            relayed_via: None,
+            prefer_this_route: None,
         }),
     )
     .await
@@ -923,6 +935,10 @@ async fn outgoing_transfer_stalled_ack_times_out_and_fails() {
                         tailscale_ip: None,
                         capabilities: None,
                         form_factor: None,
+                        relay_supported: None,
+                        relay_enabled: None,
+                        relayed_via: None,
+                        prefer_this_route: None,
                     }),
                 )
                 .await
@@ -1186,6 +1202,10 @@ async fn invalid_incoming_text_message_is_dropped_without_closing_connection() {
             tailscale_ip: None,
             capabilities: None,
             form_factor: None,
+            relay_supported: None,
+            relay_enabled: None,
+            relayed_via: None,
+            prefer_this_route: None,
         }),
     )
     .await
@@ -1494,6 +1514,10 @@ async fn sms_protocol_round_trip_and_auth_gate() {
             tailscale_ip: None,
             capabilities: None,
             form_factor: None,
+            relay_supported: None,
+            relay_enabled: None,
+            relayed_via: None,
+            prefer_this_route: None,
         }),
     )
     .await
@@ -1851,6 +1875,10 @@ async fn share_url_roundtrip_and_invalid_wire_drop() {
             tailscale_ip: None,
             capabilities: None,
             form_factor: None,
+            relay_supported: None,
+            relay_enabled: None,
+            relayed_via: None,
+            prefer_this_route: None,
         }),
     )
     .await
@@ -2306,6 +2334,10 @@ async fn legacy_peer_without_capabilities_uses_fallback_and_receives_no_cap_upda
             tailscale_ip: None,
             capabilities: None,
             form_factor: None,
+            relay_supported: None,
+            relay_enabled: None,
+            relayed_via: None,
+            prefer_this_route: None,
         }),
     )
     .await
@@ -2355,8 +2387,10 @@ async fn legacy_peer_without_capabilities_uses_fallback_and_receives_no_cap_upda
     assert_eq!(legacy_peer.capabilities, None);
     assert!(legacy_peer.supports_sms());
 
-    // Changing local capabilities must NOT emit CapabilitiesUpdated to a legacy peer
+    // Changing local capabilities or relay settings must NOT emit CapabilitiesUpdated or RelayPeers to a legacy peer
     node_a.set_capabilities(vec!["files".into()]).await;
+    node_a.set_allow_peer_relay(false).await;
+    node_a.set_allow_peer_relay(true).await;
     write_control_message(
         &mut ctrl,
         &ControlMessage::Ping(PingPayload {
@@ -2373,6 +2407,9 @@ async fn legacy_peer_without_capabilities_uses_fallback_and_receives_no_cap_upda
                 ControlMessage::CapabilitiesUpdated(_) => {
                     panic!("unexpected CapabilitiesUpdated sent to legacy peer");
                 }
+                ControlMessage::RelayPeers(_) => {
+                    panic!("unexpected RelayPeers sent to legacy peer");
+                }
                 ControlMessage::Pong(p) if p.seq == 99 => {
                     got_pong = true;
                 }
@@ -2385,4 +2422,442 @@ async fn legacy_peer_without_capabilities_uses_fallback_and_receives_no_cap_upda
     assert!(got_pong);
 
     node_a.shutdown().await;
+}
+
+async fn pair_nodes_directly(
+    a: &ArmadaNode,
+    rx_a: &mut tokio::sync::broadcast::Receiver<ArmadaEvent>,
+    b: &ArmadaNode,
+    rx_b: &mut tokio::sync::broadcast::Receiver<ArmadaEvent>,
+) {
+    let info_a = a.local_info().await;
+    let info_b = b.local_info().await;
+    let b_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), info_b.tcp_port);
+    a.request_pair_by_address(b_addr).await.unwrap();
+    wait_for_event(rx_b, Duration::from_secs(5), |e| {
+        matches!(e, ArmadaEvent::PairingRequested { device_id, .. } if device_id == &info_a.device_id)
+    })
+    .await;
+    b.approve_pair(&info_a.device_id).await.unwrap();
+    wait_for_event(rx_a, Duration::from_secs(5), |e| {
+        matches!(e, ArmadaEvent::Paired { device_id, .. } if device_id == &info_b.device_id)
+    })
+    .await;
+    wait_for_event(rx_b, Duration::from_secs(5), |e| {
+        matches!(e, ArmadaEvent::Paired { device_id, .. } if device_id == &info_a.device_id)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn access_methods_crud_validation_and_persistence() {
+    let dir_a = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+    let node_a = ArmadaNode::start(test_config("node-a", dir_a.path()), None)
+        .await
+        .unwrap();
+    let mut rx_a = node_a.subscribe();
+    let node_b = ArmadaNode::start(test_config("node-b", dir_b.path()), None)
+        .await
+        .unwrap();
+    let mut rx_b = node_b.subscribe();
+    let info_b = node_b.local_info().await;
+
+    pair_nodes_directly(&node_a, &mut rx_a, &node_b, &mut rx_b).await;
+
+    let mut cfg = node_a
+        .get_peer_access_config(&info_b.device_id)
+        .await
+        .unwrap();
+    cfg.access_methods = vec![
+        armada_core::AccessMethod {
+            id: "home-lan".into(),
+            kind: armada_core::AccessMethodKind::Lan,
+            label: Some("Home LAN".into()),
+            address: Some(format!("127.0.0.1:{}", info_b.tcp_port)),
+            relay_device_id: None,
+            enabled: true,
+        },
+        armada_core::AccessMethod {
+            id: "ts-addr".into(),
+            kind: armada_core::AccessMethodKind::Tailscale,
+            label: Some("Tailscale".into()),
+            address: Some("100.80.34.26:51716".into()),
+            relay_device_id: None,
+            enabled: true,
+        },
+    ];
+    cfg.preferred_access_method_id = Some("home-lan".into());
+    let saved = node_a
+        .update_peer_access_config(&info_b.device_id, cfg)
+        .await
+        .unwrap();
+    assert_eq!(saved.access_methods.len(), 2);
+    assert_eq!(saved.preferred_access_method_id.as_deref(), Some("home-lan"));
+
+    // Invalid self-relay rejected
+    let mut bad = saved.clone();
+    bad.access_methods.push(armada_core::AccessMethod {
+        id: "bad-relay".into(),
+        kind: armada_core::AccessMethodKind::Relay,
+        label: None,
+        address: None,
+        relay_device_id: Some(node_a.local_info().await.device_id),
+        enabled: true,
+    });
+    assert!(node_a
+        .update_peer_access_config(&info_b.device_id, bad)
+        .await
+        .is_err());
+
+    node_a.shutdown().await;
+    node_b.shutdown().await;
+
+    // Restart node_a and verify access config persisted
+    let node_a2 = ArmadaNode::start(test_config("node-a", dir_a.path()), None)
+        .await
+        .unwrap();
+    let reloaded = node_a2
+        .get_peer_access_config(&info_b.device_id)
+        .await
+        .unwrap();
+    assert_eq!(reloaded.access_methods.len(), 2);
+    assert_eq!(reloaded.preferred_access_method_id.as_deref(), Some("home-lan"));
+    node_a2.shutdown().await;
+}
+
+#[tokio::test]
+async fn peer_relay_e2e_discovery_messages_transfers_and_no_address_poisoning() {
+    let dir_a = TempDir::new().unwrap();
+    let dir_r = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+
+    let node_a = ArmadaNode::start(test_config("phone-a", dir_a.path()), None)
+        .await
+        .unwrap();
+    let mut rx_a = node_a.subscribe();
+    let node_r = ArmadaNode::start(test_config("laptop-r", dir_r.path()), None)
+        .await
+        .unwrap();
+    let mut rx_r = node_r.subscribe();
+    let node_b = ArmadaNode::start(test_config("geekom-b", dir_b.path()), None)
+        .await
+        .unwrap();
+    let mut rx_b = node_b.subscribe();
+
+    let info_a = node_a.local_info().await;
+    let info_r = node_r.local_info().await;
+    let info_b = node_b.local_info().await;
+
+    // Pair A <-> R and R <-> B and A <-> B (then wipe A <-> B known addresses to simulate traveling!)
+    pair_nodes_directly(&node_a, &mut rx_a, &node_r, &mut rx_r).await;
+    pair_nodes_directly(&node_r, &mut rx_r, &node_b, &mut rx_b).await;
+    pair_nodes_directly(&node_a, &mut rx_a, &node_b, &mut rx_b).await;
+
+    node_a.shutdown().await;
+    node_b.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Strip direct known_addresses between A and B in their paired stores so only relay R can connect them!
+    let strip_known = |data_dir: &std::path::Path, target_id: &str| {
+        let p = data_dir.join("data").join("paired_devices.json");
+        let mut val: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        for dev in val["devices"].as_array_mut().unwrap() {
+            if dev["device_id"].as_str() == Some(target_id) {
+                dev["known_addresses"] = serde_json::json!([]);
+                dev["tailscale_address"] = serde_json::Value::Null;
+            }
+        }
+        std::fs::write(&p, serde_json::to_vec_pretty(&val).unwrap()).unwrap();
+    };
+    strip_known(dir_a.path(), &info_b.device_id);
+    strip_known(dir_b.path(), &info_a.device_id);
+
+    // Restart A and B; both reconnect to R, R advertises relay_peers, A auto-connects to B via R!
+    let node_b = ArmadaNode::start(test_config("geekom-b", dir_b.path()), None)
+        .await
+        .unwrap();
+    let mut rx_b = node_b.subscribe();
+    let node_a = ArmadaNode::start(test_config("phone-a", dir_a.path()), None)
+        .await
+        .unwrap();
+    let mut rx_a = node_a.subscribe();
+
+    // Wait for A to connect authenticated to B via Relay R
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let peers = node_a.list_peers().await;
+            if peers.iter().any(|p| {
+                p.device_id == info_b.device_id
+                    && p.state == ConnectionState::ConnectedAuthenticated
+                    && p.active_transport == Some(ConnectionTransport::Relay)
+                    && p.active_relay_device_id.as_deref() == Some(info_r.device_id.as_str())
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("A did not connect to B via relay R");
+
+    // Verify B also sees A as Relayed and did NOT poison known_addresses with R's address
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let peers = node_b.list_peers().await;
+            if peers.iter().any(|p| {
+                p.device_id == info_a.device_id
+                    && p.state == ConnectionState::ConnectedAuthenticated
+                    && p.active_transport == Some(ConnectionTransport::Relay)
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("B did not observe relayed connection from A");
+
+    let peer_a_on_b = node_b
+        .list_peers()
+        .await
+        .into_iter()
+        .find(|p| p.device_id == info_a.device_id)
+        .unwrap();
+    assert!(
+        peer_a_on_b.known_addresses.is_empty(),
+        "relay must not poison target known_addresses: {:?}",
+        peer_a_on_b.known_addresses
+    );
+    assert_eq!(peer_a_on_b.active_address, None);
+    assert_eq!(
+        peer_a_on_b.active_relay_device_id.as_deref(),
+        Some(info_r.device_id.as_str())
+    );
+
+    // Bidirectional text messages through relay
+    node_a.send_message(&info_b.device_id, "hello over relay").await.unwrap();
+    wait_for_event(&mut rx_b, Duration::from_secs(5), |e| {
+        matches!(e, ArmadaEvent::MessageReceived { message } if message.text == "hello over relay")
+    })
+    .await;
+    node_b.send_message(&info_a.device_id, "reply over relay").await.unwrap();
+    wait_for_event(&mut rx_a, Duration::from_secs(5), |e| {
+        matches!(e, ArmadaEvent::MessageReceived { message } if message.text == "reply over relay")
+    })
+    .await;
+
+    // Bidirectional file transfers (A -> B AND reverse B -> A!) with SHA-256 verification
+    let payload: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
+    let expected_sha = Sha256::digest(&payload);
+    let src_a = dir_a.path().join("from_a.bin");
+    std::fs::write(&src_a, &payload).unwrap();
+    node_a.send_files(&info_b.device_id, vec![src_a]).await.unwrap();
+    let done_b = wait_for_event(&mut rx_b, Duration::from_secs(10), |e| {
+        matches!(e, ArmadaEvent::TransferCompleted { transfer } if transfer.direction == armada_core::TransferDirection::Incoming)
+    })
+    .await;
+    if let ArmadaEvent::TransferCompleted { transfer } = done_b {
+        let saved = transfer.items[0].local_path.as_ref().unwrap();
+        assert_eq!(Sha256::digest(std::fs::read(saved).unwrap()), expected_sha);
+    }
+
+    let src_b = dir_b.path().join("from_b.bin");
+    std::fs::write(&src_b, &payload).unwrap();
+    node_b.send_files(&info_a.device_id, vec![src_b]).await.unwrap();
+    let done_a = wait_for_event(&mut rx_a, Duration::from_secs(10), |e| {
+        matches!(e, ArmadaEvent::TransferCompleted { transfer } if transfer.direction == armada_core::TransferDirection::Incoming)
+    })
+    .await;
+    if let ArmadaEvent::TransferCompleted { transfer } = done_a {
+        let saved = transfer.items[0].local_path.as_ref().unwrap();
+        assert_eq!(Sha256::digest(std::fs::read(saved).unwrap()), expected_sha);
+    }
+
+    // Disabling allow_peer_relay on R immediately tears down relay tunnel & rejects new relay attempts
+    node_r.set_allow_peer_relay(false).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let p = node_a
+                .list_peers()
+                .await
+                .into_iter()
+                .find(|p| p.device_id == info_b.device_id)
+                .unwrap();
+            if p.state != ConnectionState::ConnectedAuthenticated {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("relay tunnel was not torn down after disabling allow_peer_relay");
+
+    let retry = node_a
+        .connect_peer_via_route(
+            &info_b.device_id,
+            Some(&format!("relay:{}", info_r.device_id)),
+        )
+        .await;
+    assert!(retry.is_err(), "relay should reject when disabled");
+
+    // Re-enable relay, reconnect, then test unpairing A on R terminates relay
+    node_r.set_allow_peer_relay(true).await;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let p = node_a
+                .list_peers()
+                .await
+                .into_iter()
+                .find(|p| p.device_id == info_b.device_id)
+                .unwrap();
+            if p.state == ConnectionState::ConnectedAuthenticated {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("relay did not reconnect after re-enabling allow_peer_relay");
+
+    node_r.unpair_device(&info_a.device_id).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let p = node_a
+                .list_peers()
+                .await
+                .into_iter()
+                .find(|p| p.device_id == info_b.device_id)
+                .unwrap();
+            if p.state != ConnectionState::ConnectedAuthenticated {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("relay tunnel was not torn down after unpairing caller on relay");
+
+    node_a.shutdown().await;
+    node_r.shutdown().await;
+    node_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn relay_auto_upgrades_to_lan_and_pinned_route_suppresses_upgrade() {
+    let dir_a = TempDir::new().unwrap();
+    let dir_r = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+
+    let mut cfg_a = test_config("phone-a", dir_a.path());
+    cfg_a.lan_upgrade_cooldown = Duration::from_millis(50);
+    let node_a = ArmadaNode::start(cfg_a, None).await.unwrap();
+    let mut rx_a = node_a.subscribe();
+    let node_r = ArmadaNode::start(test_config("laptop-r", dir_r.path()), None)
+        .await
+        .unwrap();
+    let mut rx_r = node_r.subscribe();
+    let node_b = ArmadaNode::start(test_config("geekom-b", dir_b.path()), None)
+        .await
+        .unwrap();
+    let mut rx_b = node_b.subscribe();
+
+    let info_r = node_r.local_info().await;
+    let info_b = node_b.local_info().await;
+
+    pair_nodes_directly(&node_a, &mut rx_a, &node_r, &mut rx_r).await;
+    pair_nodes_directly(&node_r, &mut rx_r, &node_b, &mut rx_b).await;
+    pair_nodes_directly(&node_a, &mut rx_a, &node_b, &mut rx_b).await;
+
+    // Explicit switch to relay with pinned preference
+    let relay_route = format!("relay:{}", info_r.device_id);
+    let mut access_cfg = node_a
+        .get_peer_access_config(&info_b.device_id)
+        .await
+        .unwrap();
+    access_cfg.preferred_access_method_id = Some(relay_route.clone());
+    node_a
+        .update_peer_access_config(&info_b.device_id, access_cfg.clone())
+        .await
+        .unwrap();
+
+    // Wait until R advertises B to A
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let p = node_a
+                .list_peers()
+                .await
+                .into_iter()
+                .find(|p| p.device_id == info_b.device_id)
+                .unwrap();
+            if p.available_relay_peers.contains(&info_r.device_id) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    node_a
+        .connect_peer_via_route(&info_b.device_id, Some(&relay_route))
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let p = node_a
+                .list_peers()
+                .await
+                .into_iter()
+                .find(|p| p.device_id == info_b.device_id)
+                .unwrap();
+            if p.active_transport == Some(ConnectionTransport::Relay) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("explicit switch to relay failed");
+
+    // While pinned to relay, on_network_changed must NOT bounce back to LAN
+    node_a.on_network_changed().await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let still_relay = node_a
+        .list_peers()
+        .await
+        .into_iter()
+        .find(|p| p.device_id == info_b.device_id)
+        .unwrap();
+    assert_eq!(still_relay.active_transport, Some(ConnectionTransport::Relay));
+
+    // Switch preference back to Auto (None) -> on_network_changed upgrades Relay -> LAN
+    access_cfg.preferred_access_method_id = None;
+    node_a
+        .update_peer_access_config(&info_b.device_id, access_cfg)
+        .await
+        .unwrap();
+    node_a.on_network_changed().await;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let p = node_a
+                .list_peers()
+                .await
+                .into_iter()
+                .find(|p| p.device_id == info_b.device_id)
+                .unwrap();
+            if p.active_transport == Some(ConnectionTransport::Lan) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("expected auto-upgrade from Relay to LAN after clearing pinned preference");
+
+    node_a.shutdown().await;
+    node_r.shutdown().await;
+    node_b.shutdown().await;
 }

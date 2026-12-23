@@ -15,6 +15,8 @@ pub const DEFAULT_UDP_PORT: u16 = 51717;
 pub const MDNS_SERVICE_TYPE: &str = "_armada._tcp";
 pub const STREAM_CONTROL: u8 = 0x01;
 pub const STREAM_DATA: u8 = 0x02;
+pub const STREAM_RELAY: u8 = 0x03;
+pub const MAX_CONCURRENT_RELAYS: usize = 32;
 pub const MAX_FRAME_LEN: usize = 1_048_576;
 pub const DATA_CHUNK_SIZE: usize = 65_536;
 pub const UDP_MAGIC: &str = "ARMADA_DISC";
@@ -216,6 +218,42 @@ pub struct HelloPayload {
         deserialize_with = "deserialize_opt_form_factor"
     )]
     pub form_factor: Option<FormFactor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_supported: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relayed_via: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefer_this_route: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayPeersPayload {
+    pub relay_enabled: bool,
+    #[serde(default)]
+    pub device_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayStreamRequest {
+    pub version: u32,
+    pub target_device_id: String,
+    #[serde(default = "default_hop_limit")]
+    pub hop_limit: u8,
+    #[serde(default)]
+    pub visited: Vec<String>,
+}
+
+fn default_hop_limit() -> u8 {
+    1
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayStreamResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -495,6 +533,7 @@ pub enum ControlMessage {
     TextMessage(TextMessagePayload),
     ShareUrl(ShareUrlPayload),
     CapabilitiesUpdated(CapabilitiesUpdatedPayload),
+    RelayPeers(RelayPeersPayload),
     SmsNotification(SmsNotificationPayload),
     SmsNotificationDismissed(SmsNotificationDismissedPayload),
     SmsReply(SmsReplyPayload),
@@ -524,6 +563,7 @@ impl ControlMessage {
             Self::TextMessage(_) => "text_message",
             Self::ShareUrl(_) => "share_url",
             Self::CapabilitiesUpdated(_) => "capabilities_updated",
+            Self::RelayPeers(_) => "relay_peers",
             Self::SmsNotification(_) => "sms_notification",
             Self::SmsNotificationDismissed(_) => "sms_notification_dismissed",
             Self::SmsReply(_) => "sms_reply",
@@ -565,6 +605,7 @@ impl ControlMessage {
             Self::TextMessage(p) => serde_json::to_value(p)?,
             Self::ShareUrl(p) => serde_json::to_value(p)?,
             Self::CapabilitiesUpdated(p) => serde_json::to_value(p)?,
+            Self::RelayPeers(p) => serde_json::to_value(p)?,
             Self::SmsNotification(p) => serde_json::to_value(p)?,
             Self::SmsNotificationDismissed(p) => serde_json::to_value(p)?,
             Self::SmsReply(p) => serde_json::to_value(p)?,
@@ -608,6 +649,7 @@ impl ControlMessage {
             "text_message" => Ok(Self::TextMessage(serde_json::from_value(p)?)),
             "share_url" => Ok(Self::ShareUrl(serde_json::from_value(p)?)),
             "capabilities_updated" => Ok(Self::CapabilitiesUpdated(serde_json::from_value(p)?)),
+            "relay_peers" => Ok(Self::RelayPeers(serde_json::from_value(p)?)),
             "sms_notification" => Ok(Self::SmsNotification(serde_json::from_value(p)?)),
             "sms_notification_dismissed" => {
                 Ok(Self::SmsNotificationDismissed(serde_json::from_value(p)?))

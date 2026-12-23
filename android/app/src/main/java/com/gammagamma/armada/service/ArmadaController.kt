@@ -9,6 +9,7 @@ import com.gammagamma.armada.manager.PeerSnapshot
 import com.gammagamma.armada.manager.PendingPairInfo
 import com.gammagamma.armada.protocol.BatteryState
 import com.gammagamma.armada.store.MessageStorageMode
+import com.gammagamma.armada.store.PeerAccessConfig
 import com.gammagamma.armada.transfer.TransferSnapshot
 import kotlinx.coroutines.flow.StateFlow
 
@@ -45,6 +46,9 @@ interface ArmadaController {
     fun setNotifyTransfers(enabled: Boolean)
     fun setMirrorSmsNotifications(enabled: Boolean)
     fun setEnableTailscale(enabled: Boolean)
+    fun setAllowPeerRelay(enabled: Boolean)
+    fun updatePeerAccessConfig(deviceId: String, config: PeerAccessConfig)
+    fun connectPeerViaRoute(deviceId: String, routeId: String? = null)
     fun setDownloadLocation(location: DownloadLocation)
     fun setCustomDownloadTree(treeUri: Uri)
     fun reportError(message: String)

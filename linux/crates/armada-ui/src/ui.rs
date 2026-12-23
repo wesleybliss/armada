@@ -15,9 +15,10 @@ use tokio::sync::mpsc;
 
 use crate::dbus_client::{DaemonCommand, UiEvent};
 use crate::models::{
-    format_bytes, ConnectionState, ConnectionTransport, DaemonSettings, LocalInfo,
-    MessageDirection, MessageRecord, MessageStorageMode, PeerSnapshot, PendingPairInfo,
-    TransferDirection, TransferSnapshot, TransferStatus, MAX_TEXT_MESSAGE_BYTES,
+    format_bytes, AccessMethod, AccessMethodKind, ConnectionState, ConnectionTransport,
+    DaemonSettings, LocalInfo, MessageDirection, MessageRecord, MessageStorageMode, PeerSnapshot,
+    PendingPairInfo, TransferDirection, TransferSnapshot, TransferStatus, AUTO_LAN_ROUTE_ID,
+    AUTO_TAILSCALE_ROUTE_ID, MAX_TEXT_MESSAGE_BYTES, RELAY_ROUTE_PREFIX,
 };
 use crate::sms_ui::{self, SmsUiStore};
 use crate::updater_worker::UpdateCommand;
@@ -49,8 +50,23 @@ struct OpenSettingsDialog {
     stored_row: adw::ActionRow,
     update_row: adw::ActionRow,
     tailscale_row: adw::SwitchRow,
+    relay_row: adw::SwitchRow,
+    syncing: Rc<RefCell<bool>>,
     check_updates_btn: gtk::Button,
     install_update_btn: gtk::Button,
+}
+
+#[derive(Clone)]
+struct OpenDeviceAccessDialog {
+    device_id: String,
+    dialog: adw::PreferencesDialog,
+    page: adw::PreferencesPage,
+    summary_group: adw::PreferencesGroup,
+    auto_group: adw::PreferencesGroup,
+    saved_group: adw::PreferencesGroup,
+    summary_rows: Rc<RefCell<Vec<gtk::Widget>>>,
+    auto_rows: Rc<RefCell<Vec<gtk::Widget>>>,
+    saved_rows: Rc<RefCell<Vec<gtk::Widget>>>,
 }
 
 pub struct AppState {
@@ -67,6 +83,7 @@ pub struct AppState {
     update_confirm_open: bool,
     open_messages: Option<OpenMessagesDialog>,
     open_settings: Option<OpenSettingsDialog>,
+    open_device_access: Option<OpenDeviceAccessDialog>,
     pending_action: Option<PendingUiAction>,
     pub sms: SmsUiStore,
 
@@ -93,6 +110,7 @@ impl AppState {
             update_confirm_open: false,
             open_messages: None,
             open_settings: None,
+            open_device_access: None,
             pending_action: None,
             sms: SmsUiStore::default(),
             incoming_rows: Vec::new(),
@@ -431,6 +449,7 @@ pub fn open_main_window(h: &UiHandles, startup_id: Option<String>) {
             let mut st = h_c.state.borrow_mut();
             st.open_messages = None;
             st.open_settings = None;
+            st.open_device_access = None;
             st.incoming_rows.clear();
             st.paired_rows.clear();
             st.recent_message_rows.clear();
@@ -505,7 +524,7 @@ fn handle_ui_event(h: &UiHandles, event: UiEvent) {
         }
         UiEvent::DaemonOffline { reason } => {
             tracing::debug!("Daemon offline: {reason}");
-            let (open_dialog, open_settings) = {
+            let (open_dialog, open_settings, open_access) = {
                 let mut st = h.state.borrow_mut();
                 st.online = false;
                 st.local_info = None;
@@ -514,12 +533,19 @@ fn handle_ui_event(h: &UiHandles, event: UiEvent) {
                 st.transfers.clear();
                 st.messages.clear();
                 st.incoming_pairs.clear();
-                (st.open_messages.take(), st.open_settings.take())
+                (
+                    st.open_messages.take(),
+                    st.open_settings.take(),
+                    st.open_device_access.take(),
+                )
             };
             if let Some(open) = open_dialog {
                 open.dialog.force_close();
             }
             if let Some(open) = open_settings {
+                open.dialog.force_close();
+            }
+            if let Some(open) = open_access {
                 open.dialog.force_close();
             }
             sync_main_window_chrome(h);
@@ -545,6 +571,7 @@ fn handle_ui_event(h: &UiHandles, event: UiEvent) {
             render_nearby_devices(h);
             render_transfers(h);
             sync_open_messages_dialog(h);
+            sync_open_device_access_dialog(h);
             sms_ui::sync_sms_ui(h, None);
         }
         UiEvent::TransfersUpdated(transfers) => {
@@ -1003,10 +1030,19 @@ fn render_paired_devices(h: &UiHandles) {
 
     for peer in paired {
         let mut subtitle = peer.state.label().to_string();
-        if peer.state == ConnectionState::ConnectedAuthenticated
-            && peer.active_transport == Some(ConnectionTransport::Tailscale)
-        {
-            subtitle.push_str(" • Tailscale");
+        if peer.state == ConnectionState::ConnectedAuthenticated {
+            match peer.active_transport {
+                Some(ConnectionTransport::Tailscale) => subtitle.push_str(" • Tailscale"),
+                Some(ConnectionTransport::Relay) => {
+                    let via_name = peer
+                        .active_relay_device_id
+                        .as_deref()
+                        .map(|rid| h.state.borrow().peer_name(rid))
+                        .unwrap_or_else(|| "paired device".to_string());
+                    subtitle.push_str(&format!(" • Via {via_name}"));
+                }
+                _ => {}
+            }
         }
         if let Some(bat) = &peer.battery {
             if let Some(bat_str) = bat.summary() {
@@ -1072,6 +1108,20 @@ fn render_paired_devices(h: &UiHandles) {
             });
         }
 
+        let access_btn = gtk::Button::builder()
+            .icon_name("network-wired-symbolic")
+            .valign(gtk::Align::Center)
+            .tooltip_text("Access methods")
+            .build();
+        access_btn.add_css_class("flat");
+        {
+            let h_clone = h.clone();
+            let id = peer.device_id.clone();
+            access_btn.connect_clicked(move |_| {
+                open_device_access_dialog(&h_clone, &id);
+            });
+        }
+
         let unpair_btn = gtk::Button::builder()
             .icon_name("user-trash-symbolic")
             .valign(gtk::Align::Center)
@@ -1104,6 +1154,7 @@ fn render_paired_devices(h: &UiHandles) {
         }
         suffix_box.append(&messages_btn);
         suffix_box.append(&send_btn);
+        suffix_box.append(&access_btn);
         suffix_box.append(&unpair_btn);
         row.add_suffix(&suffix_box);
 
@@ -2018,6 +2069,22 @@ fn show_local_info_dialog(h: &UiHandles) {
     list_box.append(&info_row("Device UUID", &info.device_id));
     list_box.append(&info_row("Ports", &ports));
     list_box.append(&info_row("Tailscale", &ts_text));
+    let relay_enabled = h
+        .state
+        .borrow()
+        .settings
+        .as_ref()
+        .map_or(info.allow_peer_relay, |s| s.allow_peer_relay);
+    let relay_text = if relay_enabled {
+        if info.active_relay_count > 0 {
+            format!("Enabled ({} active)", info.active_relay_count)
+        } else {
+            "Enabled".to_string()
+        }
+    } else {
+        "Disabled".to_string()
+    };
+    list_box.append(&info_row("Peer Relay", &relay_text));
     list_box.append(&info_row("Cert Fingerprint (SHA-256)", &info.cert_fingerprint));
     list_box.append(&info_row("Battery", &battery_text));
 
@@ -2148,6 +2215,7 @@ fn sync_open_settings_dialog(h: &UiHandles) {
             st.app_update.clone(),
         )
     };
+    *open.syncing.borrow_mut() = true;
     if let Some(s) = settings_opt {
         open.dl_row.set_subtitle(&glib::markup_escape_text(&s.download_dir));
         open.md_dir_row
@@ -2163,7 +2231,23 @@ fn sync_open_settings_dialog(h: &UiHandles) {
         if open.tailscale_row.is_active() != s.enable_tailscale {
             open.tailscale_row.set_active(s.enable_tailscale);
         }
+        let relay_sub = if s.allow_peer_relay {
+            let active = local_info_opt.as_ref().map_or(0, |i| i.active_relay_count);
+            if active > 0 {
+                format!("Forward encrypted traffic between paired devices ({active} active)")
+            } else {
+                "Forward end-to-end encrypted traffic between your paired devices".to_string()
+            }
+        } else {
+            "Disabled — other paired devices cannot relay through this machine".to_string()
+        };
+        open.relay_row
+            .set_subtitle(&glib::markup_escape_text(&relay_sub));
+        if open.relay_row.is_active() != s.allow_peer_relay {
+            open.relay_row.set_active(s.allow_peer_relay);
+        }
     }
+    *open.syncing.borrow_mut() = false;
     let subtitle = update_row_subtitle(install_kind, app_update.as_ref());
     open.update_row
         .set_subtitle(&glib::markup_escape_text(&subtitle));
@@ -2229,7 +2313,65 @@ fn show_settings_dialog(h: &UiHandles) {
         .build();
     tailscale_row.set_active(initial.enable_tailscale);
     networking_group.add(&tailscale_row);
+    let relay_row = adw::SwitchRow::builder()
+        .title("Allow Peer Relay")
+        .subtitle(if initial.allow_peer_relay {
+            "Forward end-to-end encrypted traffic between your paired devices"
+        } else {
+            "Disabled — other paired devices cannot relay through this machine"
+        })
+        .build();
+    relay_row.set_active(initial.allow_peer_relay);
+    networking_group.add(&relay_row);
     general_page.add(&networking_group);
+
+    let paired_for_access: Vec<PeerSnapshot> = h
+        .state
+        .borrow()
+        .devices
+        .iter()
+        .filter(|d| d.paired)
+        .cloned()
+        .collect();
+    if !paired_for_access.is_empty() {
+        let access_group = adw::PreferencesGroup::builder()
+            .title("Device Access")
+            .description("Configure LAN, Tailscale, custom, and relay routes per paired device")
+            .build();
+        for peer in paired_for_access {
+            let route_desc = match (&peer.state, peer.active_transport) {
+                (ConnectionState::ConnectedAuthenticated, Some(ConnectionTransport::Lan)) => {
+                    "Connected • Local network".to_string()
+                }
+                (ConnectionState::ConnectedAuthenticated, Some(ConnectionTransport::Tailscale)) => {
+                    "Connected • Tailscale".to_string()
+                }
+                (ConnectionState::ConnectedAuthenticated, Some(ConnectionTransport::Relay)) => {
+                    let via = peer
+                        .active_relay_device_id
+                        .as_deref()
+                        .map(|rid| h.state.borrow().peer_name(rid))
+                        .unwrap_or_else(|| "paired device".to_string());
+                    format!("Connected • Via {via}")
+                }
+                _ => peer.state.label().to_string(),
+            };
+            let row = adw::ActionRow::builder()
+                .title(glib::markup_escape_text(&peer.device_name))
+                .subtitle(glib::markup_escape_text(&route_desc))
+                .activatable(true)
+                .build();
+            row.add_prefix(&gtk::Image::from_icon_name(peer.icon_name()));
+            row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+            let h_c = h.clone();
+            let id = peer.device_id.clone();
+            row.connect_activated(move |_| {
+                open_device_access_dialog(&h_c, &id);
+            });
+            access_group.add(&row);
+        }
+        general_page.add(&access_group);
+    }
 
     let files_group = adw::PreferencesGroup::builder()
         .title("Files & Transfers")
@@ -2431,9 +2573,14 @@ fn show_settings_dialog(h: &UiHandles) {
         });
     }
 
+    let syncing = Rc::new(RefCell::new(false));
     {
         let h_clone = h.clone();
+        let syncing_c = syncing.clone();
         tailscale_row.connect_active_notify(move |row| {
+            if *syncing_c.borrow() {
+                return;
+            }
             let active = row.is_active();
             let maybe_next = {
                 let mut st = h_clone.state.borrow_mut();
@@ -2442,6 +2589,33 @@ fn show_settings_dialog(h: &UiHandles) {
                         None
                     } else {
                         s.enable_tailscale = active;
+                        Some(s.clone())
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(next) = maybe_next {
+                let _ = h_clone.cmd_tx.send(DaemonCommand::UpdateSettings(next));
+            }
+        });
+    }
+
+    {
+        let h_clone = h.clone();
+        let syncing_c = syncing.clone();
+        relay_row.connect_active_notify(move |row| {
+            if *syncing_c.borrow() {
+                return;
+            }
+            let active = row.is_active();
+            let maybe_next = {
+                let mut st = h_clone.state.borrow_mut();
+                if let Some(s) = st.settings.as_mut() {
+                    if s.allow_peer_relay == active {
+                        None
+                    } else {
+                        s.allow_peer_relay = active;
                         Some(s.clone())
                     }
                 } else {
@@ -2754,9 +2928,813 @@ fn show_settings_dialog(h: &UiHandles) {
         stored_row,
         update_row,
         tailscale_row,
+        relay_row,
+        syncing,
         check_updates_btn,
         install_update_btn,
     });
 
     dialog.present(Some(&mw.window));
+}
+
+fn open_device_access_dialog(h: &UiHandles, device_id: &str) {
+    let Some(mw) = h.main_win.borrow().clone() else {
+        return;
+    };
+    if let Some(existing) = h.state.borrow().open_device_access.clone() {
+        if existing.device_id == device_id {
+            existing.dialog.present(Some(&mw.window));
+            return;
+        }
+        existing.dialog.force_close();
+    }
+    let Some(peer) = h
+        .state
+        .borrow()
+        .devices
+        .iter()
+        .find(|d| d.device_id == device_id && d.paired)
+        .cloned()
+    else {
+        show_toast(h, "Device must be paired to configure access methods");
+        return;
+    };
+
+    let dialog = adw::PreferencesDialog::builder()
+        .title(format!("Access for {}", peer.device_name))
+        .search_enabled(false)
+        .build();
+
+    let page = adw::PreferencesPage::builder()
+        .title("Sharing & access")
+        .icon_name("network-wired-symbolic")
+        .build();
+
+    let summary_group = adw::PreferencesGroup::builder()
+        .title("Current Connection")
+        .build();
+    let auto_group = adw::PreferencesGroup::builder()
+        .title("Automatic Access")
+        .description("In Auto mode, Armada prefers Local network, then Tailscale, then Relay")
+        .build();
+    let saved_group = adw::PreferencesGroup::builder()
+        .title("Saved Access Methods")
+        .description("Add static LAN, Tailscale, custom hostname, or relay routes")
+        .build();
+    let add_btn = gtk::Button::builder()
+        .label("Add Method")
+        .valign(gtk::Align::Center)
+        .build();
+    add_btn.add_css_class("suggested-action");
+    {
+        let h_c = h.clone();
+        let id = device_id.to_string();
+        add_btn.connect_clicked(move |_| {
+            show_add_access_method_dialog(&h_c, &id);
+        });
+    }
+    saved_group.set_header_suffix(Some(&add_btn));
+
+    page.add(&summary_group);
+    page.add(&auto_group);
+    page.add(&saved_group);
+    dialog.add(&page);
+
+    let open = OpenDeviceAccessDialog {
+        device_id: device_id.to_string(),
+        dialog: dialog.clone(),
+        page,
+        summary_group,
+        auto_group,
+        saved_group,
+        summary_rows: Rc::new(RefCell::new(Vec::new())),
+        auto_rows: Rc::new(RefCell::new(Vec::new())),
+        saved_rows: Rc::new(RefCell::new(Vec::new())),
+    };
+
+    {
+        let h_clone = h.clone();
+        let dlg_ref = dialog.clone();
+        dialog.connect_closed(move |_| {
+            let mut st = h_clone.state.borrow_mut();
+            if st
+                .open_device_access
+                .as_ref()
+                .is_some_and(|o| o.dialog == dlg_ref)
+            {
+                st.open_device_access = None;
+            }
+        });
+    }
+
+    h.state.borrow_mut().open_device_access = Some(open);
+    sync_open_device_access_dialog(h);
+    dialog.present(Some(&mw.window));
+}
+
+fn route_badge_widget(text: &str, active: bool) -> gtk::Label {
+    let lbl = gtk::Label::builder()
+        .label(text)
+        .valign(gtk::Align::Center)
+        .margin_end(4)
+        .build();
+    lbl.add_css_class("caption");
+    if active {
+        lbl.add_css_class("accent");
+    } else {
+        lbl.add_css_class("dim-label");
+    }
+    lbl
+}
+
+fn set_default_route_button(
+    h: &UiHandles,
+    device_id: &str,
+    route_id: String,
+    is_default: bool,
+) -> gtk::Button {
+    let btn = gtk::Button::builder()
+        .label(if is_default { "Default" } else { "Set as default" })
+        .valign(gtk::Align::Center)
+        .sensitive(!is_default)
+        .build();
+    if is_default {
+        btn.add_css_class("success");
+    }
+    if !is_default {
+        let h_c = h.clone();
+        let dev_id = device_id.to_string();
+        btn.connect_clicked(move |_| {
+            let maybe_cfg = h_c
+                .state
+                .borrow()
+                .devices
+                .iter()
+                .find(|d| d.device_id == dev_id)
+                .map(|p| {
+                    let mut cfg = p.access_config();
+                    cfg.preferred_access_method_id = Some(route_id.clone());
+                    cfg
+                });
+            if let Some(cfg) = maybe_cfg {
+                let _ = h_c.cmd_tx.send(DaemonCommand::UpdatePeerAccessConfig {
+                    device_id: dev_id.clone(),
+                    config: cfg,
+                });
+                let _ = h_c.cmd_tx.send(DaemonCommand::ConnectPeerViaRoute {
+                    device_id: dev_id.clone(),
+                    route_id: Some(route_id.clone()),
+                });
+            }
+        });
+    }
+    btn
+}
+
+fn sync_open_device_access_dialog(h: &UiHandles) {
+    let Some(open) = h.state.borrow().open_device_access.clone() else {
+        return;
+    };
+    let peer_opt = h
+        .state
+        .borrow()
+        .devices
+        .iter()
+        .find(|d| d.device_id == open.device_id && d.paired)
+        .cloned();
+    let Some(peer) = peer_opt else {
+        open.dialog.force_close();
+        return;
+    };
+    let peer_names: std::collections::HashMap<String, String> = h
+        .state
+        .borrow()
+        .devices
+        .iter()
+        .map(|d| (d.device_id.clone(), d.device_name.clone()))
+        .collect();
+    let _ = &open.page;
+
+    open.dialog
+        .set_title(&format!("Access for {}", peer.device_name));
+
+    clear_group(&open.summary_group, &mut open.summary_rows.borrow_mut());
+    clear_group(&open.auto_group, &mut open.auto_rows.borrow_mut());
+    clear_group(&open.saved_group, &mut open.saved_rows.borrow_mut());
+
+    let is_online = peer.state == ConnectionState::ConnectedAuthenticated;
+    let active_route_desc = if is_online {
+        match peer.active_transport {
+            Some(ConnectionTransport::Lan) => peer
+                .active_address
+                .as_deref()
+                .map(|a| format!("Active • Local network ({a})"))
+                .unwrap_or_else(|| "Active • Local network".to_string()),
+            Some(ConnectionTransport::Tailscale) => peer
+                .active_address
+                .as_deref()
+                .map(|a| format!("Active • Tailscale ({a})"))
+                .unwrap_or_else(|| "Active • Tailscale".to_string()),
+            Some(ConnectionTransport::Relay) => {
+                let via = peer
+                    .active_relay_device_id
+                    .as_deref()
+                    .and_then(|rid| peer_names.get(rid).map(String::as_str))
+                    .unwrap_or("paired device");
+                format!("Active • Via {via}")
+            }
+            None => "Active".to_string(),
+        }
+    } else {
+        peer.state.label().to_string()
+    };
+
+    let pref = peer.preferred_access_method_id.as_deref();
+    let summary_row = adw::ActionRow::builder()
+        .title(glib::markup_escape_text(&peer.device_name))
+        .subtitle(glib::markup_escape_text(&active_route_desc))
+        .build();
+    summary_row.add_prefix(&gtk::Image::from_icon_name(peer.icon_name()));
+
+    let auto_btn = gtk::Button::builder()
+        .label(if pref.is_none() {
+            "Auto (Default)"
+        } else {
+            "Use Auto"
+        })
+        .valign(gtk::Align::Center)
+        .sensitive(pref.is_some())
+        .build();
+    if pref.is_some() {
+        let h_c = h.clone();
+        let dev_id = peer.device_id.clone();
+        auto_btn.connect_clicked(move |_| {
+            let maybe_cfg = h_c
+                .state
+                .borrow()
+                .devices
+                .iter()
+                .find(|d| d.device_id == dev_id)
+                .map(|p| {
+                    let mut cfg = p.access_config();
+                    cfg.preferred_access_method_id = None;
+                    cfg
+                });
+            if let Some(cfg) = maybe_cfg {
+                let _ = h_c.cmd_tx.send(DaemonCommand::UpdatePeerAccessConfig {
+                    device_id: dev_id.clone(),
+                    config: cfg,
+                });
+                let _ = h_c.cmd_tx.send(DaemonCommand::ConnectPeerViaRoute {
+                    device_id: dev_id.clone(),
+                    route_id: None,
+                });
+            }
+        });
+    }
+
+    let reconnect_btn = gtk::Button::builder()
+        .label("Reconnect")
+        .valign(gtk::Align::Center)
+        .build();
+    {
+        let tx = h.cmd_tx.clone();
+        let dev_id = peer.device_id.clone();
+        reconnect_btn.connect_clicked(move |_| {
+            let _ = tx.send(DaemonCommand::ConnectPeerViaRoute {
+                device_id: dev_id.clone(),
+                route_id: None,
+            });
+        });
+    }
+    let summary_suffix = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .valign(gtk::Align::Center)
+        .build();
+    summary_suffix.append(&auto_btn);
+    summary_suffix.append(&reconnect_btn);
+    summary_row.add_suffix(&summary_suffix);
+    let w_sum: gtk::Widget = summary_row.upcast();
+    open.summary_group.add(&w_sum);
+    open.summary_rows.borrow_mut().push(w_sum);
+
+    // --- Automatic Access rows ---
+    let lan_addrs: Vec<&str> = peer
+        .discovered_addrs
+        .iter()
+        .chain(peer.known_addresses.iter())
+        .map(String::as_str)
+        .filter(|a| !is_tailscale_addr_str(a))
+        .collect();
+    let lan_sub = lan_addrs
+        .first()
+        .copied()
+        .unwrap_or("Automatically discovered on local network");
+    let lan_row = adw::ActionRow::builder()
+        .title("Local network")
+        .subtitle(glib::markup_escape_text(lan_sub))
+        .build();
+    let lan_suffix = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .valign(gtk::Align::Center)
+        .build();
+    if is_online && peer.active_transport == Some(ConnectionTransport::Lan) {
+        lan_suffix.append(&route_badge_widget("Connected", true));
+    }
+    lan_suffix.append(&set_default_route_button(
+        h,
+        &peer.device_id,
+        AUTO_LAN_ROUTE_ID.to_string(),
+        pref == Some(AUTO_LAN_ROUTE_ID),
+    ));
+    let lan_switch = gtk::Switch::builder()
+        .active(peer.allow_auto_lan)
+        .valign(gtk::Align::Center)
+        .build();
+    {
+        let h_c = h.clone();
+        let dev_id = peer.device_id.clone();
+        lan_switch.connect_active_notify(move |sw| {
+            let active = sw.is_active();
+            let maybe_cfg = h_c
+                .state
+                .borrow()
+                .devices
+                .iter()
+                .find(|d| d.device_id == dev_id)
+                .and_then(|p| {
+                    if p.allow_auto_lan == active {
+                        None
+                    } else {
+                        let mut cfg = p.access_config();
+                        cfg.allow_auto_lan = active;
+                        Some(cfg)
+                    }
+                });
+            if let Some(cfg) = maybe_cfg {
+                let _ = h_c.cmd_tx.send(DaemonCommand::UpdatePeerAccessConfig {
+                    device_id: dev_id.clone(),
+                    config: cfg,
+                });
+            }
+        });
+    }
+    lan_suffix.append(&lan_switch);
+    lan_row.add_suffix(&lan_suffix);
+    let w_lan: gtk::Widget = lan_row.upcast();
+    open.auto_group.add(&w_lan);
+    open.auto_rows.borrow_mut().push(w_lan);
+
+    let ts_sub = peer
+        .tailscale_address
+        .as_deref()
+        .unwrap_or("No Tailscale address learned yet");
+    let ts_row = adw::ActionRow::builder()
+        .title("Tailscale IP")
+        .subtitle(glib::markup_escape_text(ts_sub))
+        .build();
+    let ts_suffix = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .valign(gtk::Align::Center)
+        .build();
+    if is_online && peer.active_transport == Some(ConnectionTransport::Tailscale) {
+        ts_suffix.append(&route_badge_widget("Connected", true));
+    }
+    ts_suffix.append(&set_default_route_button(
+        h,
+        &peer.device_id,
+        AUTO_TAILSCALE_ROUTE_ID.to_string(),
+        pref == Some(AUTO_TAILSCALE_ROUTE_ID),
+    ));
+    let ts_switch = gtk::Switch::builder()
+        .active(peer.allow_auto_tailscale)
+        .valign(gtk::Align::Center)
+        .build();
+    {
+        let h_c = h.clone();
+        let dev_id = peer.device_id.clone();
+        ts_switch.connect_active_notify(move |sw| {
+            let active = sw.is_active();
+            let maybe_cfg = h_c
+                .state
+                .borrow()
+                .devices
+                .iter()
+                .find(|d| d.device_id == dev_id)
+                .and_then(|p| {
+                    if p.allow_auto_tailscale == active {
+                        None
+                    } else {
+                        let mut cfg = p.access_config();
+                        cfg.allow_auto_tailscale = active;
+                        Some(cfg)
+                    }
+                });
+            if let Some(cfg) = maybe_cfg {
+                let _ = h_c.cmd_tx.send(DaemonCommand::UpdatePeerAccessConfig {
+                    device_id: dev_id.clone(),
+                    config: cfg,
+                });
+            }
+        });
+    }
+    ts_suffix.append(&ts_switch);
+    ts_row.add_suffix(&ts_suffix);
+    let w_ts: gtk::Widget = ts_row.upcast();
+    open.auto_group.add(&w_ts);
+    open.auto_rows.borrow_mut().push(w_ts);
+
+    let auto_relay_row = adw::ActionRow::builder()
+        .title("Automatic Relay")
+        .subtitle(if peer.available_relay_peers.is_empty() {
+            "No paired relay currently reaches this device"
+        } else {
+            "Allow reaching this device through another online paired device"
+        })
+        .build();
+    let auto_relay_switch = gtk::Switch::builder()
+        .active(peer.allow_auto_relay)
+        .valign(gtk::Align::Center)
+        .build();
+    {
+        let h_c = h.clone();
+        let dev_id = peer.device_id.clone();
+        auto_relay_switch.connect_active_notify(move |sw| {
+            let active = sw.is_active();
+            let maybe_cfg = h_c
+                .state
+                .borrow()
+                .devices
+                .iter()
+                .find(|d| d.device_id == dev_id)
+                .and_then(|p| {
+                    if p.allow_auto_relay == active {
+                        None
+                    } else {
+                        let mut cfg = p.access_config();
+                        cfg.allow_auto_relay = active;
+                        Some(cfg)
+                    }
+                });
+            if let Some(cfg) = maybe_cfg {
+                let _ = h_c.cmd_tx.send(DaemonCommand::UpdatePeerAccessConfig {
+                    device_id: dev_id.clone(),
+                    config: cfg,
+                });
+            }
+        });
+    }
+    auto_relay_row.add_suffix(&auto_relay_switch);
+    let w_ar: gtk::Widget = auto_relay_row.upcast();
+    open.auto_group.add(&w_ar);
+    open.auto_rows.borrow_mut().push(w_ar);
+
+    for relay_id in &peer.available_relay_peers {
+        let relay_name = peer_names
+            .get(relay_id)
+            .map(String::as_str)
+            .unwrap_or(relay_id.as_str());
+        let route_id = format!("{RELAY_ROUTE_PREFIX}{relay_id}");
+        let r_row = adw::ActionRow::builder()
+            .title(glib::markup_escape_text(&format!("Via {relay_name}")))
+            .subtitle("Available • End-to-end encrypted relay")
+            .build();
+        let r_suffix = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(6)
+            .valign(gtk::Align::Center)
+            .build();
+        if is_online
+            && peer.active_transport == Some(ConnectionTransport::Relay)
+            && peer.active_relay_device_id.as_deref() == Some(relay_id.as_str())
+        {
+            r_suffix.append(&route_badge_widget("Connected", true));
+        }
+        let connect_btn = gtk::Button::builder()
+            .label("Connect")
+            .valign(gtk::Align::Center)
+            .build();
+        {
+            let tx = h.cmd_tx.clone();
+            let dev_id = peer.device_id.clone();
+            let rid = route_id.clone();
+            connect_btn.connect_clicked(move |_| {
+                let _ = tx.send(DaemonCommand::ConnectPeerViaRoute {
+                    device_id: dev_id.clone(),
+                    route_id: Some(rid.clone()),
+                });
+            });
+        }
+        r_suffix.append(&connect_btn);
+        r_suffix.append(&set_default_route_button(
+            h,
+            &peer.device_id,
+            route_id.clone(),
+            pref == Some(route_id.as_str()),
+        ));
+        r_row.add_suffix(&r_suffix);
+        let w_r: gtk::Widget = r_row.upcast();
+        open.auto_group.add(&w_r);
+        open.auto_rows.borrow_mut().push(w_r);
+    }
+
+    // --- Saved Access Methods rows ---
+    if peer.access_methods.is_empty() {
+        let empty = adw::ActionRow::builder()
+            .title("No saved access methods")
+            .subtitle("Click Add Method to save a LAN IP, Tailscale address, hostname, or relay.")
+            .activatable(false)
+            .build();
+        let w_empty: gtk::Widget = empty.upcast();
+        open.saved_group.add(&w_empty);
+        open.saved_rows.borrow_mut().push(w_empty);
+    } else {
+        for method in &peer.access_methods {
+            let title = method
+                .label
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| method.kind.label());
+            let sub = match method.kind {
+                AccessMethodKind::Relay => {
+                    let rid = method.relay_device_id.as_deref().unwrap_or("");
+                    let rname = peer_names.get(rid).map(String::as_str).unwrap_or(rid);
+                    let status = if peer.available_relay_peers.iter().any(|x| x == rid) {
+                        "Available"
+                    } else {
+                        "Unavailable"
+                    };
+                    format!("Via {rname} • {status}")
+                }
+                _ => format!(
+                    "{} • {}",
+                    method.kind.label(),
+                    method.address.as_deref().unwrap_or("")
+                ),
+            };
+            let m_row = adw::ActionRow::builder()
+                .title(glib::markup_escape_text(title))
+                .subtitle(glib::markup_escape_text(&sub))
+                .build();
+            let m_suffix = gtk::Box::builder()
+                .orientation(gtk::Orientation::Horizontal)
+                .spacing(6)
+                .valign(gtk::Align::Center)
+                .build();
+            if is_online && peer.active_access_method_id.as_deref() == Some(method.id.as_str()) {
+                m_suffix.append(&route_badge_widget("Connected", true));
+            }
+            if method.enabled {
+                m_suffix.append(&set_default_route_button(
+                    h,
+                    &peer.device_id,
+                    method.id.clone(),
+                    pref == Some(method.id.as_str()),
+                ));
+            }
+            let m_switch = gtk::Switch::builder()
+                .active(method.enabled)
+                .valign(gtk::Align::Center)
+                .build();
+            {
+                let h_c = h.clone();
+                let dev_id = peer.device_id.clone();
+                let mid = method.id.clone();
+                m_switch.connect_active_notify(move |sw| {
+                    let active = sw.is_active();
+                    let maybe_cfg = h_c
+                        .state
+                        .borrow()
+                        .devices
+                        .iter()
+                        .find(|d| d.device_id == dev_id)
+                        .and_then(|p| {
+                            let mut cfg = p.access_config();
+                            let m = cfg.access_methods.iter_mut().find(|x| x.id == mid)?;
+                            if m.enabled == active {
+                                return None;
+                            }
+                            m.enabled = active;
+                            if !active && cfg.preferred_access_method_id.as_deref() == Some(mid.as_str()) {
+                                cfg.preferred_access_method_id = None;
+                            }
+                            Some(cfg)
+                        });
+                    if let Some(cfg) = maybe_cfg {
+                        let _ = h_c.cmd_tx.send(DaemonCommand::UpdatePeerAccessConfig {
+                            device_id: dev_id.clone(),
+                            config: cfg,
+                        });
+                    }
+                });
+            }
+            let del_btn = gtk::Button::builder()
+                .icon_name("user-trash-symbolic")
+                .valign(gtk::Align::Center)
+                .tooltip_text("Remove access method")
+                .build();
+            del_btn.add_css_class("flat");
+            {
+                let h_c = h.clone();
+                let dev_id = peer.device_id.clone();
+                let mid = method.id.clone();
+                del_btn.connect_clicked(move |_| {
+                    let maybe_cfg = h_c
+                        .state
+                        .borrow()
+                        .devices
+                        .iter()
+                        .find(|d| d.device_id == dev_id)
+                        .map(|p| {
+                            let mut cfg = p.access_config();
+                            cfg.access_methods.retain(|x| x.id != mid);
+                            if cfg.preferred_access_method_id.as_deref() == Some(mid.as_str()) {
+                                cfg.preferred_access_method_id = None;
+                            }
+                            cfg
+                        });
+                    if let Some(cfg) = maybe_cfg {
+                        let _ = h_c.cmd_tx.send(DaemonCommand::UpdatePeerAccessConfig {
+                            device_id: dev_id.clone(),
+                            config: cfg,
+                        });
+                    }
+                });
+            }
+            m_suffix.append(&m_switch);
+            m_suffix.append(&del_btn);
+            m_row.add_suffix(&m_suffix);
+            let w_m: gtk::Widget = m_row.upcast();
+            open.saved_group.add(&w_m);
+            open.saved_rows.borrow_mut().push(w_m);
+        }
+    }
+}
+
+fn show_add_access_method_dialog(h: &UiHandles, device_id: &str) {
+    let parent_widget: Option<gtk::Widget> = h
+        .state
+        .borrow()
+        .open_device_access
+        .as_ref()
+        .map(|o| o.dialog.clone().upcast())
+        .or_else(|| h.main_win.borrow().as_ref().map(|m| m.window.clone().upcast()));
+    let Some(parent) = parent_widget else {
+        return;
+    };
+
+    let relay_candidates: Vec<(String, String)> = h
+        .state
+        .borrow()
+        .devices
+        .iter()
+        .filter(|d| d.paired && d.device_id != device_id)
+        .map(|d| (d.device_id.clone(), d.device_name.clone()))
+        .collect();
+
+    let dialog = adw::AlertDialog::builder()
+        .heading("Add Access Method")
+        .body("Add an IP address, hostname, or paired relay device.")
+        .build();
+    dialog.add_responses(&[("cancel", "Cancel"), ("add", "Add")]);
+    dialog.set_response_appearance("add", adw::ResponseAppearance::Suggested);
+    dialog.set_default_response(Some("add"));
+    dialog.set_close_response("cancel");
+
+    let list_box = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .build();
+    list_box.add_css_class("boxed-list");
+
+    let kind_model = gtk::StringList::new(&[
+        "Local network",
+        "Tailscale",
+        "Via paired device (Relay)",
+        "Custom address",
+    ]);
+    let kind_row = adw::ComboRow::builder()
+        .title("Type")
+        .model(&kind_model)
+        .selected(0)
+        .build();
+
+    let addr_row = adw::EntryRow::builder()
+        .title("Address (IP, IP:port, or hostname)")
+        .build();
+
+    let relay_labels: Vec<String> = if relay_candidates.is_empty() {
+        vec!["No other paired devices".to_string()]
+    } else {
+        relay_candidates.iter().map(|(_, n)| n.clone()).collect()
+    };
+    let relay_refs: Vec<&str> = relay_labels.iter().map(String::as_str).collect();
+    let relay_model = gtk::StringList::new(&relay_refs);
+    let relay_row = adw::ComboRow::builder()
+        .title("Relay Device")
+        .model(&relay_model)
+        .visible(false)
+        .sensitive(!relay_candidates.is_empty())
+        .build();
+
+    let label_row = adw::EntryRow::builder()
+        .title("Label (optional)")
+        .build();
+
+    let default_row = adw::SwitchRow::builder()
+        .title("Set as default")
+        .build();
+
+    {
+        let addr_c = addr_row.clone();
+        let relay_c = relay_row.clone();
+        kind_row.connect_selected_notify(move |row| {
+            let is_relay = row.selected() == 2;
+            addr_c.set_visible(!is_relay);
+            relay_c.set_visible(is_relay);
+        });
+    }
+
+    list_box.append(&kind_row);
+    list_box.append(&addr_row);
+    list_box.append(&relay_row);
+    list_box.append(&label_row);
+    list_box.append(&default_row);
+    dialog.set_extra_child(Some(&list_box));
+
+    let h_c = h.clone();
+    let dev_id = device_id.to_string();
+    dialog.choose(Some(&parent), gio::Cancellable::NONE, move |resp| {
+        if resp != "add" {
+            return;
+        }
+        let kind = match kind_row.selected() {
+            0 => AccessMethodKind::Lan,
+            1 => AccessMethodKind::Tailscale,
+            2 => AccessMethodKind::Relay,
+            _ => AccessMethodKind::Custom,
+        };
+        let label = {
+            let s = label_row.text().trim().to_string();
+            (!s.is_empty()).then_some(s)
+        };
+        let (address, relay_device_id) = if kind == AccessMethodKind::Relay {
+            let idx = relay_row.selected() as usize;
+            let Some((rid, _)) = relay_candidates.get(idx) else {
+                show_toast(&h_c, "Pair another device first to use Relay");
+                return;
+            };
+            (None, Some(rid.clone()))
+        } else {
+            let a = addr_row.text().trim().to_string();
+            if a.is_empty() {
+                show_toast(&h_c, "Please enter an address");
+                return;
+            }
+            (Some(a), None)
+        };
+        let set_default = default_row.is_active();
+        let maybe_cfg = h_c
+            .state
+            .borrow()
+            .devices
+            .iter()
+            .find(|d| d.device_id == dev_id)
+            .map(|p| {
+                let mut cfg = p.access_config();
+                let new_id = format!(
+                    "m-{}",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0)
+                );
+                if set_default {
+                    cfg.preferred_access_method_id = Some(new_id.clone());
+                }
+                cfg.access_methods.push(AccessMethod {
+                    id: new_id,
+                    kind,
+                    label,
+                    address,
+                    relay_device_id,
+                    enabled: true,
+                });
+                cfg
+            });
+        if let Some(cfg) = maybe_cfg {
+            let _ = h_c.cmd_tx.send(DaemonCommand::UpdatePeerAccessConfig {
+                device_id: dev_id.clone(),
+                config: cfg,
+            });
+            if set_default {
+                let _ = h_c.cmd_tx.send(DaemonCommand::ConnectPeerViaRoute {
+                    device_id: dev_id.clone(),
+                    route_id: None,
+                });
+            }
+        }
+    });
 }

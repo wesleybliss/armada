@@ -26,6 +26,7 @@ data class AndroidSettings(
     val notifyTransfers: Boolean = true,
     val mirrorSmsNotifications: Boolean = true,
     val enableTailscale: Boolean = true,
+    val allowPeerRelay: Boolean = true,
     val downloadLocation: DownloadLocation = DownloadLocation.DownloadsArmada,
 )
 
@@ -42,6 +43,7 @@ class SettingsRepository(
     private val keyMirrorSmsNotifications = booleanPreferencesKey("mirror_sms_notifications")
     private val keyMirrorSmsExplicit = booleanPreferencesKey("mirror_sms_explicit")
     private val keyEnableTailscale = booleanPreferencesKey("enable_tailscale")
+    private val keyAllowPeerRelay = booleanPreferencesKey("allow_peer_relay")
     private val keyDownloadLocationType = stringPreferencesKey("download_location_type")
     private val keyDownloadTreeUri = stringPreferencesKey("download_tree_uri")
     private val keyDownloadTreeLabel = stringPreferencesKey("download_tree_label")
@@ -85,6 +87,7 @@ class SettingsRepository(
             }
             mutable[keyMirrorSmsNotifications] = next.mirrorSmsNotifications
             mutable[keyEnableTailscale] = next.enableTailscale
+            mutable[keyAllowPeerRelay] = next.allowPeerRelay
             when (val loc = next.downloadLocation) {
                 DownloadLocation.PrimaryDownloads -> {
                     mutable[keyDownloadLocationType] = DOWNLOAD_TYPE_PRIMARY
@@ -122,6 +125,7 @@ class SettingsRepository(
             notifyTransfers = prefs[keyNotifyTransfers] ?: true,
             mirrorSmsNotifications = mirrorSms,
             enableTailscale = prefs[keyEnableTailscale] ?: true,
+            allowPeerRelay = prefs[keyAllowPeerRelay] ?: true,
             downloadLocation = decodeDownloadLocation(
                 type = prefs[keyDownloadLocationType],
                 treeUri = prefs[keyDownloadTreeUri],

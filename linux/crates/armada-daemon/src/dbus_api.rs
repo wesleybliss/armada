@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use armada_core::{
-    validate_sms_reply_text, ArmadaEvent, ArmadaNode, BatteryProvider, SmsNotificationDismissedPayload,
-    SmsReplyPayload, SmsReplyResultPayload, TransferDirection,
+    validate_sms_reply_text, ArmadaEvent, ArmadaNode, BatteryProvider, PeerAccessConfig,
+    SmsNotificationDismissedPayload, SmsReplyPayload, SmsReplyResultPayload, TransferDirection,
 };
 use serde_json::json;
 use tokio::sync::OnceCell;
@@ -75,6 +75,8 @@ impl DaemonDbus {
             "download_dir": info.download_dir,
             "local_battery": local_battery,
             "tailscale": info.tailscale,
+            "allow_peer_relay": info.allow_peer_relay,
+            "active_relay_count": info.active_relay_count,
         });
         serde_json::to_string(&val).map_err(to_fdo_err)
     }
@@ -130,6 +132,41 @@ impl DaemonDbus {
     async fn unpair_device(&self, device_id: String) -> fdo::Result<()> {
         self.node
             .unpair_device(&device_id)
+            .await
+            .map_err(to_fdo_err)
+    }
+
+    async fn get_peer_access_config(&self, device_id: String) -> fdo::Result<String> {
+        let cfg = self
+            .node
+            .get_peer_access_config(&device_id)
+            .await
+            .map_err(to_fdo_err)?;
+        serde_json::to_string(&cfg).map_err(to_fdo_err)
+    }
+
+    async fn update_peer_access_config(
+        &self,
+        device_id: String,
+        config_json: String,
+    ) -> fdo::Result<String> {
+        let cfg: PeerAccessConfig = serde_json::from_str(&config_json).map_err(to_fdo_err)?;
+        let updated = self
+            .node
+            .update_peer_access_config(&device_id, cfg)
+            .await
+            .map_err(to_fdo_err)?;
+        serde_json::to_string(&updated).map_err(to_fdo_err)
+    }
+
+    async fn connect_peer_via_route(
+        &self,
+        device_id: String,
+        route_id: String,
+    ) -> fdo::Result<()> {
+        let route_opt = (!route_id.trim().is_empty()).then_some(route_id.as_str());
+        self.node
+            .connect_peer_via_route(&device_id, route_opt)
             .await
             .map_err(to_fdo_err)
     }
@@ -224,6 +261,11 @@ impl DaemonDbus {
         if next.enable_tailscale != prev.enable_tailscale {
             self.node
                 .set_tailscale_enabled(next.enable_tailscale)
+                .await;
+        }
+        if next.allow_peer_relay != prev.allow_peer_relay {
+            self.node
+                .set_allow_peer_relay(next.allow_peer_relay)
                 .await;
         }
 
@@ -671,7 +713,8 @@ pub fn spawn_dbus_event_bridge(
                 | ArmadaEvent::PairingRejected { .. }
                 | ArmadaEvent::Unpaired { .. }
                 | ArmadaEvent::BatteryUpdated { .. }
-                | ArmadaEvent::CapabilitiesUpdated { .. } => {
+                | ArmadaEvent::CapabilitiesUpdated { .. }
+                | ArmadaEvent::PeerAccessUpdated { .. } => {
                     let peers = node.list_peers().await;
                     if let Ok(json_str) = serde_json::to_string(&peers) {
                         if let Err(e) = DaemonDbus::devices_changed(emitter, &json_str).await {
@@ -945,7 +988,8 @@ pub fn spawn_dbus_event_bridge(
                         let _ = DaemonDbus::devices_changed(emitter, &json_str).await;
                     }
                 }
-                ArmadaEvent::TailscaleStatusChanged { .. } => {
+                ArmadaEvent::TailscaleStatusChanged { .. }
+                | ArmadaEvent::RelayStatusChanged { .. } => {
                     let info = node.local_info().await;
                     let local_battery = battery.current();
                     let val = json!({

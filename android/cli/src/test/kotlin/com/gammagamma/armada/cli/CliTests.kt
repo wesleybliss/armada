@@ -283,6 +283,15 @@ class CliTests {
         assertEquals("d2", capUp["device_id"]?.jsonPrimitive?.content)
         assertEquals(listOf("files", "sms"), capUp["capabilities"]?.jsonArray?.map { it.jsonPrimitive.content })
         assertEquals("phone", capUp["form_factor"]?.jsonPrimitive?.content)
+
+        val accessEv = eventToJson(ArmadaEvent.PeerAccessUpdated("d2"))
+        assertEquals("peer_access_updated", accessEv["event"]?.jsonPrimitive?.content)
+        assertEquals("d2", accessEv["device_id"]?.jsonPrimitive?.content)
+
+        val relayEv = eventToJson(ArmadaEvent.RelayStatusChanged(allowPeerRelay = false, activeTunnels = 2))
+        assertEquals("relay_status_changed", relayEv["event"]?.jsonPrimitive?.content)
+        assertEquals(false, relayEv["allow_peer_relay"]?.jsonPrimitive?.boolean)
+        assertEquals(2, relayEv["active_tunnels"]?.jsonPrimitive?.int)
     }
 
     @Test
@@ -433,6 +442,14 @@ class CliTests {
             assertTrue(executeCommand("peers", mgrA, emitterA))
             assertTrue(executeCommand("set-capabilities files,messages", mgrA, emitterA))
             assertTrue(executeCommand("set-capabilities none", mgrA, emitterA))
+            assertTrue(executeCommand("set-relay off", mgrA, emitterA))
+            assertTrue(executeCommand("set-relay on", mgrA, emitterA))
+            assertTrue(executeCommand("access-list ${infoB.deviceId}", mgrA, emitterA))
+            assertTrue(executeCommand("access-add ${infoB.deviceId} lan 127.0.0.1:${infoB.tcpPort} \"Home LAN\"", mgrA, emitterA))
+            val addedId = mgrA.getPeerAccessConfig(infoB.deviceId).accessMethods.first().id
+            assertTrue(executeCommand("access-prefer ${infoB.deviceId} $addedId", mgrA, emitterA))
+            assertTrue(executeCommand("access-toggle ${infoB.deviceId} auto_relay off", mgrA, emitterA))
+            assertTrue(executeCommand("access-remove ${infoB.deviceId} $addedId", mgrA, emitterA))
             assertTrue(executeCommand("battery none false", mgrA, emitterA))
             assertTrue(executeCommand("network-changed", mgrA, emitterA))
             assertTrue(executeCommand("discover", mgrA, emitterA))

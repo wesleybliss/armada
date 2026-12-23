@@ -54,6 +54,10 @@ struct Args {
     /// Disable Tailscale support for this daemon run
     #[arg(long, default_value_t = false)]
     no_tailscale: bool,
+
+    /// Disable peer relay forwarding for this daemon run
+    #[arg(long, default_value_t = false)]
+    no_relay: bool,
 }
 
 fn default_device_name() -> String {
@@ -108,6 +112,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     config.enable_udp = !args.no_udp;
     config.enable_netlink = true;
     config.enable_tailscale = !args.no_tailscale && saved_settings.enable_tailscale;
+    config.allow_peer_relay = !args.no_relay && saved_settings.allow_peer_relay;
     config.message_storage = saved_settings.message_storage;
     config.markdown_dir = saved_settings.markdown_dir;
 

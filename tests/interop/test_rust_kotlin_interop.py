@@ -936,6 +936,257 @@ class ArmadaInteropTests(unittest.TestCase):
         tab_updated = next(p for p in peers_r2_after["data"] if p["device_id"] == k_info["device_id"])
         self.assertEqual(tab_updated["capabilities"], ["files", "messages", "share_url", "sms"])
 
+    def _strip_known_addresses(self, data_dir: Path, target_id: str) -> None:
+        store_path = data_dir / "paired_devices.json"
+        data = json.loads(store_path.read_text(encoding="utf-8"))
+        for dev in data.get("devices", []):
+            if dev.get("device_id") == target_id:
+                dev["known_addresses"] = []
+                dev["tailscale_address"] = None
+        store_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    def _wait_peer_condition(self, proc: ArmadaProcess, target_id: str, pred, timeout: float = 12.0):
+        deadline = time.monotonic() + timeout
+        last_peer = None
+        while time.monotonic() < deadline:
+            res = proc.cmd("peers")
+            if res.get("ok"):
+                peer = next((p for p in res["data"] if p["device_id"] == target_id), None)
+                last_peer = peer
+                if peer is not None and pred(peer):
+                    return peer
+            time.sleep(0.15)
+        self.fail(f"Timed out waiting for peer {target_id} condition on {proc.name}; last={last_peer}")
+
+    def test_16_peer_relay_e2e_auto_upgrade_and_revocation(self) -> None:
+        k_data = self.tmp / "phone_k_data"
+        k_dl = self.tmp / "phone_k_dl"
+        l_data = self.tmp / "laptop_r_data"
+        l_dl = self.tmp / "laptop_r_dl"
+        g_data = self.tmp / "geekom_r_data"
+        g_dl = self.tmp / "geekom_r_dl"
+
+        phone, p_info = self.spawn_kotlin("phone-k", k_data, k_dl, ["--port", "0", "--no-udp"])
+        laptop, l_info = self.spawn_rust("laptop-r", l_data, l_dl, ["--port", "0", "--no-udp"])
+        geekom, g_info = self.spawn_rust("geekom-r", g_data, g_dl, ["--port", "0", "--no-udp"])
+
+        self.assertTrue(p_info["allow_peer_relay"], p_info)
+        self.assertTrue(l_info["allow_peer_relay"], l_info)
+        self.assertTrue(g_info["allow_peer_relay"], g_info)
+
+        # Pair all three, then simulate traveling: phone <-> geekom lose direct addresses
+        self.pair_nodes(phone, p_info, laptop, l_info)
+        self.pair_nodes(laptop, l_info, geekom, g_info)
+        self.pair_nodes(phone, p_info, geekom, g_info)
+
+        phone.stop()
+        geekom.stop()
+        time.sleep(0.15)
+
+        self._strip_known_addresses(k_data, g_info["device_id"])
+        self._strip_known_addresses(g_data, p_info["device_id"])
+
+        geekom2, _ = self.spawn_rust("geekom-r", g_data, g_dl, ["--port", "0", "--no-udp"])
+        g2_info = geekom2.cmd("info")["data"]
+        phone2, _ = self.spawn_kotlin("phone-k", k_data, k_dl, ["--port", "0", "--no-udp"])
+
+        # Phone should discover Geekom via Laptop's relay_peers and connect E2E mTLS through Laptop
+        g_on_p = self._wait_peer_condition(
+            phone2,
+            g_info["device_id"],
+            lambda p: p.get("state") == "connected_authenticated"
+            and p.get("active_transport") == "relay"
+            and p.get("active_relay_device_id") == l_info["device_id"],
+            timeout=15.0,
+        )
+        self.assertIn(l_info["device_id"], g_on_p["available_relay_peers"])
+
+        p_on_g = self._wait_peer_condition(
+            geekom2,
+            p_info["device_id"],
+            lambda p: p.get("state") == "connected_authenticated"
+            and p.get("active_transport") == "relay"
+            and p.get("active_relay_device_id") == l_info["device_id"],
+            timeout=10.0,
+        )
+        self.assertEqual(p_on_g["known_addresses"], [], f"Relay poisoned known_addresses: {p_on_g}")
+        self.assertIsNone(p_on_g.get("active_address"))
+
+        # Bidirectional text messages over Relay
+        g_mark = geekom2.mark()
+        self.assertTrue(phone2.cmd(f'send-message {g_info["device_id"]} "hello geekom via laptop"', cmd_name="send-message")["ok"])
+        ev_g, _ = geekom2.wait_for(
+            lambda e: e.get("event") == "message_received"
+            and e["message"]["text"] == "hello geekom via laptop",
+            start_idx=g_mark,
+            timeout=10.0,
+        )
+        self.assertEqual(ev_g["message"]["device_id"], p_info["device_id"])
+
+        p_mark = phone2.mark()
+        self.assertTrue(geekom2.cmd(f'send-message {p_info["device_id"]} "reply from geekom"', cmd_name="send-message")["ok"])
+        ev_p, _ = phone2.wait_for(
+            lambda e: e.get("event") == "message_received"
+            and e["message"]["text"] == "reply from geekom",
+            start_idx=p_mark,
+            timeout=10.0,
+        )
+        self.assertEqual(ev_p["message"]["device_id"], g_info["device_id"])
+
+        # Bidirectional file transfers (Phone -> Geekom AND Geekom -> Phone) over Relay with SHA-256 verification
+        payload = bytes((i * 37) % 251 for i in range(192 * 1024))
+        expected_sha = hashlib.sha256(payload).hexdigest()
+
+        from_phone = self.tmp / "from_phone.bin"
+        from_phone.write_bytes(payload)
+        g_xfer_mark = geekom2.mark()
+        send_p = phone2.cmd(f'send {g_info["device_id"]} "{from_phone}"', cmd_name="send")
+        self.assertTrue(send_p["ok"], send_p)
+        done_g, _ = geekom2.wait_for(
+            lambda e: e.get("event") == "transfer_completed"
+            and e.get("transfer_id") == send_p["data"]["transfer_id"],
+            start_idx=g_xfer_mark,
+            timeout=15.0,
+        )
+        saved_g = Path(done_g["saved_paths"][0])
+        self.assertEqual(sha256_file(saved_g), expected_sha)
+
+        from_geekom = self.tmp / "from_geekom.bin"
+        from_geekom.write_bytes(payload)
+        p_xfer_mark = phone2.mark()
+        send_g = geekom2.cmd(f'send {p_info["device_id"]} "{from_geekom}"', cmd_name="send")
+        self.assertTrue(send_g["ok"], send_g)
+        done_p, _ = phone2.wait_for(
+            lambda e: e.get("event") == "transfer_completed"
+            and e.get("transfer_id") == send_g["data"]["transfer_id"],
+            start_idx=p_xfer_mark,
+            timeout=15.0,
+        )
+        saved_p = Path(done_p["saved_paths"][0])
+        self.assertEqual(sha256_file(saved_p), expected_sha)
+
+        # Add Geekom's direct LAN address on Phone -> network-changed auto-upgrades Relay -> LAN
+        add_res = phone2.cmd(
+            f'access-add {g_info["device_id"]} lan 127.0.0.1:{g2_info["tcp_port"]} "Home LAN"',
+            cmd_name="access-add",
+        )
+        self.assertTrue(add_res["ok"], add_res)
+        self.assertTrue(phone2.cmd("network-changed")["ok"])
+        self._wait_peer_condition(
+            phone2,
+            g_info["device_id"],
+            lambda p: p.get("state") == "connected_authenticated"
+            and p.get("active_transport") == "lan",
+            timeout=10.0,
+        )
+
+        # Pin relay route -> connect-route switches to Relay and network-changed stays on Relay
+        relay_route = f'relay:{l_info["device_id"]}'
+        self.assertTrue(phone2.cmd(f'access-prefer {g_info["device_id"]} {relay_route}', cmd_name="access-prefer")["ok"])
+        self.assertTrue(phone2.cmd(f'connect-route {g_info["device_id"]} {relay_route}', cmd_name="connect-route")["ok"])
+        self._wait_peer_condition(
+            phone2,
+            g_info["device_id"],
+            lambda p: p.get("state") == "connected_authenticated"
+            and p.get("active_transport") == "relay",
+            timeout=10.0,
+        )
+        self.assertTrue(phone2.cmd("network-changed")["ok"])
+        time.sleep(0.5)
+        peers_still_relay = phone2.cmd("peers")
+        g_still_relay = next(p for p in peers_still_relay["data"] if p["device_id"] == g_info["device_id"])
+        self.assertEqual(g_still_relay["active_transport"], "relay")
+
+        # Disable relay on Laptop -> tunnel tears down & explicit relay connect fails
+        self.assertTrue(laptop.cmd("set-relay off", cmd_name="set-relay")["ok"])
+        self._wait_peer_condition(
+            geekom2,
+            p_info["device_id"],
+            lambda p: p.get("active_transport") != "relay",
+            timeout=10.0,
+        )
+        # Re-connecting explicitly via relay while laptop has relay disabled must fail
+        # First disable auto_lan + remove LAN method on phone so connect-route has no fallback
+        lan_id = add_res["data"]["access_methods"][0]["id"]
+        self.assertTrue(phone2.cmd(f'access-remove {g_info["device_id"]} {lan_id}', cmd_name="access-remove")["ok"])
+        self.assertTrue(phone2.cmd(f'access-toggle {g_info["device_id"]} auto_lan off', cmd_name="access-toggle")["ok"])
+        fail_res = phone2.cmd(f'connect-route {g_info["device_id"]} {relay_route}', cmd_name="connect-route")
+        self.assertFalse(fail_res["ok"], f"Expected relay connect failure when disabled: {fail_res}")
+
+    def test_17_multi_access_methods_persistence_and_fallback(self) -> None:
+        r_data = self.tmp / "r_data_17"
+        r_dl = self.tmp / "r_dl_17"
+        k_data = self.tmp / "k_data_17"
+        k_dl = self.tmp / "k_dl_17"
+
+        rust, r_info = self.spawn_rust("geekom-17", r_data, r_dl, ["--port", "0", "--no-udp"])
+        kotlin, k_info = self.spawn_kotlin("phone-17", k_data, k_dl, ["--port", "0", "--no-udp"])
+        self.pair_nodes(rust, r_info, kotlin, k_info)
+
+        # Configure saved methods on both sides: unreachable preferred custom + working LAN
+        dead_port = 1
+        r_add_dead = rust.cmd(
+            f'access-add {k_info["device_id"]} custom 127.0.0.1:{dead_port} "Dead Route"',
+            cmd_name="access-add",
+        )
+        self.assertTrue(r_add_dead["ok"], r_add_dead)
+        dead_id_r = r_add_dead["data"]["access_methods"][0]["id"]
+
+        r_add_lan = rust.cmd(
+            f'access-add {k_info["device_id"]} lan 127.0.0.1:{k_info["tcp_port"]} "Home LAN"',
+            cmd_name="access-add",
+        )
+        self.assertTrue(r_add_lan["ok"], r_add_lan)
+        self.assertTrue(rust.cmd(f'access-prefer {k_info["device_id"]} {dead_id_r}', cmd_name="access-prefer")["ok"])
+
+        k_add_ts = kotlin.cmd(
+            f'access-add {r_info["device_id"]} tailscale 100.80.34.26:{r_info["tcp_port"]} "Tailscale"',
+            cmd_name="access-add",
+        )
+        self.assertTrue(k_add_ts["ok"], k_add_ts)
+        k_add_lan = kotlin.cmd(
+            f'access-add {r_info["device_id"]} lan 127.0.0.1:{r_info["tcp_port"]} "Home LAN"',
+            cmd_name="access-add",
+        )
+        self.assertTrue(k_add_lan["ok"], k_add_lan)
+        k_lan_id = next(m["id"] for m in k_add_lan["data"]["access_methods"] if m["label"] == "Home LAN")
+        self.assertTrue(kotlin.cmd(f'access-prefer {r_info["device_id"]} {k_lan_id}', cmd_name="access-prefer")["ok"])
+
+        # Restart both and verify persisted access configs + fallback past dead preferred route
+        rust.stop()
+        kotlin.stop()
+
+        kotlin2, _ = self.spawn_kotlin("phone-17", k_data, k_dl, ["--port", "0", "--no-udp"])
+        k2_info = kotlin2.cmd("info")["data"]
+        k_cfg = kotlin2.cmd(f'access-list {r_info["device_id"]}', cmd_name="access-list")
+        self.assertTrue(k_cfg["ok"], k_cfg)
+        self.assertEqual(len(k_cfg["data"]["access_methods"]), 2)
+        self.assertEqual(k_cfg["data"]["preferred_access_method_id"], k_lan_id)
+
+        rust2, _ = self.spawn_rust("geekom-17", r_data, r_dl, ["--port", "0", "--no-udp"])
+        r_cfg = rust2.cmd(f'access-list {k_info["device_id"]}', cmd_name="access-list")
+        self.assertTrue(r_cfg["ok"], r_cfg)
+        self.assertEqual(len(r_cfg["data"]["access_methods"]), 2)
+        self.assertEqual(r_cfg["data"]["preferred_access_method_id"], dead_id_r)
+
+        # Update working LAN method on Rust to kotlin2's new ephemeral port; disable auto_lan to verify fallback uses saved LAN
+        rust2.cmd(f'access-toggle {k_info["device_id"]} auto_lan off', cmd_name="access-toggle")
+        old_lan_id = next(m["id"] for m in r_cfg["data"]["access_methods"] if m["label"] == "Home LAN")
+        rust2.cmd(f'access-remove {k_info["device_id"]} {old_lan_id}', cmd_name="access-remove")
+        self._strip_known_addresses(r_data, k_info["device_id"])
+        rust2.cmd(
+            f'access-add {k_info["device_id"]} lan 127.0.0.1:{k2_info["tcp_port"]} "Home LAN 2"',
+            cmd_name="access-add",
+        )
+        self.assertTrue(rust2.cmd(f'connect-route {k_info["device_id"]}', cmd_name="connect-route")["ok"])
+        self._wait_peer_condition(
+            rust2,
+            k_info["device_id"],
+            lambda p: p.get("state") == "connected_authenticated"
+            and p.get("active_transport") == "lan",
+            timeout=10.0,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

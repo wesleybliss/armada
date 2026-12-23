@@ -48,6 +48,7 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material.icons.filled.Sms
 import androidx.compose.material.icons.filled.TabletAndroid
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
@@ -107,6 +108,7 @@ import com.gammagamma.armada.protocol.FormFactor
 import com.gammagamma.armada.protocol.ProtocolConstants
 import com.gammagamma.armada.service.ArmadaUiState
 import com.gammagamma.armada.store.MessageStorageMode
+import com.gammagamma.armada.store.PeerAccessConfig
 import com.gammagamma.armada.tailscale.ConnectionTransport
 import com.gammagamma.armada.tailscale.isTailscaleHost
 import com.gammagamma.armada.transfer.TransferDirection
@@ -137,6 +139,7 @@ private enum class ScreenRoute {
     HOME,
     SETTINGS,
     SETTINGS_MESSAGES,
+    DEVICE_ACCESS,
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -179,6 +182,9 @@ fun ArmadaScreen(
     onSetNotifyTransfers: (Boolean) -> Unit = {},
     onSetMirrorSmsNotifications: (Boolean) -> Unit = {},
     onSetEnableTailscale: (Boolean) -> Unit = {},
+    onSetAllowPeerRelay: (Boolean) -> Unit = {},
+    onUpdatePeerAccessConfig: (String, PeerAccessConfig) -> Unit = { _, _ -> },
+    onConnectPeerViaRoute: (String, String?) -> Unit = { _, _ -> },
     onOpenNotificationAccessSettings: () -> Unit = {},
     onRequestSmsPermissions: () -> Unit = {},
     onSetDownloadLocation: (DownloadLocation) -> Unit = {},
@@ -186,6 +192,8 @@ fun ArmadaScreen(
     onClearMessages: () -> Unit = {},
 ) {
     var route by rememberSaveable { mutableStateOf(ScreenRoute.HOME) }
+    var accessDeviceId by rememberSaveable { mutableStateOf<String?>(null) }
+    var accessReturnRoute by rememberSaveable { mutableStateOf(ScreenRoute.HOME) }
     var showConnectDialog by remember { mutableStateOf(false) }
     var showInfoDialog by remember { mutableStateOf(false) }
     var unpairTarget by remember { mutableStateOf<PeerSnapshot?>(null) }
@@ -196,6 +204,7 @@ fun ArmadaScreen(
     BackHandler(enabled = route != ScreenRoute.HOME) {
         route = when (route) {
             ScreenRoute.SETTINGS_MESSAGES -> ScreenRoute.SETTINGS
+            ScreenRoute.DEVICE_ACCESS -> accessReturnRoute
             ScreenRoute.SETTINGS -> ScreenRoute.HOME
             ScreenRoute.HOME -> ScreenRoute.HOME
         }
@@ -253,6 +262,12 @@ fun ArmadaScreen(
                 onSetNotifyTransfers = onSetNotifyTransfers,
                 onSetMirrorSmsNotifications = onSetMirrorSmsNotifications,
                 onSetEnableTailscale = onSetEnableTailscale,
+                onSetAllowPeerRelay = onSetAllowPeerRelay,
+                onOpenDeviceAccess = { devId ->
+                    accessDeviceId = devId
+                    accessReturnRoute = ScreenRoute.SETTINGS
+                    route = ScreenRoute.DEVICE_ACCESS
+                },
                 onOpenNotificationAccessSettings = onOpenNotificationAccessSettings,
                 onRequestSmsPermissions = onRequestSmsPermissions,
                 onSetDownloadLocation = onSetDownloadLocation,
@@ -274,8 +289,28 @@ fun ArmadaScreen(
             )
             return
         }
+        ScreenRoute.DEVICE_ACCESS -> {
+            val targetPeer = accessDeviceId?.let { id ->
+                state.peers.firstOrNull { it.deviceId == id && it.paired }
+            }
+            if (targetPeer != null) {
+                DeviceAccessScreen(
+                    peer = targetPeer,
+                    allPeers = state.peers,
+                    snackbarHostState = snackbarHostState,
+                    onBack = { route = accessReturnRoute },
+                    onUpdateAccessConfig = { cfg -> onUpdatePeerAccessConfig(targetPeer.deviceId, cfg) },
+                    onConnectViaRoute = { routeId -> onConnectPeerViaRoute(targetPeer.deviceId, routeId) },
+                )
+                return
+            } else {
+                route = ScreenRoute.HOME
+            }
+        }
         ScreenRoute.HOME -> Unit
     }
+
+    val peerNames = remember(state.peers) { state.peers.associate { it.deviceId to it.deviceName } }
 
     val paired = remember(state.peers) { state.peers.filter { it.paired } }
     val nearby = remember(state.peers) { state.peers.filter { !it.paired } }
@@ -373,8 +408,14 @@ fun ArmadaScreen(
                     items(paired, key = { "paired-${it.deviceId}" }) { peer ->
                         PairedDeviceCard(
                             peer = peer,
+                            peerNames = peerNames,
                             onSendFiles = { onSendFiles(peer.deviceId) },
                             onOpenMessages = { messagesDeviceId = peer.deviceId },
+                            onOpenAccess = {
+                                accessDeviceId = peer.deviceId
+                                accessReturnRoute = ScreenRoute.HOME
+                                route = ScreenRoute.DEVICE_ACCESS
+                            },
                             onUnpair = { unpairTarget = peer },
                         )
                     }
@@ -392,8 +433,14 @@ fun ArmadaScreen(
                             rowPeers.forEach { peer ->
                                 PairedDeviceCard(
                                     peer = peer,
+                                    peerNames = peerNames,
                                     onSendFiles = { onSendFiles(peer.deviceId) },
                                     onOpenMessages = { messagesDeviceId = peer.deviceId },
+                                    onOpenAccess = {
+                                        accessDeviceId = peer.deviceId
+                                        accessReturnRoute = ScreenRoute.HOME
+                                        route = ScreenRoute.DEVICE_ACCESS
+                                    },
                                     onUnpair = { unpairTarget = peer },
                                     modifier = Modifier
                                         .weight(1f)
@@ -685,8 +732,10 @@ private fun PendingPairCard(
 @Composable
 private fun PairedDeviceCard(
     peer: PeerSnapshot,
+    peerNames: Map<String, String>,
     onSendFiles: () -> Unit,
     onOpenMessages: () -> Unit,
+    onOpenAccess: () -> Unit,
     onUnpair: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -716,14 +765,24 @@ private fun PairedDeviceCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    if (online && peer.activeTransport == ConnectionTransport.TAILSCALE) {
-                        Text(
-                            text = "Via Tailscale",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                    if (online) {
+                        val routeLabel = when (peer.activeTransport) {
+                            ConnectionTransport.TAILSCALE -> "Via Tailscale"
+                            ConnectionTransport.RELAY -> {
+                                val via = peer.activeRelayDeviceId?.let { peerNames[it] ?: it } ?: "paired device"
+                                "Via $via"
+                            }
+                            else -> null
+                        }
+                        if (routeLabel != null) {
+                            Text(
+                                text = routeLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                     peer.battery?.takeIf { it.isPresent }?.let { bat ->
                         BatteryRow(bat)
@@ -763,6 +822,12 @@ private fun PairedDeviceCard(
                     )
                     Spacer(Modifier.width(6.dp))
                     Text("Messages", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                IconButton(onClick = onOpenAccess) {
+                    Icon(
+                        Icons.Default.Tune,
+                        contentDescription = "Access methods",
+                    )
                 }
                 IconButton(onClick = onUnpair) {
                     Icon(
@@ -1098,6 +1163,13 @@ private fun DeviceInfoDialog(
                         else -> "Not active"
                     }
                     InfoRow("Tailscale", tsText)
+                    val relayText = when {
+                        localInfo == null -> "—"
+                        !localInfo.allowPeerRelay -> "Disabled"
+                        localInfo.activeRelayCount > 0 -> "Enabled (${localInfo.activeRelayCount} active)"
+                        else -> "Enabled"
+                    }
+                    InfoRow("Peer Relay", relayText)
                     InfoRow("Certificate", localInfo?.certFingerprint ?: "—")
                     val batText = buildString {
                         if (battery.isPresent && battery.level != null) {

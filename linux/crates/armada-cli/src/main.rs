@@ -6,10 +6,10 @@ use std::time::Duration;
 
 use armada_core::protocol::DEFAULT_UDP_PORT;
 use armada_core::{
-    normalize_capabilities, ArmadaConfig, ArmadaEvent, ArmadaNode, BatteryState, DiscoverySource,
-    FormFactor, NoopTailscaleProvider, SmsReplyPayload, StaticBatteryProvider,
-    StaticTailscaleProvider, TailscaleProvider, TailscaleSnapshot, TransferDirection,
-    TransferSnapshot,
+    normalize_capabilities, AccessMethod, AccessMethodKind, ArmadaConfig, ArmadaEvent, ArmadaNode,
+    BatteryState, DiscoverySource, FormFactor, NoopTailscaleProvider, SmsReplyPayload,
+    StaticBatteryProvider, StaticTailscaleProvider, TailscaleProvider, TailscaleSnapshot,
+    TransferDirection, TransferSnapshot,
 };
 use clap::Parser;
 use serde_json::{json, Value};
@@ -55,6 +55,10 @@ struct Args {
     /// Disable Tailscale support
     #[arg(long, default_value_t = false)]
     no_tailscale: bool,
+
+    /// Disable peer relay forwarding
+    #[arg(long, default_value_t = false)]
+    no_relay: bool,
 
     /// Explicit Tailscale discovery peer target (<ip> or <ip:port>, repeatable)
     #[arg(long = "tailscale-peer", action = clap::ArgAction::Append)]
@@ -294,6 +298,18 @@ fn event_to_json(event: &ArmadaEvent) -> Value {
             "capabilities": capabilities,
             "form_factor": form_factor,
         }),
+        ArmadaEvent::PeerAccessUpdated { device_id } => json!({
+            "event": "peer_access_updated",
+            "device_id": device_id,
+        }),
+        ArmadaEvent::RelayStatusChanged {
+            allow_peer_relay,
+            active_tunnels,
+        } => json!({
+            "event": "relay_status_changed",
+            "allow_peer_relay": allow_peer_relay,
+            "active_tunnels": active_tunnels,
+        }),
         ArmadaEvent::BatteryUpdated { device_id, battery } => json!({
             "event": "battery_updated",
             "device_id": device_id,
@@ -431,6 +447,8 @@ async fn handle_command(
                 "udp_port": info.udp_port,
                 "cert_fingerprint": info.cert_fingerprint,
                 "tailscale": info.tailscale,
+                "allow_peer_relay": info.allow_peer_relay,
+                "active_relay_count": info.active_relay_count,
             });
             writer.command_result(cmd, true, data, None).await;
         }
@@ -911,6 +929,259 @@ async fn handle_command(
                 .command_result(cmd, true, json!({ "capabilities": caps }), None)
                 .await;
         }
+        "set-relay" => {
+            if rest.len() != 1 {
+                writer
+                    .command_result(cmd, false, Value::Null, Some("usage: set-relay <on|off>".into()))
+                    .await;
+                return false;
+            }
+            let enabled = match rest[0].to_ascii_lowercase().as_str() {
+                "on" | "true" | "1" => true,
+                "off" | "false" | "0" => false,
+                _ => {
+                    writer
+                        .command_result(cmd, false, Value::Null, Some("expected on|off".into()))
+                        .await;
+                    return false;
+                }
+            };
+            node.set_allow_peer_relay(enabled).await;
+            writer
+                .command_result(cmd, true, json!({ "allow_peer_relay": enabled }), None)
+                .await;
+        }
+        "access-list" => {
+            if rest.len() != 1 {
+                writer
+                    .command_result(cmd, false, Value::Null, Some("usage: access-list <device_id>".into()))
+                    .await;
+                return false;
+            }
+            match node.get_peer_access_config(&rest[0]).await {
+                Ok(cfg) => {
+                    let data = serde_json::to_value(&cfg).unwrap_or(Value::Null);
+                    writer.command_result(cmd, true, data, None).await;
+                }
+                Err(e) => {
+                    writer.command_result(cmd, false, Value::Null, Some(e.to_string())).await;
+                }
+            }
+        }
+        "access-add" => {
+            if rest.len() < 3 {
+                writer
+                    .command_result(
+                        cmd,
+                        false,
+                        Value::Null,
+                        Some("usage: access-add <device_id> <lan|tailscale|custom|relay> <target> [label...]".into()),
+                    )
+                    .await;
+                return false;
+            }
+            let device_id = &rest[0];
+            let kind = match rest[1].to_ascii_lowercase().as_str() {
+                "lan" => AccessMethodKind::Lan,
+                "tailscale" => AccessMethodKind::Tailscale,
+                "custom" => AccessMethodKind::Custom,
+                "relay" => AccessMethodKind::Relay,
+                other => {
+                    writer
+                        .command_result(cmd, false, Value::Null, Some(format!("unknown access kind: {other}")))
+                        .await;
+                    return false;
+                }
+            };
+            let target = &rest[2];
+            let label = if rest.len() > 3 {
+                Some(rest[3..].join(" "))
+            } else {
+                None
+            };
+            let mut cfg = match node.get_peer_access_config(device_id).await {
+                Ok(c) => c,
+                Err(e) => {
+                    writer.command_result(cmd, false, Value::Null, Some(e.to_string())).await;
+                    return false;
+                }
+            };
+            let method = AccessMethod {
+                id: String::new(),
+                kind,
+                label,
+                address: (kind != AccessMethodKind::Relay).then(|| target.clone()),
+                relay_device_id: (kind == AccessMethodKind::Relay).then(|| target.clone()),
+                enabled: true,
+            };
+            cfg.access_methods.push(method);
+            match node.update_peer_access_config(device_id, cfg).await {
+                Ok(updated) => {
+                    let data = serde_json::to_value(&updated).unwrap_or(Value::Null);
+                    writer.command_result(cmd, true, data, None).await;
+                }
+                Err(e) => {
+                    writer.command_result(cmd, false, Value::Null, Some(e.to_string())).await;
+                }
+            }
+        }
+        "access-remove" => {
+            if rest.len() != 2 {
+                writer
+                    .command_result(
+                        cmd,
+                        false,
+                        Value::Null,
+                        Some("usage: access-remove <device_id> <method_id>".into()),
+                    )
+                    .await;
+                return false;
+            }
+            let device_id = &rest[0];
+            let method_id = &rest[1];
+            let mut cfg = match node.get_peer_access_config(device_id).await {
+                Ok(c) => c,
+                Err(e) => {
+                    writer.command_result(cmd, false, Value::Null, Some(e.to_string())).await;
+                    return false;
+                }
+            };
+            cfg.access_methods.retain(|m| m.id != *method_id);
+            if cfg.preferred_access_method_id.as_deref() == Some(method_id.as_str()) {
+                cfg.preferred_access_method_id = None;
+            }
+            match node.update_peer_access_config(device_id, cfg).await {
+                Ok(updated) => {
+                    let data = serde_json::to_value(&updated).unwrap_or(Value::Null);
+                    writer.command_result(cmd, true, data, None).await;
+                }
+                Err(e) => {
+                    writer.command_result(cmd, false, Value::Null, Some(e.to_string())).await;
+                }
+            }
+        }
+        "access-prefer" => {
+            if rest.len() != 2 {
+                writer
+                    .command_result(
+                        cmd,
+                        false,
+                        Value::Null,
+                        Some("usage: access-prefer <device_id> <auto|auto:lan|auto:tailscale|relay:<id>|<method_id>>".into()),
+                    )
+                    .await;
+                return false;
+            }
+            let device_id = &rest[0];
+            let pref = &rest[1];
+            let mut cfg = match node.get_peer_access_config(device_id).await {
+                Ok(c) => c,
+                Err(e) => {
+                    writer.command_result(cmd, false, Value::Null, Some(e.to_string())).await;
+                    return false;
+                }
+            };
+            cfg.preferred_access_method_id = if pref.eq_ignore_ascii_case("auto") {
+                None
+            } else {
+                Some(pref.clone())
+            };
+            match node.update_peer_access_config(device_id, cfg).await {
+                Ok(updated) => {
+                    let data = serde_json::to_value(&updated).unwrap_or(Value::Null);
+                    writer.command_result(cmd, true, data, None).await;
+                }
+                Err(e) => {
+                    writer.command_result(cmd, false, Value::Null, Some(e.to_string())).await;
+                }
+            }
+        }
+        "access-toggle" => {
+            if rest.len() != 3 {
+                writer
+                    .command_result(
+                        cmd,
+                        false,
+                        Value::Null,
+                        Some("usage: access-toggle <device_id> <auto_lan|auto_tailscale|auto_relay|<method_id>> <on|off>".into()),
+                    )
+                    .await;
+                return false;
+            }
+            let device_id = &rest[0];
+            let key = &rest[1];
+            let enabled = match rest[2].to_ascii_lowercase().as_str() {
+                "on" | "true" | "1" => true,
+                "off" | "false" | "0" => false,
+                _ => {
+                    writer
+                        .command_result(cmd, false, Value::Null, Some("expected on|off".into()))
+                        .await;
+                    return false;
+                }
+            };
+            let mut cfg = match node.get_peer_access_config(device_id).await {
+                Ok(c) => c,
+                Err(e) => {
+                    writer.command_result(cmd, false, Value::Null, Some(e.to_string())).await;
+                    return false;
+                }
+            };
+            match key.as_str() {
+                "auto_lan" => cfg.allow_auto_lan = enabled,
+                "auto_tailscale" => cfg.allow_auto_tailscale = enabled,
+                "auto_relay" => cfg.allow_auto_relay = enabled,
+                id => {
+                    if let Some(m) = cfg.access_methods.iter_mut().find(|m| m.id == id) {
+                        m.enabled = enabled;
+                    } else {
+                        writer
+                            .command_result(cmd, false, Value::Null, Some(format!("unknown access method id: {id}")))
+                            .await;
+                        return false;
+                    }
+                }
+            }
+            match node.update_peer_access_config(device_id, cfg).await {
+                Ok(updated) => {
+                    let data = serde_json::to_value(&updated).unwrap_or(Value::Null);
+                    writer.command_result(cmd, true, data, None).await;
+                }
+                Err(e) => {
+                    writer.command_result(cmd, false, Value::Null, Some(e.to_string())).await;
+                }
+            }
+        }
+        "connect-route" => {
+            if rest.is_empty() || rest.len() > 2 {
+                writer
+                    .command_result(
+                        cmd,
+                        false,
+                        Value::Null,
+                        Some("usage: connect-route <device_id> [route_id]".into()),
+                    )
+                    .await;
+                return false;
+            }
+            let device_id = &rest[0];
+            let route_id = rest.get(1).map(String::as_str);
+            match node.connect_peer_via_route(device_id, route_id).await {
+                Ok(()) => {
+                    writer
+                        .command_result(
+                            cmd,
+                            true,
+                            json!({ "device_id": device_id, "route_id": route_id }),
+                            None,
+                        )
+                        .await;
+                }
+                Err(e) => {
+                    writer.command_result(cmd, false, Value::Null, Some(e.to_string())).await;
+                }
+            }
+        }
         "network-changed" => {
             node.on_network_changed().await;
             writer.command_result(cmd, true, Value::Null, None).await;
@@ -985,6 +1256,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     config.enable_mdns = !args.no_mdns;
     config.enable_netlink = true;
     config.enable_tailscale = !args.no_tailscale;
+    config.allow_peer_relay = !args.no_relay;
     config.heartbeat_interval = Duration::from_millis(args.heartbeat_ms);
     config.base_backoff = Duration::from_millis(args.backoff_ms);
     config.max_backoff = Duration::from_millis(max_backoff_ms);
@@ -1041,6 +1313,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "udp_port": info.udp_port,
             "cert_fingerprint": info.cert_fingerprint,
             "tailscale": info.tailscale,
+            "allow_peer_relay": info.allow_peer_relay,
+            "active_relay_count": info.active_relay_count,
         }))
         .await;
 

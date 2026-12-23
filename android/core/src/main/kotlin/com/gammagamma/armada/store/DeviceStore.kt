@@ -28,7 +28,28 @@ data class PairedDeviceRecord(
     @SerialName("tailscale_address") val tailscaleAddress: HostPort? = null,
     val capabilities: List<String>? = null,
     @SerialName("form_factor") val formFactor: FormFactor? = null,
+    @SerialName("access_methods") val accessMethods: List<AccessMethod> = emptyList(),
+    @SerialName("preferred_access_method_id") val preferredAccessMethodId: String? = null,
+    @SerialName("allow_auto_lan") val allowAutoLan: Boolean = true,
+    @SerialName("allow_auto_tailscale") val allowAutoTailscale: Boolean = true,
+    @SerialName("allow_auto_relay") val allowAutoRelay: Boolean = true,
 ) {
+    fun accessConfig(): PeerAccessConfig = PeerAccessConfig(
+        accessMethods = accessMethods,
+        preferredAccessMethodId = preferredAccessMethodId,
+        allowAutoLan = allowAutoLan,
+        allowAutoTailscale = allowAutoTailscale,
+        allowAutoRelay = allowAutoRelay,
+    )
+
+    fun withAccessConfig(config: PeerAccessConfig): PairedDeviceRecord = copy(
+        accessMethods = config.accessMethods,
+        preferredAccessMethodId = config.preferredAccessMethodId,
+        allowAutoLan = config.allowAutoLan,
+        allowAutoTailscale = config.allowAutoTailscale,
+        allowAutoRelay = config.allowAutoRelay,
+    )
+
     fun withRecordedAddress(addr: HostPort): PairedDeviceRecord {
         val updated = listOf(addr) + knownAddresses.filterNot { it == addr }
         return copy(
@@ -61,6 +82,7 @@ data class PairedDeviceRecord(
 
 interface PairedDeviceStore {
     suspend fun get(deviceId: String): PairedDeviceRecord?
+    suspend fun getByFingerprint(fingerprint: String): PairedDeviceRecord?
     suspend fun list(): List<PairedDeviceRecord>
     suspend fun isPaired(deviceId: String): Boolean = get(deviceId) != null
     suspend fun upsert(record: PairedDeviceRecord)
@@ -72,6 +94,7 @@ interface PairedDeviceStore {
         capabilities: List<String>?,
         formFactor: FormFactor?,
     )
+    suspend fun updateAccessConfig(deviceId: String, config: PeerAccessConfig): PairedDeviceRecord
     suspend fun remove(deviceId: String): PairedDeviceRecord?
 }
 
@@ -107,6 +130,11 @@ class AtomicFilePairedDeviceStore(private val dataDir: File) : PairedDeviceStore
     override suspend fun get(deviceId: String): PairedDeviceRecord? = mutex.withLock {
         ensureLoadedLocked()
         records[deviceId]
+    }
+
+    override suspend fun getByFingerprint(fingerprint: String): PairedDeviceRecord? = mutex.withLock {
+        ensureLoadedLocked()
+        records.values.firstOrNull { it.certFingerprint.equals(fingerprint, ignoreCase = true) }
     }
 
     override suspend fun list(): List<PairedDeviceRecord> = mutex.withLock {
@@ -156,6 +184,16 @@ class AtomicFilePairedDeviceStore(private val dataDir: File) : PairedDeviceStore
             }
         }
     }
+
+    override suspend fun updateAccessConfig(deviceId: String, config: PeerAccessConfig): PairedDeviceRecord =
+        mutex.withLock {
+            ensureLoadedLocked()
+            val cur = records[deviceId] ?: throw IllegalStateException("device $deviceId is not paired")
+            val next = cur.withAccessConfig(config)
+            records[deviceId] = next
+            persistLocked()
+            next
+        }
 
     override suspend fun remove(deviceId: String): PairedDeviceRecord? = mutex.withLock {
         ensureLoadedLocked()

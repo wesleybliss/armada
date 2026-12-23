@@ -1834,14 +1834,17 @@ class CoreTests {
             assertEquals(null, peer.capabilities)
             assertTrue(peer.supportsSms())
 
-            // Must NOT send CapabilitiesUpdated to legacy peer
+            // Must NOT send CapabilitiesUpdated or RelayPeers to legacy peer
             mgrA.setCapabilities(listOf("files"))
+            mgrA.setAllowPeerRelay(false)
+            mgrA.setAllowPeerRelay(true)
             FrameCodec.writeControlMessage(out, ControlMessage.Ping(PingPayload(42L, 1000L)))
             var gotPong = false
             withTimeout(3000L) {
                 while (!gotPong) {
                     val m = FrameCodec.readControlMessage(inp)
                     assertFalse("CapabilitiesUpdated sent to legacy peer", m is ControlMessage.CapabilitiesUpdated)
+                    assertFalse("RelayPeers sent to legacy peer", m is ControlMessage.RelayPeers)
                     if (m is ControlMessage.Pong && m.payload.seq == 42L) {
                         gotPong = true
                     }
@@ -1851,6 +1854,306 @@ class CoreTests {
         } finally {
             runCatching { sock.close() }
             mgrA.shutdown()
+        }
+    }
+
+    private suspend fun pairDirectly(a: ArmadaManager, b: ArmadaManager) {
+        val infoA = a.localInfo()
+        val infoB = b.localInfo()
+        val waitReq = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val waitPairedA = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val waitPairedB = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO)
+        val j1 = scope.launch {
+            waitForEvent<ArmadaEvent.PairingRequested>(b) { it.deviceId == infoA.deviceId }
+            waitReq.complete(Unit)
+        }
+        val j2 = scope.launch {
+            waitForEvent<ArmadaEvent.Paired>(a) { it.deviceId == infoB.deviceId }
+            waitPairedA.complete(Unit)
+        }
+        val j3 = scope.launch {
+            waitForEvent<ArmadaEvent.Paired>(b) { it.deviceId == infoA.deviceId }
+            waitPairedB.complete(Unit)
+        }
+        a.requestPairByAddress(HostPort("127.0.0.1", infoB.tcpPort))
+        withTimeout(5000L) { waitReq.await() }
+        b.approvePair(infoA.deviceId)
+        withTimeout(5000L) {
+            waitPairedA.await()
+            waitPairedB.await()
+        }
+        j1.cancel(); j2.cancel(); j3.cancel()
+    }
+
+    @Test
+    fun accessRoutePlannerAndValidationParity() {
+        val paired = setOf("laptop", "geekom")
+        val cfg = com.gammagamma.armada.store.PeerAccessConfig(
+            accessMethods = listOf(
+                com.gammagamma.armada.store.AccessMethod(
+                    id = "",
+                    kind = com.gammagamma.armada.store.AccessMethodKind.LAN,
+                    label = " Home ",
+                    address = "192.168.1.20:51716",
+                    relayDeviceId = "ignored",
+                    enabled = true,
+                ),
+                com.gammagamma.armada.store.AccessMethod(
+                    id = "m-ts",
+                    kind = com.gammagamma.armada.store.AccessMethodKind.TAILSCALE,
+                    label = "TS",
+                    address = "100.80.34.26:51716",
+                    enabled = true,
+                ),
+                com.gammagamma.armada.store.AccessMethod(
+                    id = "m-relay",
+                    kind = com.gammagamma.armada.store.AccessMethodKind.RELAY,
+                    label = "Laptop",
+                    relayDeviceId = "laptop",
+                    enabled = true,
+                ),
+            ),
+            preferredAccessMethodId = "missing",
+        ).normalizeAndValidate("phone", "geekom", paired)
+        assertEquals(3, cfg.accessMethods.size)
+        assertTrue(cfg.accessMethods[0].id.isNotBlank())
+        assertEquals("Home", cfg.accessMethods[0].label)
+        assertEquals(null, cfg.accessMethods[0].relayDeviceId)
+        assertEquals(null, cfg.preferredAccessMethodId)
+
+        val auto = com.gammagamma.armada.store.planConnectionRoutes(
+            config = cfg,
+            discovered = listOf(HostPort("192.168.1.10", 51716), HostPort("100.70.1.2", 51716)),
+            known = emptyList(),
+            tailscaleAddr = null,
+            availableRelayPeers = listOf("laptop"),
+            tailscaleAvailable = true,
+            enableTailscaleGlobal = true,
+        )
+        assertEquals(
+            listOf(
+                com.gammagamma.armada.store.AUTO_LAN_ROUTE_ID,
+                cfg.accessMethods[0].id,
+                com.gammagamma.armada.store.AUTO_TAILSCALE_ROUTE_ID,
+                "m-ts",
+                "m-relay",
+            ),
+            auto.map { it.methodId },
+        )
+
+        val pinned = cfg.copy(preferredAccessMethodId = "m-relay")
+        val plannedPinned = com.gammagamma.armada.store.planConnectionRoutes(
+            config = pinned,
+            discovered = listOf(HostPort("192.168.1.10", 51716)),
+            known = emptyList(),
+            tailscaleAddr = null,
+            availableRelayPeers = listOf("laptop"),
+            tailscaleAvailable = false,
+            enableTailscaleGlobal = true,
+        )
+        assertEquals("m-relay", plannedPinned.first().methodId)
+        assertFalse(
+            com.gammagamma.armada.store.shouldAutoUpgrade(
+                pinned,
+                com.gammagamma.armada.tailscale.ConnectionTransport.RELAY,
+                "m-relay",
+                com.gammagamma.armada.tailscale.ConnectionTransport.LAN,
+            ),
+        )
+        assertTrue(
+            com.gammagamma.armada.store.shouldAutoUpgrade(
+                cfg,
+                com.gammagamma.armada.tailscale.ConnectionTransport.RELAY,
+                "m-relay",
+                com.gammagamma.armada.tailscale.ConnectionTransport.LAN,
+            ),
+        )
+    }
+
+    @Test
+    fun peerRelayE2eMessagesBidirectionalTransfersAutoUpgradeAndRevocation() = runBlocking {
+        val dirA = tmp.newFolder("relay_a")
+        val dirR = tmp.newFolder("relay_r")
+        val dirB = tmp.newFolder("relay_b")
+
+        val mgrA = createManager(dirA, "phone-a") { it.copy(lanUpgradeCooldownMs = 50L) }
+        val mgrR = createManager(dirR, "laptop-r")
+        val mgrB = createManager(dirB, "geekom-b")
+        mgrA.start()
+        mgrR.start()
+        mgrB.start()
+        val infoA = mgrA.localInfo()
+        val infoR = mgrR.localInfo()
+        val infoB = mgrB.localInfo()
+
+        pairDirectly(mgrA, mgrR)
+        pairDirectly(mgrR, mgrB)
+        pairDirectly(mgrA, mgrB)
+
+        // Strip direct known_addresses between A and B to simulate traveling without direct reachability
+        mgrA.shutdown()
+        mgrB.shutdown()
+        delay(100)
+
+        fun stripKnown(dir: File, targetId: String) {
+            val f = File(dir, "data/paired_devices.json")
+            val text = f.readText(Charsets.UTF_8)
+            val parsed = ArmadaJson.decodeFromString(
+                kotlinx.serialization.json.JsonObject.serializer(),
+                text,
+            )
+            val arr = parsed["devices"] as kotlinx.serialization.json.JsonArray
+            val newArr = kotlinx.serialization.json.JsonArray(
+                arr.map { el ->
+                    val obj = el as kotlinx.serialization.json.JsonObject
+                    val id = (obj["device_id"] as kotlinx.serialization.json.JsonPrimitive).content
+                    if (id == targetId) {
+                        kotlinx.serialization.json.JsonObject(
+                            obj.toMutableMap().apply {
+                                put("known_addresses", kotlinx.serialization.json.JsonArray(emptyList()))
+                                put("tailscale_address", kotlinx.serialization.json.JsonNull)
+                            },
+                        )
+                    } else {
+                        obj
+                    }
+                },
+            )
+            val updated = kotlinx.serialization.json.JsonObject(
+                parsed.toMutableMap().apply { put("devices", newArr) },
+            )
+            f.writeText(ArmadaJson.encodeToString(kotlinx.serialization.json.JsonObject.serializer(), updated))
+        }
+        stripKnown(dirA, infoB.deviceId)
+        stripKnown(dirB, infoA.deviceId)
+
+        val mgrB2 = createManager(dirB, "geekom-b") { it.copy(lanUpgradeCooldownMs = 50L) }
+        val mgrA2 = createManager(dirA, "phone-a") { it.copy(lanUpgradeCooldownMs = 50L) }
+        mgrB2.start()
+        mgrA2.start()
+        try {
+            // Wait for A2 -> B2 relayed connection via R
+            withTimeout(10_000L) {
+                while (true) {
+                    val p = mgrA2.listPeers().firstOrNull { it.deviceId == infoB.deviceId }
+                    if (p != null &&
+                        p.state == ConnectionState.CONNECTED_AUTHENTICATED &&
+                        p.activeTransport == com.gammagamma.armada.tailscale.ConnectionTransport.RELAY &&
+                        p.activeRelayDeviceId == infoR.deviceId
+                    ) {
+                        break
+                    }
+                    delay(50)
+                }
+            }
+
+            // Verify B2 also sees A2 as relayed and did NOT poison knownAddresses
+            withTimeout(5_000L) {
+                while (true) {
+                    val p = mgrB2.listPeers().firstOrNull { it.deviceId == infoA.deviceId }
+                    if (p != null &&
+                        p.state == ConnectionState.CONNECTED_AUTHENTICATED &&
+                        p.activeTransport == com.gammagamma.armada.tailscale.ConnectionTransport.RELAY
+                    ) {
+                        break
+                    }
+                    delay(50)
+                }
+            }
+            val peerAonB = mgrB2.listPeers().first { it.deviceId == infoA.deviceId }
+            assertTrue("relay must not poison knownAddresses: ${peerAonB.knownAddresses}", peerAonB.knownAddresses.isEmpty())
+            assertEquals(null, peerAonB.activeAddress)
+
+            // Bidirectional text messages over relay
+            val msgWaitB = launch(start = CoroutineStart.UNDISPATCHED) {
+                waitForEvent<ArmadaEvent.MessageReceived>(mgrB2) { it.message.text == "hi over kotlin relay" }
+            }
+            mgrA2.sendMessage(infoB.deviceId, "hi over kotlin relay")
+            withTimeout(5000L) { msgWaitB.join() }
+
+            val msgWaitA = launch(start = CoroutineStart.UNDISPATCHED) {
+                waitForEvent<ArmadaEvent.MessageReceived>(mgrA2) { it.message.text == "reply over kotlin relay" }
+            }
+            mgrB2.sendMessage(infoA.deviceId, "reply over kotlin relay")
+            withTimeout(5000L) { msgWaitA.join() }
+
+            // Bidirectional file transfers (A2 -> B2 and B2 -> A2) with SHA-256 verification
+            val payload = ByteArray(128 * 1024) { (it % 251).toByte() }
+            val expectedSha = sha256Hex(payload)
+            val srcA = File(dirA, "from_a.bin").apply { writeBytes(payload) }
+            val xferB = launch(start = CoroutineStart.UNDISPATCHED) {
+                val ev = waitForEvent<ArmadaEvent.TransferCompleted>(mgrB2) { it.transfer.direction == com.gammagamma.armada.transfer.TransferDirection.INCOMING }
+                val saved = File(ev.transfer.items[0].localPath!!)
+                assertEquals(expectedSha, sha256Hex(saved.readBytes()))
+            }
+            mgrA2.sendFiles(infoB.deviceId, listOf(LocalFileInputSource(srcA)))
+            withTimeout(10_000L) { xferB.join() }
+
+            val srcB = File(dirB, "from_b.bin").apply { writeBytes(payload) }
+            val xferA = launch(start = CoroutineStart.UNDISPATCHED) {
+                val ev = waitForEvent<ArmadaEvent.TransferCompleted>(mgrA2) { it.transfer.direction == com.gammagamma.armada.transfer.TransferDirection.INCOMING }
+                val saved = File(ev.transfer.items[0].localPath!!)
+                assertEquals(expectedSha, sha256Hex(saved.readBytes()))
+            }
+            mgrB2.sendFiles(infoA.deviceId, listOf(LocalFileInputSource(srcB)))
+            withTimeout(10_000L) { xferA.join() }
+
+            // Disable relay on R -> tunnel tears down & new attempt rejected
+            mgrR.setAllowPeerRelay(false)
+            withTimeout(5000L) {
+                while (true) {
+                    val p = mgrA2.listPeers().first { it.deviceId == infoB.deviceId }
+                    if (p.state != ConnectionState.CONNECTED_AUTHENTICATED) break
+                    delay(50)
+                }
+            }
+            val failed = runCatching {
+                mgrA2.connectPeerViaRoute(infoB.deviceId, "relay:${infoR.deviceId}")
+            }
+            assertTrue("relay should reject when disabled", failed.isFailure)
+
+            // Re-enable relay and verify direct LAN auto-upgrade when saved LAN method added
+            mgrR.setAllowPeerRelay(true)
+            withTimeout(8000L) {
+                while (true) {
+                    val p = mgrA2.listPeers().first { it.deviceId == infoB.deviceId }
+                    if (p.state == ConnectionState.CONNECTED_AUTHENTICATED &&
+                        p.activeTransport == com.gammagamma.armada.tailscale.ConnectionTransport.RELAY
+                    ) {
+                        break
+                    }
+                    delay(50)
+                }
+            }
+            val infoB2 = mgrB2.localInfo()
+            val curCfg = mgrA2.getPeerAccessConfig(infoB.deviceId)
+            mgrA2.updatePeerAccessConfig(
+                infoB.deviceId,
+                curCfg.copy(
+                    accessMethods = listOf(
+                        com.gammagamma.armada.store.AccessMethod(
+                            id = "lan-b",
+                            kind = com.gammagamma.armada.store.AccessMethodKind.LAN,
+                            label = "LAN",
+                            address = "127.0.0.1:${infoB2.tcpPort}",
+                            enabled = true,
+                        ),
+                    ),
+                ),
+            )
+            mgrA2.onNetworkChanged()
+            withTimeout(5000L) {
+                while (true) {
+                    val p = mgrA2.listPeers().first { it.deviceId == infoB.deviceId }
+                    if (p.activeTransport == com.gammagamma.armada.tailscale.ConnectionTransport.LAN) break
+                    delay(50)
+                }
+            }
+        } finally {
+            mgrA2.shutdown()
+            mgrB2.shutdown()
+            mgrR.shutdown()
         }
     }
 }

@@ -47,6 +47,31 @@ Immediately after the mTLS handshake, the **initiating (client)** side sends a s
 |---|---|---|
 | `0x01` | Control Stream | Persistent bidirectional JSON message framing |
 | `0x02` | File Data Stream | Dedicated unidirectional upload stream for a single file transfer item |
+| `0x03` | Relay Stream | End-to-end encrypted tunnel forwarded through a paired relay peer |
+
+### Peer Relay Stream (`0x03`)
+
+Any paired device with `allow_peer_relay = true` (enabled by default) can forward streams between two other devices that are **both** paired with it. Because the initiator performs a full inner mTLS handshake with the target inside the outer mTLS session, the relay only sees ciphertext and cannot decrypt or tamper with traffic.
+
+1. Initiator opens an outer mTLS connection to the relay's TCP port, verifies the relay's pinned `cert_fingerprint`, and writes byte `0x03`.
+2. Initiator writes a length-prefixed JSON `RelayStreamRequest`:
+```json
+{
+  "version": 1,
+  "target_device_id": "target-uuid",
+  "hop_limit": 1,
+  "visited": ["initiator-uuid"]
+}
+```
+3. Relay validates:
+   - `allow_peer_relay` is enabled locally.
+   - Outer TLS peer fingerprint belongs to a paired device (`caller_id`).
+   - `target_device_id` belongs to a paired device (`target_id`), `target_id != local_device_id`, `target_id != caller_id`, and `target_id` is not in `visited`.
+   - Active relay tunnels `< 32` (`MAX_CONCURRENT_RELAYS`).
+4. Relay dials a raw TCP socket to `target_id`'s best **direct** address (never chaining through another relay).
+5. On success, relay writes `RelayStreamResponse { "ok": true, "error": null }`, flushes, and copies bytes bidirectionally between the outer TLS stream and the target TCP socket. On failure, relay writes `RelayStreamResponse { "ok": false, "error": "..." }` and closes the outer stream.
+6. Initiator performs an inner mTLS handshake with `target_id` over the relayed byte stream, verifies `target_id`'s pinned `cert_fingerprint`, and then sends a normal stream preamble (`0x01` for control or `0x02` for reverse/forward file data).
+7. Disabling `allow_peer_relay` or unpairing either `caller_id` or `target_id` immediately terminates matching active relay tunnels.
 
 ---
 
@@ -88,14 +113,18 @@ Constraint: `1 <= len <= 1_048_576` (1 MiB max). Any frame outside this range MU
   "cert_fingerprint": "<64-hex>",
   "tailscale_ip": "100.80.34.26", // optional; omitted or null when unavailable/disabled
   "capabilities": ["files", "messages", "share_url"], // optional; omitted or null on legacy peers
-  "form_factor": "laptop" // optional ("phone" | "tablet" | "desktop" | "laptop"); omitted or null when unknown
+  "form_factor": "laptop", // optional ("phone" | "tablet" | "desktop" | "laptop"); omitted or null when unknown
+  "relay_supported": true, // optional; true when peer supports 0x03 STREAM_RELAY and relay_peers
+  "relay_enabled": true, // optional; whether allow_peer_relay is currently enabled on sender
+  "relayed_via": "relay-uuid", // optional; set by initiator on relayed connections so target preserves route info
+  "prefer_this_route": true // optional; true when initiator is explicitly switching to a user-selected route
 }
 ```
 Upon receiving `hello`:
 - Verify `hello.cert_fingerprint == tls_peer_cert_fingerprint` (if mismatch, send `error(code="KEY_MISMATCH")` and close).
 - Check `PairedDeviceStore`:
   - If `device_id` is paired and stored `cert_fingerprint != tls_peer_cert_fingerprint`: immediately send `error(code="KEY_MISMATCH", message=...)`, emit `SecurityError`, and close connection.
-  - If `device_id` is paired and fingerprint matches: transition peer state to `ConnectedAuthenticated`, update known address (`ip:hello.tcp_port`), record `tailscale_address` when the peer connected over Tailscale (`100.64.0.0/10` excluding `100.100.100.100`, or `fd7a:115c:a1e0::/48` excluding `fd7a:115c:a1e0::53`) or advertised a valid `hello.tailscale_ip`, persist advertised `capabilities` and `form_factor` (authoritative over unauthenticated discovery), reset reconnect backoff, send current battery state.
+  - If `device_id` is paired and fingerprint matches: transition peer state to `ConnectedAuthenticated`. When `relayed_via` is absent, update known address (`ip:hello.tcp_port`); when `relayed_via` is present, mark the active transport as `relay` and DO NOT record the relay's socket IP into `known_addresses`, `discovered_addrs`, or `tailscale_address`. In either case, record `tailscale_address` when the peer connected directly over Tailscale (`100.64.0.0/10` excluding `100.100.100.100`, or `fd7a:115c:a1e0::/48` excluding `fd7a:115c:a1e0::53`) or advertised a valid `hello.tailscale_ip`, persist advertised `capabilities` and `form_factor` (authoritative over unauthenticated discovery), reset reconnect backoff, send current battery state, and (when `relay_supported == true`) send `relay_peers`.
   - If `device_id` is not paired: transition peer state to `ConnectedUnpaired`.
 
 2. `pair_request`:
@@ -353,14 +382,28 @@ Receivers MUST drop (and MAY log) messages with empty `text` or `text` longer th
 - Senders MUST only emit `capabilities_updated` on active connections where the peer's `hello` included a non-null `capabilities` list, so older peers without `capabilities_updated` support do not drop the connection on an unknown message type.
 - When `capabilities` is absent/null on a peer (legacy peer), UI clients treat `device_type == "android"` as SMS-capable; once explicit `capabilities` are received (even `[]`), `"sms"` membership governs SMS UI visibility.
 
+24. `relay_peers` (authenticated only, bidirectional): advertises whether the sender currently allows peer relaying and which other paired devices are directly connected and reachable through it.
+```json
+{
+  "relay_enabled": true,
+  "device_ids": ["peer-uuid-1", "peer-uuid-2"]
+}
+```
+- Senders MUST only emit `relay_peers` on authenticated connections where the peer's `hello` set `relay_supported: true`, so legacy peers never drop the connection on an unknown message type.
+- `device_ids` only includes other paired devices with an active **direct** (LAN or Tailscale) authenticated connection, excluding the recipient and sender.
+
 ### Strict Auth Gate
 On a connection in `ConnectedUnpaired` state, ONLY `hello`, `pair_request`, `pair_response`, `ping`, `pong`, and `error` are permitted.
-Receiving ANY other message (`unpair`, `battery_status`, `file_offer`, `file_accept`, `file_progress`, `file_cancel`, `file_complete`, `text_message`, `share_url`, `capabilities_updated`, `sms_*`, etc.) on an unpaired connection MUST reply with `error(code="UNAUTHENTICATED")` and MUST NOT execute the action.
+Receiving ANY other message (`unpair`, `battery_status`, `file_offer`, `file_accept`, `file_progress`, `file_cancel`, `file_complete`, `text_message`, `share_url`, `capabilities_updated`, `relay_peers`, `sms_*`, etc.) on an unpaired connection MUST reply with `error(code="UNAUTHENTICATED")` and MUST NOT execute the action.
 
-### Simultaneous-Connect Tie-Breaker
+### Simultaneous-Connect & Transport-Rank Tie-Breaker
 If Peer A and Peer B open control connections to each other simultaneously:
 - Both exchange `hello` and learn each other's `device_id`.
-- Compare `local_device_id` vs `remote_device_id` lexicographically:
+- For authenticated paired peers, if the incoming `hello` sets `prefer_this_route: true`, the incoming connection supersedes the existing connection so explicit user route switching succeeds immediately.
+- Otherwise compare transport priority rank (`lan` = `0` < `tailscale` = `1` < `relay` = `2`), unless the peer's local `preferred_access_method_id` pins the existing route:
+  - A strictly lower-rank (better) transport supersedes a higher-rank transport.
+  - A strictly higher-rank (worse) transport yields to a healthy lower-rank transport (triggering a probe if the existing socket is not already being probed).
+- On equal transport rank, compare `local_device_id` vs `remote_device_id` lexicographically:
   - The peer with the **smaller** `device_id` keeps its **outbound** connection and closes the duplicate inbound connection once `hello` completes.
   - The peer with the **larger** `device_id` keeps the **inbound** connection and closes its own outbound connection.
 
@@ -450,9 +493,10 @@ If Peer A and Peer B open control connections to each other simultaneously:
   - **Linux**: queries Tailscale `localapi` (`/run/tailscale/tailscaled.sock`, falling back to `tailscale status --json` and `tailscale0` interface inspection) to obtain `Self` IP, MagicDNS suffix, and online peer IPs.
   - **Android**: inspects active VPN `ConnectivityManager` `LinkProperties` (`TRANSPORT_VPN` with `100.64.0.0/10` / `fd7a:115c:a1e0::/48` address, `100.100.100.100` DNS, and `/32` peer routes) plus stored paired `tailscale_address` entries.
 - Sends unicast `probe` packets to online tailnet peer IPs on port `51717` (`DEFAULT_UDP_PORT`) every `30s` (or on network/Tailscale state transitions) and tags responses from Tailscale peers with `source: "tailscale"`.
-- LAN-preferring tie-breaker and auto-upgrade:
-  - Connection candidates are ordered: discovered LAN -> remembered LAN -> discovered Tailscale -> remembered Tailscale -> stored `tailscale_address`.
-  - If both a LAN and a Tailscale connection exist for the same peer, an active healthy LAN connection is preferred over Tailscale, and a subsequent LAN discovery automatically attempts to upgrade a Tailscale connection back to LAN (with a `15s` cooldown, deferred while an active file transfer is running).
+- Transport priority and auto-upgrade:
+  - Default **Auto** mode orders candidates: discovered LAN -> enabled saved `lan` -> enabled saved `custom` (non-Tailscale) -> remembered LAN -> discovered Tailscale -> enabled saved `tailscale` (when Tailscale is available) -> remembered/stored Tailscale -> enabled saved `relay` / auto-advertised `relay_peers` -> fallback saved `tailscale`.
+  - Each paired device may persist custom `access_methods` (`lan`, `tailscale`, `custom`, `relay`), per-route enable flags, automatic toggles (`allow_auto_lan`, `allow_auto_tailscale`, `allow_auto_relay`), and an optional `preferred_access_method_id` (`auto:lan`, `auto:tailscale`, `relay:<device_id>`, or a saved method ID). A pinned default is tried first (falling back to other enabled routes if unreachable) and suppresses unwanted auto-upgrade.
+  - In Auto mode, `relay` automatically upgrades to `tailscale` or `lan`, and `tailscale` automatically upgrades to `lan`, when a higher-priority route is discovered (or on `on_network_changed()` probing remembered/saved LAN addresses), with a `15s` cooldown and deferred while an active file transfer is running.
 
 ---
 

@@ -13,6 +13,7 @@ import com.gammagamma.armada.protocol.FormFactor
 import com.gammagamma.armada.protocol.HostPort
 import com.gammagamma.armada.store.PairedDeviceRecord
 import com.gammagamma.armada.store.PairedDeviceStore
+import com.gammagamma.armada.store.PeerAccessConfig
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -81,6 +82,11 @@ class DataStorePairedDeviceStore(private val context: Context) : PairedDeviceSto
         records[deviceId]
     }
 
+    override suspend fun getByFingerprint(fingerprint: String): PairedDeviceRecord? = mutex.withLock {
+        ensureLoadedLocked()
+        records.values.firstOrNull { it.certFingerprint.equals(fingerprint, ignoreCase = true) }
+    }
+
     override suspend fun list(): List<PairedDeviceRecord> = mutex.withLock {
         ensureLoadedLocked()
         records.values.sortedWith(compareBy<PairedDeviceRecord> { it.deviceName }.thenBy { it.deviceId })
@@ -128,6 +134,16 @@ class DataStorePairedDeviceStore(private val context: Context) : PairedDeviceSto
             }
         }
     }
+
+    override suspend fun updateAccessConfig(deviceId: String, config: PeerAccessConfig): PairedDeviceRecord =
+        mutex.withLock {
+            ensureLoadedLocked()
+            val cur = records[deviceId] ?: throw IllegalStateException("device $deviceId is not paired")
+            val next = cur.withAccessConfig(config)
+            records[deviceId] = next
+            persistLocked()
+            next
+        }
 
     override suspend fun remove(deviceId: String): PairedDeviceRecord? = mutex.withLock {
         ensureLoadedLocked()

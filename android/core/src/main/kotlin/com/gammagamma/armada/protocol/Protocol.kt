@@ -21,6 +21,8 @@ object ProtocolConstants {
     const val MDNS_SERVICE_TYPE: String = "_armada._tcp."
     const val STREAM_CONTROL: Byte = 0x01
     const val STREAM_DATA: Byte = 0x02
+    const val STREAM_RELAY: Byte = 0x03
+    const val MAX_CONCURRENT_RELAYS: Int = 32
     const val MAX_FRAME_LEN: Int = 1_048_576
     const val DATA_CHUNK_SIZE: Int = 65_536
     const val UDP_MAGIC: String = "ARMADA_DISC"
@@ -226,6 +228,30 @@ data class HelloPayload(
     @SerialName("tailscale_ip") val tailscaleIp: String? = null,
     val capabilities: List<String>? = null,
     @SerialName("form_factor") val formFactor: FormFactor? = null,
+    @SerialName("relay_supported") val relaySupported: Boolean? = null,
+    @SerialName("relay_enabled") val relayEnabled: Boolean? = null,
+    @SerialName("relayed_via") val relayedVia: String? = null,
+    @SerialName("prefer_this_route") val preferThisRoute: Boolean? = null,
+)
+
+@Serializable
+data class RelayPeersPayload(
+    @SerialName("relay_enabled") val relayEnabled: Boolean,
+    @SerialName("device_ids") val deviceIds: List<String> = emptyList(),
+)
+
+@Serializable
+data class RelayStreamRequest(
+    val version: Int = ProtocolConstants.PROTOCOL_VERSION,
+    @SerialName("target_device_id") val targetDeviceId: String,
+    @SerialName("hop_limit") val hopLimit: Int = 1,
+    val visited: List<String> = emptyList(),
+)
+
+@Serializable
+data class RelayStreamResponse(
+    val ok: Boolean,
+    val error: String? = null,
 )
 
 @Serializable
@@ -684,6 +710,11 @@ sealed interface ControlMessage {
         override val requiresAuthentication = true
     }
 
+    data class RelayPeers(val payload: RelayPeersPayload) : ControlMessage {
+        override val msgType = "relay_peers"
+        override val requiresAuthentication = true
+    }
+
     data class SmsNotification(val payload: SmsNotificationPayload) : ControlMessage {
         override val msgType = "sms_notification"
         override val requiresAuthentication = true
@@ -746,6 +777,7 @@ sealed interface ControlMessage {
             is TextMessage -> ArmadaJson.encodeToJsonElement(payload)
             is ShareUrl -> ArmadaJson.encodeToJsonElement(payload)
             is CapabilitiesUpdated -> ArmadaJson.encodeToJsonElement(payload)
+            is RelayPeers -> ArmadaJson.encodeToJsonElement(payload)
             is SmsNotification -> ArmadaJson.encodeToJsonElement(payload)
             is SmsNotificationDismissed -> ArmadaJson.encodeToJsonElement(payload)
             is SmsReply -> ArmadaJson.encodeToJsonElement(payload)
@@ -786,6 +818,7 @@ sealed interface ControlMessage {
                 "text_message" -> TextMessage(ArmadaJson.decodeFromJsonElement(env.payload))
                 "share_url" -> ShareUrl(ArmadaJson.decodeFromJsonElement(env.payload))
                 "capabilities_updated" -> CapabilitiesUpdated(ArmadaJson.decodeFromJsonElement(env.payload))
+                "relay_peers" -> RelayPeers(ArmadaJson.decodeFromJsonElement(env.payload))
                 "sms_notification" -> SmsNotification(ArmadaJson.decodeFromJsonElement(env.payload))
                 "sms_notification_dismissed" -> SmsNotificationDismissed(ArmadaJson.decodeFromJsonElement(env.payload))
                 "sms_reply" -> SmsReply(ArmadaJson.decodeFromJsonElement(env.payload))
